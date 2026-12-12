@@ -40,6 +40,10 @@ impl<S: 'static> Runtime<S> {
         /// [`Tx::window_key`]. Returns `None` for a standalone headless `Runtime` unless set with
         /// [`Self::set_window_key`].
         pub fn window_key() -> Option<&str>;
+        /// The browser page's current URL reported by [`Cx::current_url`], seeded on web startup
+        /// and kept in sync across `popstate`, `hashchange`, `Tx::push_url`, and `Tx::replace_url`.
+        /// Returns `None` on native unless set via [`Self::set_current_url`].
+        pub fn current_url() -> Option<&str>;
         pub(crate) fn system_accent() -> crate::SystemAccent;
         /// Whether menu access-key underline cues are currently visible on this window.
         pub fn keyboard_cues() -> bool;
@@ -53,6 +57,14 @@ impl<S: 'static> Runtime<S> {
         pub fn in_window_popup_menus() -> bool;
         pub fn system_increased_contrast() -> bool;
         pub fn system_reduced_transparency() -> bool;
+        /// Host Bold Text accessibility preference ([`Cx::bold_text`]; `false` by default).
+        pub fn bold_text() -> bool;
+        /// Host Button Shapes accessibility preference ([`Cx::button_shapes`]; `false` by default).
+        pub fn button_shapes() -> bool;
+        /// Host Differentiate Without Color accessibility preference ([`Cx::differentiate_without_color`]; `false` by default).
+        pub fn differentiate_without_color() -> bool;
+        /// Host Invert Colors / Smart Invert preference ([`Cx::invert_colors`]; `false` by default).
+        pub fn invert_colors() -> bool;
         /// The host reduced-motion preference set via [`Self::set_system_reduced_motion`] (`false` by
         /// default). Contrast with [`Self::reduced_motion`], which returns the effective committed
         /// value after any per-commit [`Cx::reduced_motion`](crate::Cx::reduced_motion) override.
@@ -90,6 +102,11 @@ impl<S: 'static> Runtime<S> {
         /// ```
         pub fn time_scale() -> f32;
         pub fn system_text_scale() -> f32;
+        /// What [`Cx::system_hour_cycle`] currently reports.
+        pub fn system_hour_cycle() -> crate::HourCycle;
+        /// Whether [`Cx::large_content_viewer_enabled`] currently reports that the iOS Large
+        /// Content Viewer (`UILargeContentViewerInteraction.isEnabled`) is active.
+        pub fn large_content_viewer_enabled() -> bool;
         pub(crate) fn system_scroll_bars_state() -> crate::platform::scroll_bars::SystemScrollBars;
         /// Whether [`Cx::touch_controls`] currently reports native coarse touch controls.
         pub fn touch_controls() -> bool;
@@ -105,6 +122,8 @@ impl<S: 'static> Runtime<S> {
         pub fn emoji_family() -> Option<&str>;
         /// Registered fallback family names for ISO 15924 `script` on this runtime (empty when none).
         pub fn script_fallback(script: impl Into<crate::ScriptTag>) -> &[String];
+        /// Registered default OpenType `(tag, value)` features for `family` on this runtime (empty when none).
+        pub fn family_features(family: impl AsRef<str>) -> &[([u8; 4], u16)];
         /// Whether this runtime blends colours in sRGB-encoded space (`true` by default).
         pub fn srgb_blend() -> bool;
         /// Requested wide-color drawable depth ([`crate::WideColorDepth::Float16`] by default).
@@ -131,6 +150,9 @@ impl<S: 'static> Runtime<S> {
         pub fn reveal_fps() -> f32;
         pub fn fade_stops() -> [f32; 2];
         pub fn font_smoothing() -> crate::FontSmoothing;
+        /// Whether fixed-scale translation/scroll glides may switch Windfoil text to per-pixel
+        /// outlines (`true` by default; `false` on low-fill-rate GPUs).
+        pub fn outline_gliding() -> bool;
         pub fn subpixel_order() -> crate::SubpixelOrder;
         pub fn clear_color() -> [f32; 4];
         /// Current Extended Dynamic Range (EDR) headroom of the display hosting this window, matching
@@ -139,10 +161,34 @@ impl<S: 'static> Runtime<S> {
         /// [`EdrHeadroom::SDR`](crate::EdrHeadroom::SDR) (`1.0`) on SDR displays, unsupported
         /// platforms, and headless runs until set with [`Self::set_edr_headroom`].
         pub fn edr_headroom() -> crate::EdrHeadroom;
+        /// Current compilation readiness status of custom element shader `spec`, matching
+        /// [`Cx::shader_status`](crate::Cx::shader_status). Defaults to
+        /// [`ShaderStatus::Pending`](crate::ShaderStatus::Pending) for unseen specs and in
+        /// headless runs until updated via [`Self::set_shader_status`].
+        pub fn shader_status(spec: &crate::ShaderSpec) -> crate::ShaderStatus;
+        /// Shorthand for `self.shader_status(spec).is_ready()`, matching
+        /// [`Cx::is_shader_ready`](crate::Cx::is_shader_ready).
+        pub fn is_shader_ready(spec: &crate::ShaderSpec) -> bool;
+        /// Current host network reachability snapshot, matching
+        /// [`Cx::network_status`](crate::Cx::network_status). Defaults to
+        /// [`NetworkStatus::UNKNOWN`](crate::NetworkStatus::UNKNOWN) until a platform monitor
+        /// reports or headless tests call [`Self::set_network_status`].
+        pub fn network_status() -> crate::NetworkStatus;
         /// Window-scoped settled rendering tier backing this runtime, or `None` while probing /
         /// pending CPU-first handover or in an unclassified headless/web runtime, matching
         /// [`Cx::render_tier`](crate::Cx::render_tier).
         pub fn render_tier() -> Option<crate::RenderTier>;
+        /// Active per-screen mobile system chrome preferences, matching
+        /// [`Cx::system_chrome`](crate::Cx::system_chrome).
+        pub fn system_chrome() -> crate::SystemChrome;
+    }
+
+    /// Sets what [`Cx::system_chrome`](crate::Cx::system_chrome) reports and queues the update
+    /// for mobile hosts, marking the view dirty when the preferences change. Returns `true` when
+    /// the stored value changed.
+    #[inline(always)]
+    pub fn set_system_chrome(&mut self, chrome: crate::SystemChrome) -> bool {
+        self.core_mut().set_system_chrome(chrome)
     }
 
     runtime_core_forwarders! { @host
@@ -167,6 +213,10 @@ impl<S: 'static> Runtime<S> {
         /// assert!(rt.find("panel-1").is_some());
         /// ```
         pub fn set_window_key(key: Option<&str>);
+        /// Sets what [`Cx::current_url`] and [`Self::current_url`] report in headless tests
+        /// without invoking [`App::on_url_change`](crate::App::on_url_change), marking the view
+        /// and its memos dirty when it changes. Empty strings normalize to `None`.
+        pub fn set_current_url(url: Option<&str>);
         /// Sets the host dark-mode preference reflected in [`Self::env`] and
         /// [`Cx::system_dark`](crate::Cx::system_dark), marking the view dirty when it changes.
         pub fn set_system_dark(dark: bool);
@@ -216,6 +266,27 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         pub fn set_full_screen(full_screen: bool);
+        /// Sets what [`Cx::has_native_menubar`] reports for headless tests, marking the view and
+        /// its memos dirty when it changes.
+        ///
+        /// Native hosts set this automatically (`true` on macOS desktop windows and standard
+        /// OS-decorated Windows windows with an attached Win32 menu bar; `false` on Linux, web,
+        /// mobile, overlays, and custom-titlebar or borderless Windows windows). Headless runs
+        /// default to `false`.
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, Runtime, el};
+        /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+        ///     el().key(if cx.has_native_menubar() { "native" } else { "fallback" }).size(40.0, 20.0)
+        /// }
+        /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+        /// rt.frame(0.0);
+        /// assert!(rt.find("fallback").is_some());
+        /// rt.set_has_native_menubar(true);
+        /// rt.frame(0.0);
+        /// assert!(rt.find("native").is_some());
+        /// ```
+        pub fn set_has_native_menubar(has_native_menubar: bool);
         /// Sets what [`Cx::window_backdrop`] reports for headless tests, marking the view and its
         /// memos dirty when it changes.
         ///
@@ -321,6 +392,14 @@ impl<S: 'static> Runtime<S> {
         pub fn set_system_contrast(contrast: Option<crate::SystemContrast>);
         pub fn set_system_increased_contrast(on: bool);
         pub fn set_system_reduced_transparency(reduced: bool);
+        /// Sets what [`Cx::bold_text`] reports, marking the view and its memos dirty when it changes.
+        pub fn set_bold_text(enabled: bool);
+        /// Sets what [`Cx::button_shapes`] reports, marking the view and its memos dirty when it changes.
+        pub fn set_button_shapes(enabled: bool);
+        /// Sets what [`Cx::differentiate_without_color`] reports, marking the view and its memos dirty when it changes.
+        pub fn set_differentiate_without_color(enabled: bool);
+        /// Sets what [`Cx::invert_colors`] reports, marking the view and its memos dirty when it changes.
+        pub fn set_invert_colors(enabled: bool);
         /// Sets the host reduced-motion preference, marking the view dirty when it changes.
         ///
         /// [`Self::system_reduced_motion`] updates immediately; [`Self::reduced_motion`] and the
@@ -329,6 +408,12 @@ impl<S: 'static> Runtime<S> {
         /// [`Cx::reduced_motion`](crate::Cx::reduced_motion)).
         pub fn set_system_reduced_motion(reduced: bool);
         pub fn set_system_text_scale(scale: f32);
+        /// Overrides the 12/24-hour clock preference reported by [`Cx::system_hour_cycle`] and
+        /// [`Cx::uses_24_hour_time`], marking the view and its memos dirty when it changes.
+        pub fn set_system_hour_cycle(cycle: crate::HourCycle);
+        /// Overrides [`Cx::large_content_viewer_enabled`] for headless tests or native hosts.
+        /// A change re-runs the view and its memos.
+        pub fn set_large_content_viewer_enabled(enabled: bool);
         pub(crate) fn set_system_scroll_bars_state(next: crate::platform::scroll_bars::SystemScrollBars);
         pub fn set_system_scroll_bars(bars: crate::ScrollBars);
         pub fn set_system_scroller_overlay(overlay: bool);
@@ -359,6 +444,13 @@ impl<S: 'static> Runtime<S> {
         /// Sets or clears a per-script fallback font family across every runtime on this thread
         /// (matching [`Tx::set_script_fallback`](crate::Tx::set_script_fallback)).
         pub fn set_script_fallback(script: impl Into<crate::ScriptTag>, family: Option<&str>);
+        /// Sets (or clears when `css` parses to no features) the default OpenType features for
+        /// `family` across every runtime on this thread (matching
+        /// [`Tx::set_family_features`](crate::Tx::set_family_features)).
+        pub fn set_family_features(family: impl AsRef<str>, css: impl AsRef<str>);
+        /// Clears any default OpenType features registered for `family` across every runtime on
+        /// this thread (matching [`Tx::clear_family_features`](crate::Tx::clear_family_features)).
+        pub fn clear_family_features(family: impl AsRef<str>);
         /// Invalidates cached text layouts, memos, and leaf measurements when an external
         /// [`TextMeasurer`](crate::text::TextMeasurer) changes its metrics (for example cell size or
         /// zoom), triggering a full rebuild and relayout on the next frame.
@@ -454,6 +546,10 @@ impl<S: 'static> Runtime<S> {
         /// ```
         pub fn set_reveal_fps(fps: f32);
         pub fn set_font_smoothing(mode: crate::FontSmoothing);
+        /// Controls whether fixed-scale translation/scroll glides may switch Windfoil text to
+        /// per-pixel outlines (`true` by default). Setting this to `false` keeps fixed-scale glides
+        /// on cached atlas quads while actual scale animations still emit per-pixel outlines.
+        pub fn set_outline_gliding(enabled: bool);
         pub fn set_subpixel_order(order: crate::SubpixelOrder);
         /// Overrides the visible unoccluded viewport rectangle `[x, y, width, height]` in logical
         /// window points reported by [`Cx::visible_viewport`](crate::Cx::visible_viewport) (divided
@@ -505,6 +601,13 @@ impl<S: 'static> Runtime<S> {
         /// `reference` normalizes to `None`. Marks the view dirty only when changed and the last
         /// commit read [`Cx::edr_headroom`](crate::Cx::edr_headroom).
         pub fn set_edr_headroom(headroom: crate::EdrHeadroom);
+        /// Overrides the [`ShaderStatus`](crate::ShaderStatus) reported for `spec` by
+        /// [`Cx::shader_status`](crate::Cx::shader_status),
+        /// [`Cx::is_shader_ready`](crate::Cx::is_shader_ready), [`Self::shader_status`], and
+        /// [`Self::is_shader_ready`] (for headless tests or custom embedding hosts). Marks the
+        /// view dirty and notifies the live waker when the status changed for a spec queried by
+        /// the last committed view or a reused `memo` / `region`.
+        pub fn set_shader_status(spec: &crate::ShaderSpec, status: crate::ShaderStatus);
     }
 
     runtime_core_forwarders! { @mut
@@ -532,11 +635,79 @@ impl<S: 'static> Runtime<S> {
         pub(crate) fn follow_font_families() -> bool;
     }
 
+    /// Sets the host [`NetworkStatus`](crate::NetworkStatus) for
+    /// [`Cx::network_status`](crate::Cx::network_status) and [`Self::network_status`], marking
+    /// views/memos dirty when read and firing
+    /// [`App::on_network_change`](crate::App::on_network_change) strictly on real sanitized
+    /// transitions. Returns whether the stored status changed.
+    #[inline(always)]
+    pub fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        let changed = self.with_scoped_driver(|core, app| core.set_network_status(app, status));
+        self.drain_headless_shared_windows();
+        changed
+    }
+
     /// Sets [`App::on_popup_menu`](crate::App::on_popup_menu) on this runtime, for hosts that build
     /// it without an `App` (such as an embedded `LayerHost` drawing pop-up menus in its own layer
     /// when [`Self::set_in_window_popup_menus`] is enabled).
     #[inline(always)]
     pub fn set_on_popup_menu(&mut self, f: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>) { self.hooks.on_popup_menu = f; }
+
+    /// Installs or clears [`App::on_clock_change`](crate::App::on_clock_change) directly on this
+    /// runtime (useful in headless tests or embedded hosts).
+    #[inline(always)]
+    pub fn set_on_clock_change(&mut self, f: Option<fn(&mut S, crate::ClockChangeKind, &mut Tx)>) {
+        self.hooks.on_clock_change = f;
+    }
+
+    /// Builder-style helper installing [`App::on_clock_change`](crate::App::on_clock_change) on
+    /// this runtime.
+    #[inline(always)]
+    pub fn on_clock_change(&mut self, f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) {
+        self.hooks.on_clock_change = Some(f);
+    }
+
+    /// Current reactive clock/time-zone generation reported by
+    /// [`Cx::clock_generation`](crate::Cx::clock_generation).
+    #[inline(always)]
+    pub fn clock_generation(&self) -> u64 {
+        self.core().host.clock_generation.get()
+    }
+
+    /// Delivers a system wall-clock, time-zone, or sleep/wake notification to this runtime:
+    /// increments [`Cx::clock_generation`](crate::Cx::clock_generation), invalidates views and
+    /// memos, invokes `on_clock_change` if registered, and immediately re-evaluates all armed
+    /// wall-clock deadlines.
+    pub fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
+        let (core, mut app) = self.split_mut();
+        core.notify_clock_change_with_driver(&mut app, kind);
+    }
+
+    /// Pins this runtime's virtual wall clock to `at` at its current logical clock, advancing
+    /// lock-step with future [`Self::frame`] steps, for deterministic headless testing of
+    /// wall-clock deadlines and clock jumps.
+    #[inline(always)]
+    pub fn set_wall_time(&mut self, at: crate::time::SystemTime) {
+        let clock = self.core().clock;
+        self.core_mut().frame.set_virtual_wall_time(at, clock);
+    }
+
+    /// Advances this runtime's virtual wall clock by `by` without advancing the logical clock
+    /// (simulating sleep/wake or a forward NTP step).
+    #[inline(always)]
+    pub fn advance_wall_time(&mut self, by: std::time::Duration) {
+        let clock = self.core().clock;
+        self.core_mut().frame.advance_virtual_wall_time(by, clock);
+    }
+
+    /// Returns the runtime's current wall-clock time (virtual when set via
+    /// [`Self::set_wall_time`] / [`Self::advance_wall_time`], or
+    /// [`rune::time::system_now`](crate::time::system_now) live).
+    #[inline(always)]
+    pub fn wall_time(&self) -> crate::time::SystemTime {
+        let clock = self.core().clock;
+        self.core().frame.wall_now(clock)
+    }
 
     /// Sets the host caret blink `(on, off)` durations in seconds, or `None` when the OS
     /// disables caret blinking (steady caret). Non-positive or non-finite values disable blinking.
@@ -573,6 +744,15 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().set_languages(languages.into_iter().map(|s| s.as_ref().to_owned()).collect());
     }
 
+    /// Delivers a browser-like history navigation (`popstate` / `hashchange`) to this runtime in
+    /// headless tests: updates [`Cx::current_url`] / [`Self::current_url`] and invokes
+    /// [`App::on_url_change`](crate::App::on_url_change) when `url` is non-empty and differs
+    /// from the current URL.
+    /// Consecutive identical URLs are deduplicated and return `false`.
+    pub fn notify_url_change(&mut self, url: &str) -> bool {
+        self.with_scoped_driver(|core, app| core.notify_url_change(app, url))
+    }
+
     /// Replaces the entire per-script fallback font map across every runtime on this thread
     /// (matching [`Tx::set_script_fallbacks`](crate::Tx::set_script_fallbacks)).
     #[inline(always)]
@@ -582,5 +762,23 @@ impl<S: 'static> Runtime<S> {
         F: AsRef<str>,
     {
         self.core_mut().set_script_fallback_map(crate::text::build_script_map(entries));
+    }
+
+    /// Sets (or clears when `features` is empty) the default OpenType `(tag, value)` features for
+    /// `family` across every runtime on this thread (matching
+    /// [`Tx::set_family_feature_list`](crate::Tx::set_family_feature_list)).
+    #[inline(always)]
+    pub fn set_family_feature_list(
+        &mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) {
+        self.core_mut().set_family_feature_list(family, features);
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn clear_color_for(&self, target: [f32; 2]) -> [f32; 4] {
+        self.core().clear_color_for(target)
     }
 }

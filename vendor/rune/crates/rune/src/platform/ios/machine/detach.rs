@@ -32,6 +32,13 @@ fn cancel_active_touches(state: &mut State, effects: &mut Effects<Effect>) {
     }
 }
 
+fn clear_hover(state: &mut State, effects: &mut Effects<Effect>) {
+    if state.hovering {
+        state.hovering = false;
+        effects.push(Effect::PointerLeave);
+    }
+}
+
 fn cancel_hardware_keys(state: &mut State, effects: &mut Effects<Effect>) {
     let _ = keys::step_repeat(&mut state.repeat_seq, &mut state.key_repeat, RepeatEvent::Cancel);
     let had_keys = state.held_keys.clear_any();
@@ -58,6 +65,7 @@ pub(super) enum Detach {
 /// wake, its visibility, and its surface. Callers set their own lifecycle flags first.
 pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>, why: Detach) {
     cancel_active_touches(state, effects);
+    clear_hover(state, effects);
     cancel_hardware_keys(state, effects);
     if !matches!(why, Detach::Destroy) && (state.link == LinkState::Running || state.wake_timer.is_some()) {
         state.pending_wake = true;
@@ -95,6 +103,7 @@ pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>
     }
     if attached {
         state.surface = Surface::Detached;
+        state.keyboard_inset_animating = false;
         effects.push(Effect::DetachSurface);
     }
 }
@@ -106,9 +115,11 @@ pub(super) fn attach_surface(
     effects: &mut Effects<Effect>,
 ) {
     state.surface = Surface::Attached { viewport, scale };
+    state.keyboard_inset_animating = false;
     effects.push(Effect::AttachSurface { viewport, scale });
     state.prefs.push_env(effects);
     if !state.display_features.is_empty() { effects.push(Effect::SetDisplayFeatures(state.display_features.clone())); }
+    if let Some(status) = state.network_status { effects.push(Effect::SetNetworkStatus(status)); }
     if state.foreground {
         state.visible = true;
         effects.push(Effect::SetVisible(true));

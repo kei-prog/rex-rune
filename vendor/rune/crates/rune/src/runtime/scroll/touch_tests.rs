@@ -32,15 +32,15 @@ fn a_touch_pan_moves_the_axis_its_first_direction_picks() {
     // tap lets it go or a sideways pan carries on from where it was caught.
     let held = |rt: &Runtime<()>| rt.pointer.touch_scroll().map(|t| (t.id(), t.horizontal(), !t.coasting(), t.origin()));
     rt.scroll.scrolls.get_mut(&strip).unwrap().x.offset = -20.0;
-    *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting { id: strip, horizontal: true });
+    *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting { id: strip, horizontal: true, touch_origin: true });
     let vertical = rt.touch_scroll_start(150.0, 50.0);
-    assert_eq!(held(&rt), Some((strip, true, true, Some(-20.0))), "caught, not handed to the page");
+    assert_eq!(held(&rt), Some((strip, true, true, Some(inv_rubber_band(-20.0, 700.0)))), "caught, not handed to the page");
     rt.touch_scroll_end(vertical, 0.0);
     assert_eq!(held(&rt), Some((strip, true, false, None)), "a tap lets it go back");
     let vertical = rt.touch_scroll_start(150.0, 50.0);
     assert_eq!(rt.touch_scroll_pan(150.0, 50.0, true, vertical), (Some(strip), true));
     rt.touch_scroll_move(strip, 10.0);
-    assert!(rt.scroll.scrolls[&strip].x.offset < -20.0 * 0.55, "still rubber-banding: {}", rt.scroll.scrolls[&strip].x.offset);
+    assert!(rt.scroll.scrolls[&strip].x.offset < -20.0, "pulling further outward continues without backward snap: {}", rt.scroll.scrolls[&strip].x.offset);
     rt.touch_scroll_end(Some(strip), 0.0);
 
     // Caught there, a vertical pan lets the strip go and moves the page.
@@ -72,14 +72,14 @@ fn a_down_holds_the_viewport_under_it_and_stops_its_motion() {
     assert_eq!(effects, vec![TouchEffect::StopAcross(strip), TouchEffect::Halt(page)]);
 
     // A horizontal viewport still settling is caught where the finger lands on it.
-    let mut state = Some(TouchScroll::Coasting { id: strip, horizontal: true });
+    let mut state = Some(TouchScroll::Coasting { id: strip, horizontal: true, touch_origin: true });
     run(&mut state, TouchEvent::Down { across: Some((strip, -20.0)), vertical: Some((page, 7.0)) });
     assert_eq!(state, Some(TouchScroll::Held { id: strip, origin: -20.0, horizontal: true }), "caught, not handed to the page");
 
     // A touch outside every viewport leaves the settling one alone.
-    let mut state = Some(TouchScroll::Coasting { id: strip, horizontal: false });
+    let mut state = Some(TouchScroll::Coasting { id: strip, horizontal: false, touch_origin: true });
     run(&mut state, TouchEvent::Down { across: None, vertical: None });
-    assert_eq!(state, Some(TouchScroll::Coasting { id: strip, horizontal: false }));
+    assert_eq!(state, Some(TouchScroll::Coasting { id: strip, horizontal: false, touch_origin: true }));
 }
 
 #[test]
@@ -106,21 +106,21 @@ fn a_pan_turns_a_held_viewport_into_a_drag_with_the_offset_it_was_caught_at() {
     // With no vertical viewport under it, the horizontal one is left settling.
     let mut state = Some(TouchScroll::Held { id: strip, origin: -20.0, horizontal: true });
     run(&mut state, TouchEvent::Pan { horizontal: false, across: None, vertical: None });
-    assert_eq!(state, Some(TouchScroll::Coasting { id: strip, horizontal: true }));
+    assert_eq!(state, Some(TouchScroll::Coasting { id: strip, horizontal: true, touch_origin: true }));
 }
 
 #[test]
 fn a_lift_starts_the_coast_and_flings_only_the_viewport_it_held() {
     let (page, strip) = (NodeId(1), NodeId(2));
     let mut state = Some(TouchScroll::Dragging { id: page, origin: 0.0, horizontal: false });
-    let effects = run(&mut state, TouchEvent::Up { id: Some(page), velocity: -1200.0 });
-    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false }));
-    assert_eq!(effects, vec![TouchEffect::Fling { id: page, horizontal: false, velocity: -1200.0 }]);
+    let effects = run(&mut state, TouchEvent::Up { id: Some(page), velocity: -1200.0, touch_origin: true });
+    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true }));
+    assert_eq!(effects, vec![TouchEffect::Fling { id: page, horizontal: false, velocity: -1200.0, touch_origin: true }]);
 
     // A lift from another viewport still lets this one go, without a fling.
     let mut state = Some(TouchScroll::Dragging { id: page, origin: 0.0, horizontal: false });
-    assert_eq!(run(&mut state, TouchEvent::Up { id: Some(strip), velocity: 0.0 }), vec![]);
-    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false }));
+    assert_eq!(run(&mut state, TouchEvent::Up { id: Some(strip), velocity: 0.0, touch_origin: true }), vec![]);
+    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true }));
 }
 
 #[test]
@@ -136,10 +136,10 @@ fn a_move_and_a_frame_tick_go_through_step() {
         vec![TouchEffect::Hold { id: page, horizontal: false, overflow: 40.0 }],
         "a held viewport only has its bounds set"
     );
-    let mut state = Some(TouchScroll::Coasting { id: page, horizontal: false });
+    let mut state = Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true });
     assert_eq!(
         run(&mut state, TouchEvent::Tick { id: page, horizontal: false, overflow: 40.0, dt: 1.0 / 60.0 }),
-        vec![TouchEffect::Coast { id: page, horizontal: false, overflow: 40.0, dt: 1.0 / 60.0 }],
+        vec![TouchEffect::Coast { id: page, horizontal: false, overflow: 40.0, dt: 1.0 / 60.0, touch_origin: true }],
         "a coasting one is stepped"
     );
 
@@ -152,9 +152,9 @@ fn a_move_and_a_frame_tick_go_through_step() {
 #[test]
 fn a_coast_reaches_rest_and_nothing_else_is_cleared() {
     let page = NodeId(1);
-    let mut state = Some(TouchScroll::Coasting { id: page, horizontal: false });
+    let mut state = Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true });
     run(&mut state, TouchEvent::Settled { moving: true });
-    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false }), "still moving");
+    assert_eq!(state, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true }), "still moving");
     run(&mut state, TouchEvent::Settled { moving: false });
     assert_eq!(state, None, "came to rest");
 
@@ -410,10 +410,10 @@ fn anchor_shift_event_updates_matching_held_or_dragging_origin_only() {
     run(&mut dragging, TouchEvent::AnchorShift { id: strip, horizontal: true, delta: 40.0 });
     assert_eq!(dragging, Some(TouchScroll::Dragging { id: strip, origin: 28.0, horizontal: true }));
 
-    let mut coasting = Some(TouchScroll::Coasting { id: page, horizontal: false });
+    let mut coasting = Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true });
     assert_eq!(TouchScroll::hold_for(coasting, page, false), TouchHold::Coasting);
     run(&mut coasting, TouchEvent::AnchorShift { id: page, horizontal: false, delta: 40.0 });
-    assert_eq!(coasting, Some(TouchScroll::Coasting { id: page, horizontal: false }));
+    assert_eq!(coasting, Some(TouchScroll::Coasting { id: page, horizontal: false, touch_origin: true }));
 }
 
 #[test]
@@ -438,10 +438,10 @@ fn horizontal_anchor_shift_during_touch_drag_preserves_overscroll_and_origin() {
     assert!(pulled < -40.0, "expected negative horizontal overscroll, got {pulled}");
 
     // Zero-delta shift is a no-op; positive delta keeps rubber-band aligned with TouchEffect::Pan.
-    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 0.0);
+    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 0.0, crate::OverscrollBehavior::Auto);
     assert_eq!(rt.scroll.scrolls[&strip].x.offset, pulled);
 
-    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 40.0);
+    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 40.0, crate::OverscrollBehavior::Auto);
     let shifted = rt.scroll.scrolls[&strip].x.offset;
     assert!(shifted < -20.0, "remains in negative horizontal overscroll: {shifted}");
     rt.touch_scroll_move(strip, 120.0);
@@ -462,7 +462,7 @@ fn horizontal_anchor_shift_during_touch_drag_preserves_overscroll_and_origin() {
     let pulled_right = rt.scroll.scrolls[&strip].x.offset;
     assert!(pulled_right > max_x + 30.0);
 
-    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 40.0);
+    scroll_offset::shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), strip, true, 40.0, crate::OverscrollBehavior::Auto);
     let shifted_right = rt.scroll.scrolls[&strip].x.offset;
     assert!((shifted_right - (pulled_right + 40.0)).abs() < 1e-6);
     rt.touch_scroll_move(strip, -120.0);
@@ -941,4 +941,53 @@ fn reduced_motion_keeps_a_pull_past_the_top_for_pull_to_refresh() {
     rt_fit.frame(FRAME);
     assert_eq!(rt_fit.scroll.scrolls[&fit].offset, 0.0);
     assert!(fit_log.borrow().is_empty(), "non-overflowing viewport must stay at 0: {:?}", fit_log.borrow());
+}
+
+#[test]
+fn touch_scroll_start_reports_caught_momentum_overscroll_and_rtl_velocity_sign() {
+    use crate::{Direction, ScrollSpec, col, el, row};
+    let make = |rtl: bool| {
+        let mut rt = Runtime::new(
+            rtl,
+            |rtl: &bool, _: &mut Cx<bool>| {
+                let tiles = (0..10).fold(row(), |r, i| r.child(el().key(format!("t{i}")).size(100.0, 100.0)));
+                let mut strip = col().key("strip").size(300.0, 100.0).scroll_x().child(tiles);
+                if *rtl { strip = strip.dir(Direction::Rtl); }
+                col().key("page").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false })
+                    .child(strip).child(el().w_full().h(800.0))
+            },
+            (300.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let id = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+        let (page, strip) = (id("page"), id("strip"));
+        (rt, page, strip)
+    };
+    let (mut rt, page, strip) = make(false);
+    // Idle and slow tail (< 120 pt/s) return caught: None.
+    assert_eq!(rt.core_mut().touch_scroll_start(150.0, 50.0), TouchScrollStart { vertical: Some(page), caught: None });
+    let set_v = |rt: &mut Runtime<bool>, v: f32| { let st = rt.scroll.scrolls.get_mut(&page).unwrap(); st.mode = st.mode.to_momentum(v); };
+    set_v(&mut rt, CATCH_MOMENTUM_VEL - 10.0);
+    assert_eq!(rt.core_mut().touch_scroll_start(150.0, 50.0).caught, None);
+    assert_eq!(rt.scroll.scrolls[&page].coast(), 0.0);
+    // Fast vertical coast and vertical overscroll are caught before halting.
+    set_v(&mut rt, 600.0);
+    let fast = rt.core_mut().touch_scroll_start(150.0, 50.0);
+    assert_eq!(fast.caught, Some(CaughtScroll { id: page, horizontal: false, velocity: 600.0 }));
+    assert_eq!(rt.core().caught_finger_velocity(fast.caught.unwrap()), -600.0);
+    assert_eq!(rt.scroll.scrolls[&page].coast(), 0.0);
+    rt.scroll.scrolls.get_mut(&page).unwrap().offset = -12.0;
+    assert_eq!(rt.core_mut().touch_scroll_start(150.0, 50.0).caught, Some(CaughtScroll { id: page, horizontal: false, velocity: 0.0 }));
+    rt.scroll.scrolls.get_mut(&page).unwrap().offset = 0.0;
+    // Horizontal LTR and RTL coasting report exact signed offset velocity and flipped/matched finger sign.
+    rt.scroll.scrolls.get_mut(&strip).unwrap().x.set_coast(500.0);
+    let ltr = rt.core_mut().touch_scroll_start(150.0, 50.0);
+    assert_eq!(ltr.caught, Some(CaughtScroll { id: strip, horizontal: true, velocity: 500.0 }));
+    assert_eq!(rt.core().caught_finger_velocity(ltr.caught.unwrap()), -500.0);
+    let (mut rt_rtl, _, strip_rtl) = make(true);
+    rt_rtl.scroll.scrolls.get_mut(&strip_rtl).unwrap().x.set_coast(500.0);
+    let rtl = rt_rtl.core_mut().touch_scroll_start(150.0, 50.0);
+    assert_eq!(rtl.caught, Some(CaughtScroll { id: strip_rtl, horizontal: true, velocity: 500.0 }));
+    assert_eq!(rt_rtl.core().caught_finger_velocity(rtl.caught.unwrap()), 500.0);
 }

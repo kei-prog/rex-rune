@@ -8,7 +8,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
+#[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
+use accesskit::{ActionHandler, ActivationHandler};
+use accesskit::{ActionRequest, DeactivationHandler, TreeUpdate};
 
 use crate::runtime::Runtime;
 
@@ -38,7 +40,7 @@ mod help_name_tests;
 pub(crate) mod ios;
 #[cfg(test)]
 mod ios_tests;
-mod key_index;
+pub(crate) mod key_index;
 #[cfg(test)]
 mod macos_tests;
 pub(crate) mod node;
@@ -76,6 +78,11 @@ mod macos;
 pub(crate) fn install_macos_app_accessibility() {
     macos::install_app_accessibility();
 }
+/// Whether macOS reports an active assistive client (VoiceOver, Switch Control, or app-level AX).
+#[cfg(all(feature = "accessibility", target_os = "macos"))]
+pub(crate) fn macos_assistive_client_active() -> bool { macos::assistive_client_active() }
+#[cfg(all(not(feature = "accessibility"), target_os = "macos"))]
+pub(crate) fn macos_assistive_client_active() -> bool { false }
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
 mod unix;
 #[cfg(all(feature = "accessibility", target_os = "windows"))]
@@ -363,7 +370,9 @@ impl Shared {
     }
 }
 
+#[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
 pub(super) struct Activation(pub(super) Arc<Shared>);
+#[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
 impl ActivationHandler for Activation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         // The host's thread builds the tree on the wake; the adapter answers with a
@@ -373,7 +382,9 @@ impl ActivationHandler for Activation {
     }
 }
 
+#[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
 pub(super) struct Actions(pub(super) Arc<Shared>);
+#[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
 impl ActionHandler for Actions {
     fn do_action(&mut self, request: ActionRequest) {
         self.0.push(|i| i.push_action(request));

@@ -33,9 +33,9 @@ pub(crate) fn apply_agent_std(cmd: &mut std::process::Command, agent: Option<&Pa
     }
 }
 
-/// Test-only stand-ins for `ssh` and the programs beside it.
+/// Test-only stand-ins for external programs.
 ///
-/// Each program is a symlink to a checked-in shell script that runs a body with
+/// By default the program is a symlink to a checked-in shell script that runs a body with
 /// `sh`, so tests execute a file that is never opened for writing. Another test
 /// forking while a body is written therefore cannot leave a write descriptor on
 /// the executed inode, which Linux refuses to run with `ETXTBSY`.
@@ -49,12 +49,19 @@ pub(crate) mod fake_tool {
         "/tests/data/ssh-fixture/shell-tool"
     );
 
-    /// Makes `path` a stand-in program that runs `body` with `sh`.
-    pub(crate) fn write(path: &Path, body: &str) -> PathBuf {
+    /// Write only the script body for a wrapper or a standalone installer fixture.
+    pub(crate) fn write_body(path: &Path, body: &str) -> PathBuf {
         let name = path.file_name().expect("a fixture program has a name");
         let mut body_name = OsString::from(name);
         body_name.push(".body");
-        std::fs::write(path.with_file_name(body_name), body).unwrap();
+        let script = path.with_file_name(body_name);
+        std::fs::write(&script, body).unwrap();
+        script
+    }
+
+    /// Makes `path` a stand-in program that runs `body` with `sh`.
+    pub(crate) fn write(path: &Path, body: &str) -> PathBuf {
+        write_body(path, body);
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

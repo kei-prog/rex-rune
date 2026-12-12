@@ -914,7 +914,7 @@ fn a_finger_pans_a_filtered_switcher_and_carries_a_row_only_where_rows_drag() {
         assert!(!has(&rt, "drag-insertion"), "filtered={filtered}");
         assert!(switcher_open(&rt), "neither a pan nor a drop is a tap");
 
-        // A tap is still a press on the row: the second row wholly in view.
+        // Aim at the second row wholly in view.
         use rune::TouchPhase::*;
         let drawn = rt.elements();
         let (tapped, tap) = rt
@@ -935,9 +935,20 @@ fn a_finger_pans_a_filtered_switcher_and_carries_a_row_only_where_rows_drag() {
             })
             .nth(1)
             .expect("a session row in view");
-        rt.touch(2, Started, tap.0, tap.1, 1.);
+        if filtered {
+            // The pan is still coasting. Rune catches it on the first tap without
+            // activating the row moving under the finger.
+            rt.touch(2, Started, tap.0, tap.1, 1.);
+            frame(&mut rt);
+            rt.touch(2, Ended, tap.0, tap.1, 1.05);
+            settle(&mut rt);
+            assert!(navigated(&rx).is_empty());
+            assert!(switcher_open(&rt));
+        }
+        // A tap on a stationary row selects it, handle or not.
+        rt.touch(3, Started, tap.0, tap.1, 1.2);
         frame(&mut rt);
-        rt.touch(2, Ended, tap.0, tap.1, 1.05);
+        rt.touch(3, Ended, tap.0, tap.1, 1.25);
         settle(&mut rt);
         assert_eq!(navigated(&rx), [tapped], "filtered={filtered}");
     }

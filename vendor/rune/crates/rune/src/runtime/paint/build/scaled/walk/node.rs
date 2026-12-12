@@ -146,8 +146,8 @@ impl RuntimeCore {
             None
         };
         let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
-        let own_rotate_y = presented_rotate_y(&self.scene, n);
-        let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
+        let (own_rotate_x, own_rotate_y) = (presented_rotate_x(&self.scene, n), presented_rotate_y(&self.scene, n));
+        let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_x == 0.0 && own_rotate_y == 0.0 && !n.vis.has_transform_3d() && !n.vis.has_layer_affine();
         let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
         let ratio_aligned = mode.ratio().is_some_and(|rt| ((own_sc - 1.0).abs() <= 1e-5 || screen_fit == pose::ScreenFit::Box) && (sc - rt).abs() <= 1e-5 && anchor == anchor_to);
         let mut r = if can_snap && (unscaled || ratio_aligned) {
@@ -165,7 +165,7 @@ impl RuntimeCore {
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
 
         let turn_pivot = pose::turn_pivot(flight_dest, n.vis.origin, rect_pt, centre_to, s);
-        let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_y, &n.vis, turn_pivot, sc * s);
+        let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_x, own_rotate_y, &n.vis, turn_pivot, sc * s);
         let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
             (None, 0)
         } else {
@@ -208,10 +208,14 @@ impl RuntimeCore {
         }
         let radii = p.radius.0.map(|v| v * sc * s);
         let mut unused_growth = None;
-        let mixed_mask_fade = self.apply_node_mask_and_row_fade(
-            i, &p, r, sc * s, -1.0, false, None, &mut unused_growth,
-            (&mut clip, &mut fade, &mut fade_origin),
-        );
+        let mixed_mask_fade = if !p.mask.is_none() {
+            self.apply_node_mask_and_row_fade(
+                i, &p, r, sc * s, -1.0, false, None, &mut unused_growth,
+                (&mut clip, &mut fade, &mut fade_origin),
+            )
+        } else {
+            None
+        };
         let m = filter_margin + 2.0;
         let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s) };
         let visible = match node_turn {
@@ -248,7 +252,7 @@ impl RuntimeCore {
             fade_origin: &mut fade_origin,
             rounded: &mut rounded,
             isolate: &mut isolate,
-            mixed_mask_fade,
+            mixed_mask_fade: mixed_mask_fade.as_ref(),
             layers: &mut pass.layers,
             active_cache: &mut pass.active_cache,
         });
@@ -298,7 +302,26 @@ impl RuntimeCore {
         if (eff_brightness - 1.0).abs() > 1e-6 {
             blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend);
         }
-        let eff_color_matrix = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+        let smart_invert_exempt = if self.host.system_invert_colors {
+            self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
+        } else {
+            false
+        };
+        let eff_color_matrix = {
+            let resolved = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+            if smart_invert_exempt != pcold.smart_invert_exempt {
+                let inv = crate::color_matrix::ColorMatrix::invert(1.0);
+                match resolved {
+                    Some(m) => {
+                        let combined = m.then(inv);
+                        (!combined.is_identity()).then_some(combined)
+                    }
+                    None => Some(inv),
+                }
+            } else {
+                resolved
+            }
+        };
         if let Some(matrix) = eff_color_matrix {
             blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend);
         }
@@ -356,10 +379,8 @@ impl RuntimeCore {
         if mask >= 0.0 {
             let mut next_clip = clip;
             next_clip[3] = next_clip[3].min(r[3]);
-            let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i).then(|| {
-                let inset = self.fold_lift_clip_top(i);
-                if inset > 0.0 { (r[1] + inset * sc * s).floor() } else { r[1] }
-            });
+            let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i)
+                .then(|| self.fold_lift_clip_top_px(i, r, sc * s));
             if let Some(top) = lift_top {
                 next_clip[1] = next_clip[1].max(top);
             }
@@ -428,7 +449,7 @@ impl RuntimeCore {
             self.paint.unturned_drawn[i] = (r.map(|v| v / s), full_clip);
         }
         (next_cold.first_fade, next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (kids_fade, hit_fade, hit_origin, fade, fade_origin);
-        (next_cold.rounded, next_cold.outer, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.brightness, next_cold.color_matrix) = (rounded, outer, anchor, anchor_to, blur, eff_brightness, eff_color_matrix);
+        (next_cold.rounded, next_cold.outer, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.brightness, next_cold.color_matrix, next_cold.smart_invert_exempt) = (rounded, outer, anchor, anchor_to, blur, eff_brightness, eff_color_matrix, smart_invert_exempt);
         (next_cold.cover, next_cold.pressed, next_cold.press_to, next_cold.snap_parent, next_cold.screen_units) = (cover_offset, pressed, press_to, None, screen_units);
         let clip_id = self.paint.store_inh_clips(if is_sub_root { inh::CLIP_DEFAULT } else { parent_clip_id }, full_clip, clip, &mut next_cold);
         let cold_idx = self.paint.store_inh_cold(if is_sub_root { 0 } else { parent_cold }, next_cold);

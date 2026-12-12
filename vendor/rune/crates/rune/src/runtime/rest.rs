@@ -99,7 +99,6 @@ impl hit::HitState {
         self.clear_grids();
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn release_hidden(&mut self) {
         self.hits = Vec::new();
         self.wheel_hits = Vec::new();
@@ -213,10 +212,10 @@ impl RuntimeCore {
 
     /// Releases CPU glyph/icon/image atlas backing stores and rest-retained text, layout, paint,
     /// and hit-test caches when a closed/hidden window drops its GPU (`Host::release`,
-    /// `release_gpu_when_closed`). Preserves node identities, focus, scroll offsets, editing
-    /// state, scene tracks, and background timers/wakes, and marks the view dirty so the next
-    /// `build_for_show()` or visible frame rebuilds and re-uploads cleanly on reopen.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// `release_gpu_when_closed`) or a browser tab hides (`platform/web/input/dom.rs::commit_hidden`).
+    /// Preserves node identities, focus, scroll offsets, editing state, scene tracks, and
+    /// background timers/wakes, and marks the view dirty so the next `build_for_show()` or visible
+    /// frame rebuilds and re-uploads cleanly on reopen.
     pub(crate) fn release_hidden(&mut self) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.drop_images();
@@ -228,6 +227,7 @@ impl RuntimeCore {
         }
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
+        self.tree.nodes_changed();
         self.tree.built = false;
         self.instances = Vec::new();
         self.marks = Vec::new();
@@ -351,18 +351,41 @@ impl RuntimeCore {
     /// overlay rests (`window::rest`). Callers resting an unseen/hidden surface call
     /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
     pub(crate) fn rest(&mut self) {
+        self.rest_inner(false);
+    }
+
+    /// Unseen rest (`GiveBackAll`) while a GPU image budget is active: demotes all image heads to
+    /// `Volatile` (keeping shared tails resident) instead of dropping every image handle and atlas
+    /// page, so re-showing the window draws visible images immediately with zero reload.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn rest_unseen(&mut self) {
+        self.rest_inner(true);
+    }
+
+    /// Trims budgeted GPU image residency in response to OS memory pressure (`Warning` demotes
+    /// offscreen heads to volatile; `Critical` frees volatile and offscreen heads immediately).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
+        self.images.on_memory_pressure(critical, unseen);
+    }
+
+    fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.prune_path_ids();
         self.tree.rest(true, !self.commit.memo.is_empty());
         self.commit.rest();
         self.touch_visible_glyph_cache();
         self.text.rest();
-        let moved = self.images.rest_with_moves();
-        if !moved.is_empty() {
-            self.remap_compacted_image_uvs(&moved);
-            self.paint.keep.cycles.bump_paint();
-            self.paint.keep.invalidate();
-            self.paint.fast.invalidate_idle();
+        if unseen_budgeted {
+            self.images.rest_unseen();
+        } else {
+            let moved = self.images.rest_with_moves();
+            if !moved.is_empty() {
+                self.remap_compacted_image_uvs(&moved);
+                self.paint.keep.cycles.bump_paint();
+                self.paint.keep.invalidate();
+                self.paint.fast.invalidate_idle();
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rewind) = self.motion.rewind() {
@@ -463,7 +486,6 @@ impl RuntimeCore {
 
     /// Drains any custom [`ShaderSpec`](crate::ShaderSpec)s queued via [`Tx::prewarm_shader`] or
     /// [`Tx::prewarm_shaders`].
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn take_prewarm_shaders(&self) -> Vec<crate::ShaderSpec> {
         self.host.companion.take_prewarm_shaders()
@@ -528,6 +550,7 @@ impl RuntimeCore {
             let Some(f) = read.take() else { continue };
             let (mut one, stall) = self.begin_update(app);
             if self.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     f(app.states(), usage, &mut one);
                 })) {

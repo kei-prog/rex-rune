@@ -70,7 +70,7 @@ impl El {
                 || c.replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
                 || c.a11y_replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
         });
-        let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0 || projection_crosses_paragraph;
+        let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || t.cold.text_path.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0 || projection_crosses_paragraph;
         if whole || dirs.iter().all(|&(d, _)| d == dirs[0].0) {
             return self;
         }
@@ -156,19 +156,35 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
                 let (cs, ce) = (b.start < a32, b.end > b32);
                 let mut style = b.style;
                 if cs || ce {
-                    let c = style.corner_radii();
                     style = style
                         .pad_x(if cs { 0.0 } else { style.pad_left() }, if ce { 0.0 } else { style.pad_right() })
-                        .corners([
-                            if cs { 0.0 } else { c[0] },
-                            if ce { 0.0 } else { c[1] },
-                            if ce { 0.0 } else { c[2] },
-                            if cs { 0.0 } else { c[3] },
-                        ]);
+                        .with_open_edges(cs, ce);
                 }
                 Some(crate::text::SpanBoxRun { start, end, style })
             }).collect();
-            rare.highlights = src_rare.highlights.iter().filter_map(|h| clip(h.start, h.end).map(|(start, end)| crate::text::TextHighlight { start, end, ..h.clone() })).collect();
+            rare.highlights = src_rare.highlights.iter().filter_map(|h| {
+                if h.is_caret() {
+                    let in_para = (a32 <= h.start && h.start <= b32) || (last && h.start > b32);
+                    in_para.then(|| {
+                        let at = h.start.min(b32) - a32;
+                        crate::text::TextHighlight {
+                            start: at,
+                            end: at,
+                            authored_start: at,
+                            authored_end: at,
+                            ..h.clone()
+                        }
+                    })
+                } else {
+                    clip(h.start, h.end).map(|(start, end)| crate::text::TextHighlight {
+                        start,
+                        end,
+                        authored_start: start,
+                        authored_end: end,
+                        ..h.clone()
+                    })
+                }
+            }).collect();
             rare.line_fills = src_rare.line_fills.iter().filter_map(|f| clip(f.start, f.end).map(|(start, end)| crate::el::LineFill { start, end, ..*f })).collect();
             // A chip lies inside one line; one across a newline has no paragraph to sit in.
             rare.pills = src_rare.pills.iter().filter(|c| a32 <= c.start && c.end <= b32).map(|c| crate::text::PillChip { start: c.start - a32, end: c.end - a32, ..c.clone() }).collect();

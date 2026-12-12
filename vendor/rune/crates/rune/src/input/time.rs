@@ -36,7 +36,7 @@ pub(crate) fn is_web_dom_input(kind: &str) -> bool {
     matches!(
         kind,
         "edit" | "preedit" | "selection" | "ime" | "secure" | "secure_replace" | "autofill"
-            | "key" | "paste" | "a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value" | "leave" | "wheel_page" | "hover" | "pointer_motion"
+            | "key" | "tab_enter" | "paste" | "a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value" | "leave" | "wheel_page" | "hover" | "pointer_motion"
             | "file_drag_over" | "file_drag_leave" | "file_drop"
     )
 }
@@ -92,8 +92,9 @@ pub(crate) fn arrived(event: &winit::event::WindowEvent) -> Option<Scope> {
     if let Some(given) = person_input(event) {
         crate::marks::first_input(given);
     }
-    LAST.with(|c| c.set(Some(crate::time::now())));
-    Some(scope(Some(native(kind).unwrap_or_else(crate::time::now))))
+    let now = crate::time::now();
+    LAST.with(|c| c.set(Some(now)));
+    Some(scope(Some(native(kind).unwrap_or(now))))
 }
 
 /// The kind of input a person gave, for the startup spans' `startup.input.first`: a key or button

@@ -3,19 +3,28 @@
 
 use std::sync::Arc;
 
-use winit::event::{ElementState, TouchPhase, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::window::Window;
 
-use super::{performance_now, sync_key, sync_secondary, sync_wheel};
+use super::{performance_now, sync_key, sync_secondary, sync_tab_exit, sync_wheel};
 use crate::platform::web::{Running, pointer_telemetry};
 use crate::platform::web_math;
 
 impl Running {
     pub(in crate::platform::web) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
-        if let Some(redraw) = self.in_canvas_window_input(event, window) { return self.frame_touch.mark_full_if(redraw); }
+        let wheel_meta = match event {
+            WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(pos), .. } => {
+                let scale = window.scale_factor();
+                (scale.is_finite() && scale > 0.0)
+                    .then(|| super::take_web_wheel_meta(&self.input.handle, pos.x / scale, pos.y / scale))
+                    .flatten()
+            }
+            _ => None,
+        };
+        if let Some(redraw) = self.in_canvas_window_input(event, window, wheel_meta) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
-        let (mut immediate, mut is_key_down) = (false, false);
+        let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);
         match event {
             WindowEvent::ModifiersChanged(mods) => {
                 return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
@@ -35,6 +44,10 @@ impl Running {
                 }
             }
             WindowEvent::MouseInput { button, state, .. } if !self.app.rt().touching() => {
+                let _drained = self.drain_native_view_focus();
+                if *state == ElementState::Pressed && self.native_views.has_hosted_first_responder() {
+                    self.native_views.schedule_reclaim_on_rune_press();
+                }
                 immediate = true;
                 let mapped_button = crate::window::pointer_button(*button);
                 // Off the pointer map's plane, or with no pointer, only a release is handled.
@@ -93,11 +106,12 @@ impl Running {
                 // desktop mouse wheels so WheelLock uses its idle timeout.
                 let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
-                let input = crate::input::host_events::web_mouse_wheel_input_with_cancel(
+                let input = crate::input::host_events::web_mouse_wheel_input_with_meta(
                     *delta, phase, cancelled, scale,
                     crate::window::map_mods(self.input.mods),
                     self.input.is_mac,
                     points,
+                    wheel_meta,
                 );
                 let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
@@ -117,7 +131,11 @@ impl Running {
                 // derives `Tx::key_base` from `KeyboardEvent.key` when unmodified (or for shifted
                 // letters) while physical US positions arrive in `physical_key`.
                 is_key_down = event.state == ElementState::Pressed;
-                if is_key_down { self.app.rt_mut().take_key_consumed(); }
+                if is_key_down {
+                    let rt = self.app.rt_mut();
+                    rt.take_key_consumed();
+                    rt.take_tab_exit();
+                }
                 if !self.app.keyboard(event, self.input.mods) {
                     if is_key_down { sync_key(&self.input.handle, false); }
                     return false;
@@ -131,19 +149,30 @@ impl Running {
             // On a canvas as tall as its content the browser takes vertical pans and cancels the
             // touch; taps and horizontal drags stay Rune's.
             WindowEvent::Touch(touch) => {
+                let was_touch_pan = matches!(touch.phase, TouchPhase::Moved)
+                    && self.app.rt().touch_pan_active_for(touch.id);
                 let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, self.app.rt().zoom());
-                let event_time = web_math::web_touch_event_time(self.app.rt().now_clock(), ts_ms, performance_now());
-                let ended_in_menu = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_in_menu();
+                let is_finger = telemetry.as_ref().is_none_or(|t| t.kind == crate::PointerKind::Touch);
+                let (rt_now, perf_now_ms) = match crate::input::time::current()
+                    .and_then(|at| crate::time::instant_page_ms(at).map(|ms| (self.app.rt().input_clock(), ms)))
+                {
+                    Some(pair) => pair,
+                    None => (self.app.rt().now_clock(), performance_now()),
+                };
+                let event_time = web_math::web_touch_event_time(rt_now, ts_ms, perf_now_ms);
+                let suppress_activate = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_suppresses_activation();
                 self.app.touch_at_with(touch, event_time, telemetry);
                 self.sync_touch_hold();
+                touch_scroll_only = was_touch_pan && is_finger && self.app.rt().touch_pan_active_for(touch.id);
                 // A tap is a user activation: links, the clipboard and focus act before the handler
-                // returns. Lifting the finger after a long press opened a menu leaves DOM focus in
-                // the menu; in a page only a tap that left something focused needs activation.
+                // returns. Lifting the finger after a long press opened a menu or after catching a
+                // coasting scroll leaves DOM focus alone; in a page only a tap that left something
+                // focused needs activation.
                 if matches!(touch.phase, TouchPhase::Ended) {
                     activate = crate::input::host_events::web_touch_end_activate(
                         self.app.rt(),
                         self.input.document,
-                        ended_in_menu,
+                        suppress_activate,
                     );
                     immediate = true;
                 }
@@ -154,18 +183,25 @@ impl Running {
         // commit before the DOM handler returns (clipboard, links and keyboard focus).
         if immediate {
             self.app.frame(0.0);
-            if is_key_down { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
+            if is_key_down {
+                let rt = self.app.rt_mut();
+                sync_key(&self.input.handle, rt.take_key_consumed());
+                if rt.take_tab_exit().is_some() {
+                    sync_tab_exit(&self.input.handle);
+                }
+            }
             self.commit_requests(window);
             let focus = web_math::focus_policy::should_activate_web_for_policy(activate, self.app.rt(), self.input.preserve_host_focus);
             self.sync_input(focus);
+            self.sync_native_views();
             let rt = self.app.rt();
             if !rt.pointer_locked() {
                 self.cursor.apply(window, rt.cursor(), rt.pointer().is_some());
             }
-        } else if matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::Touch(_)) {
+        } else if matches!(event, WindowEvent::MouseInput { .. }) || (matches!(event, WindowEvent::Touch(_)) && !touch_scroll_only) {
             self.sync_click_through_state();
         }
-        if matches!(event, WindowEvent::MouseWheel { .. }) { self.frame_touch.mark_wheel(); } else { self.frame_touch.mark_full(); }
+        if matches!(event, WindowEvent::MouseWheel { .. }) || touch_scroll_only { self.frame_touch.mark_scroll(); } else { self.frame_touch.mark_full(); }
         true
     }
 }

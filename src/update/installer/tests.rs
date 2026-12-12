@@ -1,4 +1,5 @@
 use super::*;
+use crate::ssh::fake_tool;
 use std::net::TcpListener;
 use std::sync::{
     Arc,
@@ -497,14 +498,28 @@ fn interrupt(layout: &InstallLayout, replaced: usize, running_test_binary: bool)
     }
 }
 
+/// The updater copies and renames standalone binaries. Only the install
+/// child opens the executable for writing, so sibling tests cannot inherit it.
+fn write_standalone_tool(path: &Path, body: &str) {
+    let script = fake_tool::write_body(path, body);
+    assert!(
+        Command::new("install")
+            .arg("-m755")
+            .arg(script)
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 #[test]
 fn manual_install_repair_supersedes_interrupted_update() {
     let (_temp, temp) = temp_dir();
     let layout = layout(&temp);
     interrupt(&layout, 5, false);
     let repair = temp.join("repair-binary");
-    fs::write(&repair, b"#!/bin/sh\necho 'rex-rune 99.0.0'\n").unwrap();
-    fs::set_permissions(&repair, fs::Permissions::from_mode(0o755)).unwrap();
+    write_standalone_tool(&repair, "#!/bin/sh\necho 'rex-rune 99.0.0'\n");
     assert!(
         Command::new("bash")
             .arg(concat!(
@@ -765,8 +780,7 @@ fn recovery_subprocess() {
 fn binary_version_has_deadline_and_glibc_is_checked_before_install() {
     let (_temp, temp) = temp_dir();
     let binary = temp.join("hang");
-    fs::write(&binary, b"#!/bin/sh\nwhile :; do :; done\n").unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    fake_tool::write(&binary, "#!/bin/sh\nwhile :; do :; done\n");
     let start = Instant::now();
     let error = binary_version(&binary, Duration::from_millis(60)).unwrap_err();
     assert!(error.to_string().contains("timed out"));
@@ -1012,8 +1026,7 @@ fn legacy_install(temp: &Path) -> (PathBuf, PathBuf) {
     let (bin, data) = (temp.join(".local/bin"), temp.join(".local/share"));
     fs::create_dir_all(&bin).unwrap();
     let binary = bin.join("rex-linux");
-    fs::write(&binary, b"#!/bin/sh\necho 'rex-linux 99.0.0'\n").unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    write_standalone_tool(&binary, "#!/bin/sh\necho 'rex-linux 99.0.0'\n");
     let legacy = |path: &str| data.join(path.replace("rex-rune", "rex-linux"));
     for (path, _) in INSTALL_FILES {
         if path.is_empty() {

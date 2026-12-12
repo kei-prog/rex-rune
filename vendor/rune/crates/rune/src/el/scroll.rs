@@ -377,6 +377,35 @@ impl El {
         self
     }
 
+    /// On a scroll viewport, called with whether its vertical scroll offset stands strictly below
+    /// `threshold` points from the top (`offset_y < threshold.max(0.0)`): once after its first
+    /// layout, then only when that boolean changes, never per frame.
+    pub fn on_near_top<S: 'static>(
+        self,
+        threshold: f32,
+        f: impl Fn(&mut S, bool) + 'static,
+    ) -> Self {
+        self.on_near_top_if(threshold, move |s, near| {
+            f(s, near);
+            true
+        })
+    }
+
+    /// Like [`Self::on_near_top`], but the callback returns whether its report changed the view.
+    /// Returning `false` triggers zero view rebuilds (including on the initial report after mount).
+    /// Negative and `NaN` thresholds clamp to `0.0`.
+    pub fn on_near_top_if<S: 'static>(
+        mut self,
+        threshold: f32,
+        f: impl Fn(&mut S, bool) -> bool + 'static,
+    ) -> Self {
+        self.handlers.on_near_top = Some((
+            threshold.max(0.0),
+            Rc::new(move |s, near| f(downcast::<S>(s), near)),
+        ));
+        self
+    }
+
     /// On a scroll viewport, fade its top and bottom edges over `width` points (16–32 reads well),
     /// each only while content is hidden under it: the fade's strength is the hidden extent / 15
     /// points, so a viewport at its top (or bottom, or stuck to it) shows that edge hard. Replaces
@@ -637,6 +666,24 @@ pub(crate) struct ScrollEdges {
     pub(crate) x_wheel: bool,
     /// Explicit drag edge auto-scroll configuration (`None` = default for active payload drags).
     pub(crate) drag_auto_scroll: Option<DragAutoScroll>,
+    /// Horizontal overscroll behavior (`El::overscroll_behavior`, `El::overscroll_behavior_x`).
+    pub(crate) overscroll_x: OverscrollBehavior,
+    /// Vertical overscroll behavior (`El::overscroll_behavior`, `El::overscroll_behavior_y`).
+    pub(crate) overscroll_y: OverscrollBehavior,
+    /// Soft-keyboard dismissal policy on touch drags (`El::keyboard_dismiss_mode`).
+    pub(crate) keyboard_dismiss: KeyboardDismissMode,
+}
+
+impl ScrollEdges {
+    /// Configured [`OverscrollBehavior`] on `horizontal` (`true` = X, `false` = Y).
+    #[inline]
+    pub(crate) const fn overscroll(&self, horizontal: bool) -> OverscrollBehavior {
+        if horizontal {
+            self.overscroll_x
+        } else {
+            self.overscroll_y
+        }
+    }
 }
 
 /// The axes a scroll viewport moves on: `El::scroll` (vertical), `El::scroll_x`, `El::scroll_xy`.
@@ -661,12 +708,46 @@ impl ScrollAxes {
     }
 }
 
+mod keyboard_dismiss;
+pub use keyboard_dismiss::KeyboardDismissMode;
+
+mod overscroll;
+pub use overscroll::OverscrollBehavior;
+
 mod snap;
 pub use snap::*;
+
+/// Row index ranges currently visible in a virtual list's scroll viewport, reported to
+/// [`El::on_visible_rows_detail`] and [`El::on_visible_rows_detail_handler`].
+///
+/// Both ranges are measured against the list's scroll viewport after applying any active stuck
+/// leading/trailing sticky cover (such as [`El::sticky_top`] or [`El::sticky_bottom`]) combined
+/// via `max` with any explicit [`El::visible_rows_inset`] leading and trailing insets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleRows {
+    /// Index range of rows that overlap the inset viewport (including partially visible edge
+    /// rows). Empty ranges are normalized to `0..0`.
+    pub overlapping: std::ops::Range<usize>,
+    /// Index range of rows wholly contained within the inset viewport (within a 1 pt tolerance
+    /// for fractional scroll offsets). Always a sub-range of `overlapping`; empty when no row
+    /// fits completely inside the inset viewport (normalized to `0..0`).
+    pub fully_visible: std::ops::Range<usize>,
+}
+
+impl Default for VisibleRows {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            overlapping: 0..0,
+            fully_visible: 0..0,
+        }
+    }
+}
 
 pub(crate) type AtBottomFn = Rc<dyn Fn(crate::states::States<'_>, bool) -> bool>;
 pub(crate) type VisibleRowsFn =
     Rc<dyn Fn(crate::states::States<'_>, std::ops::Range<usize>) -> bool>;
+pub(crate) type VisibleRowsDetailFn = Rc<dyn Fn(crate::states::States<'_>, VisibleRows) -> bool>;
 
 #[cfg(test)]
 #[path = "scroll_tests.rs"]

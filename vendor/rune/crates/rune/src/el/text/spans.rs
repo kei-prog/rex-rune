@@ -424,20 +424,35 @@ impl El {
         }
         self
     }
-    /// A paint-only [`TextHighlight`](crate::TextHighlight) over bytes of the text.
+    /// A paint-only [`TextHighlight`](crate::TextHighlight) over bytes of the text, or a collapsed
+    /// caret marker ([`TextHighlight::caret`](crate::TextHighlight::caret)).
     ///
-    /// Drawn from the shaped layout's glyph boxes without splitting runs, so adding, moving or
-    /// clearing highlights never reshapes text or shifts line breaks.
+    /// Drawn from the shaped layout's glyph or cursor boxes without splitting runs, so adding,
+    /// moving or clearing highlights never reshapes text or shifts line breaks. On a
+    /// [`text_input`], byte offsets are relative to `edit.text` and shift across concealed ranges
+    /// and any active IME preedit.
     pub fn text_highlight(mut self, highlight: crate::text::TextHighlight) -> Self {
-        if let Some(t) = &mut self.text && highlight.start < highlight.end {
+        if highlight.start >= highlight.end && !highlight.is_caret() {
+            return self;
+        }
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.highlights.push(highlight);
+            self.sync_input_highlights();
+        } else if let Some(t) = &mut self.text {
             t.cold.highlights.push(highlight);
         }
         self
     }
     /// Paint-only [`TextHighlight`](crate::TextHighlight)s over bytes of the text (see [`El::text_highlight`]).
     pub fn text_highlights(mut self, highlights: impl IntoIterator<Item = crate::text::TextHighlight>) -> Self {
-        for h in highlights {
-            self = self.text_highlight(h);
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            let before = inp.highlights.len();
+            inp.highlights.extend(highlights.into_iter().filter(|h| h.start < h.end || h.is_caret()));
+            if inp.highlights.len() != before {
+                self.sync_input_highlights();
+            }
+        } else if let Some(t) = &mut self.text {
+            t.cold.highlights.extend(highlights.into_iter().filter(|h| h.start < h.end || h.is_caret()));
         }
         self
     }
@@ -482,13 +497,14 @@ impl El {
         }
         self
     }
-    /// Overrides the font family over UTF-8 byte `range` of a [`text`](crate::text()) or
-    /// [`rich`] element (accepts [`Family`](crate::Family), [`SpanFamily`](crate::SpanFamily),
-    /// `&str`, or `String`).
+    /// Overrides the font family over UTF-8 byte `range` of a [`text`](crate::text()), [`rich`],
+    /// or [`text_input`] element (accepts [`Family`](crate::Family),
+    /// [`SpanFamily`](crate::SpanFamily), `&str`, or `String`).
     ///
     /// Named families not registered via `AppSpec::fonts` / `add_font` load lazily from the
     /// system on first use, just as [`Family::Named`](crate::Family::Named) on an element does.
-    /// Ignored on [`text_input`] fields.
+    /// On [`text_input`] fields, byte offsets are relative to `edit.text`, shift across concealed
+    /// ranges, replacements, and active IME preedit, and are cleared while masked (`.secure()`).
     pub fn span_family(self, range: std::ops::Range<usize>, family: impl Into<crate::text::SpanFamily>) -> Self {
         self.span_style(crate::text::SpanStyle::new(range.start, range.end).family(family))
     }
@@ -500,12 +516,14 @@ impl El {
         self.span_styles(families.into_iter().map(|(r, f)| crate::text::SpanStyle::new(r.start, r.end).family(f)))
     }
     /// Adds or overrides one OpenType feature `(tag, value)` (for example `(*b"tnum", 1)` or
-    /// `(*b"smcp", 1)`) over UTF-8 byte `range` on top of the element's features.
+    /// `(*b"smcp", 1)`) over UTF-8 byte `range` on top of the element's features. On
+    /// [`text_input`] fields, offsets map over `edit.text` like [`El::span_family`].
     pub fn span_feature(self, range: std::ops::Range<usize>, tag: [u8; 4], value: u16) -> Self {
         self.span_style(crate::text::SpanStyle::new(range.start, range.end).feature(tag, value))
     }
     /// Adds or overrides OpenType `(tag, value)` features over UTF-8 byte `range` on top of the
-    /// element's features.
+    /// element's features. On [`text_input`] fields, offsets map over `edit.text` like
+    /// [`El::span_family`].
     pub fn span_features(
         self,
         range: std::ops::Range<usize>,
@@ -514,7 +532,8 @@ impl El {
         self.span_style(crate::text::SpanStyle::new(range.start, range.end).features(features))
     }
     /// Parses a CSS `font-feature-settings` string (for example `"'tnum' 1, 'smcp' 1"`) and layers
-    /// its features over UTF-8 byte `range` on top of the element's features.
+    /// its features over UTF-8 byte `range` on top of the element's features. On [`text_input`]
+    /// fields, offsets map over `edit.text` like [`El::span_family`].
     pub fn span_features_css(self, range: std::ops::Range<usize>, css: &str) -> Self {
         self.span_style(crate::text::SpanStyle::new(range.start, range.end).features_css(css))
     }
@@ -547,8 +566,13 @@ impl El {
         self.span_style(crate::text::SpanStyle::new(range.start, range.end).line_height_mode(mode))
     }
     /// Attaches a per-range [`SpanStyle`](crate::SpanStyle) (font family, OpenType features,
-    /// inline baseline offset, and/or line-height mode) to a [`text`](crate::text()) or [`rich`]
-    /// element. Ignored on [`text_input`].
+    /// letter spacing, inline baseline offset, and/or line-height mode) to a
+    /// [`text`](crate::text()), [`rich`], or [`text_input`] element.
+    ///
+    /// On [`text_input`] fields, byte offsets are relative to `edit.text`, shift across concealed
+    /// ranges, replacements, and active IME preedit, and are cleared while masked (`.secure()`);
+    /// vertical line-box overrides (`baseline_offset`, `expand_line_height`, `line_height_mode`)
+    /// stay static-text only and are ignored.
     pub fn span_style(self, style: crate::text::SpanStyle) -> Self {
         self.span_styles([style])
     }
@@ -564,7 +588,30 @@ impl El {
         mut self,
         styles: &mut dyn Iterator<Item = crate::text::SpanStyle>,
     ) -> Self {
-        if self.cold.input.is_some() {
+        if let Some(inp) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
+            let len = inp.edit.text.len();
+            let mut added = false;
+            for s in styles {
+                let start = (s.start() as usize).min(len);
+                let end = (s.end() as usize).min(len);
+                if start >= end
+                    || !inp.edit.text.is_char_boundary(start)
+                    || !inp.edit.text.is_char_boundary(end)
+                {
+                    continue;
+                }
+                if let Some(style) = s.with_range(start as u32, end as u32).for_text_input() {
+                    inp.span_styles.push(style);
+                    added = true;
+                }
+            }
+            if added {
+                self.sync_input_rich();
+            }
             return self;
         }
         let Some(t) = &mut self.text else { return self };

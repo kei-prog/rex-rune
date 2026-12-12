@@ -4,6 +4,7 @@
 use winit::event_loop::ActiveEventLoop;
 
 use super::Host;
+use crate::window::driver_bridge::DriverBridge;
 use crate::window::state::{Rest, RestEvent};
 use crate::window::surface::Redraw;
 
@@ -170,6 +171,24 @@ impl Host {
         }
     }
 
+    /// `WindowHandle::set_system_chrome`: updates runtime and handle state as a desktop no-op.
+    pub(in crate::window) fn set_system_chrome(&mut self, chrome: crate::SystemChrome) {
+        self.native_handle.set_system_chrome_state(chrome);
+        if self.app.rt_mut().set_system_chrome(chrome)
+            && let Some(w) = self.win.as_ref().filter(|_| self.life.shown())
+        {
+            w.request_redraw();
+        }
+        _ = self.app.rt_mut().host.system_chrome.take_change();
+    }
+
+    /// `Tx::set_system_chrome`: drains pending mobile system chrome changes and syncs `WindowHandle`.
+    pub(in crate::window) fn apply_tx_system_chrome(&mut self) {
+        if let Some(chrome) = self.app.rt_mut().host.system_chrome.take_change().copied() {
+            self.native_handle.set_system_chrome_state(chrome);
+        }
+    }
+
     /// `Tx::set_represented_file` and `Tx::set_document_edited`: applies macOS document state
     /// changes set since the shell last checked. Retained in `HostState` across native window
     /// recreation; no-op off macOS.
@@ -229,6 +248,50 @@ impl Host {
         let before = self.rest;
         self.rest_step(event);
         self.flush_rest_if_ran(event_loop, before)
+    }
+
+    /// Handles a desktop OS network reachability update inside the window's turn scope.
+    pub(in crate::window) fn network_status_changed_in_turn(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        if !self.app.set_network_status(status) {
+            return;
+        }
+        self.drain(event_loop, false);
+        self.publish();
+    }
+
+    /// Handles a desktop OS memory-pressure warning inside the window's turn scope: trims Rune's
+    /// own caches (dropping images too when unseen), invokes `App::on_rest` and
+    /// `App::on_memory_warning` in order, trims renderer pools / heap, and flushes any `Tx` side
+    /// effects queued by those hooks.
+    pub(in crate::window) fn memory_warning_in_turn(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        let all = !self.life.shown()
+            || !self.life.uncovered()
+            || self.shown_win().is_none_or(|w| w.minimized());
+        self.give_back_with_warning(all, true);
+        self.flush_rest_side_effects(event_loop);
+    }
+
+    /// Delivers a desktop OS wall-clock, time-zone, or sleep/wake notification inside this host's
+    /// turn scope, re-evaluating wall-clock deadlines and draining any resulting state changes.
+    pub(in crate::window) fn clock_change_in_turn(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        kind: crate::ClockChangeKind,
+    ) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        self.app.with_driver(&mut |core, driver| {
+            core.notify_clock_change_with_driver(driver, kind);
+        });
+        self.drain(event_loop, false);
+        self.publish();
     }
 
     /// Windows: runs [`Self::look`] and flushes `Tx` side effects if covering the window invoked

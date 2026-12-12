@@ -93,6 +93,27 @@ fn motion_contrast_languages_and_focus_short_circuit_unchanged_values() {
     assert!(!apply_languages(rt.core_mut(), &json!({ "kind": "languages", "languages": [" fr-FR ", "", "en-US", "fr-FR"] })));
     assert!(apply_languages(rt.core_mut(), &json!({ "kind": "languages", "languages": ["de-DE"] })));
 
+    assert_eq!(parse_hour_cycle(&json!("h23")), Some(crate::HourCycle::H24));
+    assert_eq!(parse_hour_cycle(&json!("h24")), Some(crate::HourCycle::H24));
+    assert_eq!(parse_hour_cycle(&json!("h11")), Some(crate::HourCycle::H12));
+    assert_eq!(parse_hour_cycle(&json!("h12")), Some(crate::HourCycle::H12));
+    assert_eq!(parse_hour_cycle(&json!("unknown")), None);
+    assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "" })));
+    assert!(apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h12" })));
+    assert_eq!(rt.system_hour_cycle(), crate::HourCycle::H12);
+    assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h11" })));
+    assert!(apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(rt.system_hour_cycle(), crate::HourCycle::H24);
+    assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h24" })));
+    // A second unseeded runtime still sees its first languagechange transition even after another
+    // runtime already updated the process cache, while an explicit override keeps winning.
+    let (mut unseeded, _, _) = test_runtime();
+    assert!(apply_hour_cycle(unseeded.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(unseeded.system_hour_cycle(), crate::HourCycle::H24);
+    unseeded.set_system_hour_cycle(crate::HourCycle::H12);
+    assert!(!apply_hour_cycle(unseeded.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(unseeded.system_hour_cycle(), crate::HourCycle::H12);
+
     // Focus transitions None -> Some(true) once, then no-ops on duplicate true, then flips to false.
     {
         let (core, mut app) = rt.split_mut();
@@ -290,6 +311,18 @@ fn apply_init_decides_commit_noop_or_hidden_across_startup_states() {
         }
     );
     assert!(hidden_shared.is_visible());
+
+    // Starting with shared.set_visible(false) already synced from document.hidden must still yield
+    // CommitHidden on the startup init snapshot.
+    let (mut pre_hidden_rt, pre_hidden_shared, _) = test_runtime();
+    pre_hidden_shared.set_visible(false);
+    let pre_hidden_outcome = {
+        let (core, mut app) = pre_hidden_rt.split_mut();
+        apply_init(core, &mut app, &pre_hidden_shared, &hidden_init, true, false)
+    };
+    assert_eq!(pre_hidden_outcome.action, InitAction::CommitHidden);
+    assert!(pre_hidden_outcome.clear_presented);
+    assert!(!pre_hidden_shared.is_visible());
 }
 
 #[test]

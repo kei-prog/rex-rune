@@ -75,6 +75,7 @@ impl Measurement<'_> {
         Some(Measured {
             kind: CommitKind::Relayout,
             layout,
+            owns_layout: true,
             nodes,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
@@ -86,6 +87,9 @@ impl Measurement<'_> {
             wm_state_read: None,
             primary_pointer_read: None,
             edr_headroom_read: None,
+            shader_status_reads: None,
+            network_status_read: None,
+            view_wall_wake: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: None,

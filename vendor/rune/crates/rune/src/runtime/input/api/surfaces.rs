@@ -37,6 +37,12 @@ impl<S: 'static> Runtime<S> {
         core pub fn drop_hovered(&self) -> Option<String>;
         core pub fn drop_rejected_hovered(&self) -> Option<String>;
         core pub fn drop_feedback(&self) -> Option<&crate::DropFeedback>;
+        #[cfg(any(target_os = "ios", test))]
+        core pub(crate) fn has_drop_targets(&self) -> bool;
+        #[cfg(any(target_os = "ios", test))]
+        split pub(crate) fn evaluate_drop_operation(&self) -> Option<crate::DragOperation>;
+        #[cfg(any(target_os = "ios", test))]
+        core_mut pub(crate) fn finish_drag_out(&mut self, path: String, outcome: crate::DragOutcome);
         /// Whether an in-app typed payload drag session is currently active in this process.
         core pub fn is_app_dragging(&self) -> bool;
         /// Snapshot of the active in-app typed payload drag session, if any.
@@ -118,6 +124,25 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         core_mut pub fn set_keyboard_inset(&mut self, points: f32);
+        /// Current software-keyboard bottom overlap in logical points (`Cx::keyboard_inset`).
+        core pub fn keyboard_inset(&self) -> f32;
+        /// Settled target of [`Self::keyboard_inset`] while a keyboard animation is in flight.
+        core pub fn keyboard_inset_target(&self) -> f32;
+        /// Animates [`Cx::keyboard_inset`](crate::Cx::keyboard_inset) smoothly from its current
+        /// height to `target` over `duration_secs` along `curve`, snapping immediately when
+        /// `duration_secs <= 0.0` or Reduce Motion is active.
+        core_mut pub fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve);
+        /// Consumes and returns whether a scroll viewport's
+        /// [`KeyboardDismissMode::OnDrag`](crate::KeyboardDismissMode::OnDrag) or
+        /// [`KeyboardDismissMode::Interactive`](crate::KeyboardDismissMode::Interactive) gesture
+        /// requested soft-keyboard dismissal.
+        core_mut pub fn take_keyboard_dismiss_request(&mut self) -> bool;
+        /// Whether a scroll viewport gesture has requested soft-keyboard dismissal and the host
+        /// has not yet consumed the request.
+        core pub fn keyboard_dismiss_requested(&self) -> bool;
+        /// Whether a [`KeyboardDismissMode::Interactive`](crate::KeyboardDismissMode::Interactive)
+        /// drag has crossed into the keyboard band and is actively tracking the finger.
+        core pub fn keyboard_interactive_dismiss_active(&self) -> bool;
         /// Returns the foldable display features currently reported by
         /// [`Cx::display_features`](crate::Cx::display_features).
         core pub fn display_features(&self) -> &[crate::DisplayFeature];
@@ -143,6 +168,21 @@ impl<S: 'static> Runtime<S> {
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core_mut pub(crate) fn take_titlebar_changed(&mut self) -> bool;
         core pub fn popup_menu(&self) -> Option<&PopupMenu>;
+    }
+
+    /// Hit-tests a live `El::drag_out` element at logical window point `(x, y)` and initiates an
+    /// OS drag session for iOS `UIDragInteractionDelegate`.
+    #[cfg(any(target_os = "ios", test))]
+    #[inline(always)]
+    pub(crate) fn begin_drag_out_at_window(
+        &mut self,
+        x: f32,
+        y: f32,
+    ) -> Option<crate::drag_out::DragOutStart> {
+        self.with_scoped_driver(|core, app| {
+            let (vx, vy) = core.map_window_point(app, x, y)?;
+            core.begin_drag_out_at(app, vx, vy)
+        })
     }
 
     #[inline(always)]

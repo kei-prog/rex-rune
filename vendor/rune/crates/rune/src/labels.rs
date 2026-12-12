@@ -67,9 +67,21 @@ pub enum Label<'a> {
     Close,
     /// The Window menu's Bring All to Front item (macOS).
     BringAllToFront,
-    /// The Edit menu's system items (macOS).
+    /// The Edit menu's system and text-substitution items (macOS).
     StartDictation,
     EmojiAndSymbols,
+    /// The Edit menu's Spelling and Grammar submenu title (English: `"Spelling and Grammar"`).
+    SpellingAndGrammar,
+    /// The Spelling and Grammar toggle item (English: `"Check Spelling While Typing"`).
+    CheckSpellingWhileTyping,
+    /// The Edit menu's Substitutions submenu title (English: `"Substitutions"`).
+    Substitutions,
+    /// The Substitutions Smart Quotes toggle item (English: `"Smart Quotes"`).
+    SmartQuotes,
+    /// The Substitutions Smart Dashes toggle item (English: `"Smart Dashes"`).
+    SmartDashes,
+    /// The Substitutions Text Replacement toggle item (English: `"Text Replacement"`).
+    TextReplacement,
     /// The app menu's items; some carry the app's name.
     About(&'a str),
     Services,
@@ -175,6 +187,12 @@ pub enum Label<'a> {
     /// A find bar's status readout for `current` (1-based, or `0` when no match is active) of
     /// `total` matches (English: `"{current} of {total}"`).
     MatchCount(usize, usize),
+    /// A code gutter fold button when collapsed, for 1-based `line`
+    /// (English: `"Expand fold at line {line}"`).
+    ExpandFold(usize),
+    /// A code gutter fold button when expanded, for 1-based `line`
+    /// (English: `"Collapse fold at line {line}"`).
+    CollapseFold(usize),
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -262,6 +280,12 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::BringAllToFront => "Bring All to Front".into(),
         Label::StartDictation => "Start Dictation…".into(),
         Label::EmojiAndSymbols => "Emoji & Symbols".into(),
+        Label::SpellingAndGrammar => "Spelling and Grammar".into(),
+        Label::CheckSpellingWhileTyping => "Check Spelling While Typing".into(),
+        Label::Substitutions => "Substitutions".into(),
+        Label::SmartQuotes => "Smart Quotes".into(),
+        Label::SmartDashes => "Smart Dashes".into(),
+        Label::TextReplacement => "Text Replacement".into(),
         Label::About(app) => ["About ", app].concat(),
         Label::Services => "Services".into(),
         Label::Hide(app) => ["Hide ", app].concat(),
@@ -295,6 +319,8 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::NextMatch => "Next match".into(),
         Label::NoMatches => "No matches".into(),
         Label::MatchCount(current, total) => format!("{current} of {total}"),
+        Label::ExpandFold(line) => format!("Expand fold at line {line}"),
+        Label::CollapseFold(line) => format!("Collapse fold at line {line}"),
     }
 }
 

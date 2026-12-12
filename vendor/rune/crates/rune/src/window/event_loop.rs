@@ -84,11 +84,9 @@ pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        if args.inspect_socket.is_some() {
-            return Err("--inspect-socket is not supported on Android".to_owned());
-        }
-        let _ = (options, cpu_first);
-        return crate::platform::android::run_windows(factory);
+        let inspect = args.inspect_socket.map(|p| p.to_string_lossy().into_owned());
+        drop((options, cpu_first));
+        return crate::platform::android::run_windows(factory, inspect);
     }
     #[cfg(not(target_os = "android"))]
     run_configured(factory, args, LaunchConfig::for_windows(options, cpu_first))
@@ -307,6 +305,9 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         display_watch: super::displays::DisplayWatch::default(),
         power_watch: crate::power::PowerWatch::default(),
         clipboard_watch: crate::clipboard::watch::ClipboardWatch::default(),
+        memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch::default(),
+        network_watch: crate::platform::network::NetworkWatch::default(),
+        clock_watch: crate::clock::ClockWatch::default(),
         session_lock: super::session_lock::SessionLockController::default(),
         focus_order: super::app_drag::FocusOrder::default(),
         free_overlay_slots: Vec::new(),
@@ -346,9 +347,22 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         crate::render::set_linux_display_handle(Some(event_loop.owned_display_handle()));
         Guard
     };
+    #[cfg(target_os = "linux")]
+    let desktop_pointer_wayland =
+        winit::platform::wayland::EventLoopExtWayland::is_wayland(&event_loop);
+    #[cfg(not(target_os = "linux"))]
+    let desktop_pointer_wayland = false;
+    let desktop_pointer_proxy = windows.proxy.clone();
+    let _desktop_pointer_guard = crate::desktop_pointer::enter_running(
+        desktop_pointer_wayland,
+        std::sync::Arc::new(move || {
+            desktop_pointer_proxy.send_event(WakeEvent::DesktopPointer).is_ok()
+        }),
+    );
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
     crate::marks::mark("loop.exited");
+    drop(_desktop_pointer_guard);
     // Winit owns `wl_display` and has closed it now that `run_app` returned. Mark every surviving
     // `SharedGlobals` (including evicted entries) and wire controller dead, and detach any
     // surviving `SessionLockWire` directly without relying on `DisplayPool` or `wl_display` ptr.

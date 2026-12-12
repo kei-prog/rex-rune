@@ -1320,6 +1320,9 @@ struct ControlState {
     bootstrap_seq: u64,
     list_seq: u64,
     view_seq: HashMap<String, u64>,
+    /// Rex reports a tab change before session_view_changed supplies the revision to read.
+    /// Until the next view, even a matching pair of tab ids can be stale.
+    pending_tab_changes: HashSet<String>,
     /// Sessions attached on this control connection (via `session.bootstrap` or `session.attach`).
     attached: HashSet<String>,
     /// Blocks whose title and initial process metadata were asked for.
@@ -1431,6 +1434,7 @@ impl ControlState {
 
     fn forget_session(&mut self, id: &str, blocks: impl IntoIterator<Item = String>) {
         self.view_seq.remove(id);
+        self.pending_tab_changes.remove(id);
         self.attached.remove(id);
         self.viewed.remove(id);
         self.urgent_views.retain(|s| s != id);
@@ -1994,6 +1998,7 @@ fn replace_view(
                 m.forget_block(&block);
             }
         }
+        state.pending_tab_changes.remove(id);
         apply_view_to_model(m, id, view);
         if !added.is_empty() {
             state
@@ -2803,6 +2808,13 @@ async fn handle_event(
                         s.label = label.into();
                     }
                 });
+            }
+        }
+        "active_window_changed" | "window_closed" | "window_created" => {
+            if let Some(id) = event.session_id
+                && state.attached.contains(&id)
+            {
+                state.pending_tab_changes.insert(id);
             }
         }
         "session_view_changed" => {
@@ -4783,40 +4795,41 @@ async fn handle_command(
             session, window, ..
         } => {
             state.attach_restored_selection = false;
-            let (selected, already_active_window) = {
-                let m = shared.model.lock().expect("host model");
-                let already_active = window.as_deref().is_some_and(|w| {
-                    state.attached.contains(&session)
-                        && !m.background_views.contains(&session)
-                        && m.active_window_id(&session) == Some(w)
-                        && m.server_active_window_id(&session) == Some(w)
-                        && m.views.get(&session).is_some_and(|view| {
-                            view.windows
-                                .iter()
-                                .any(|win| win.window_id.as_deref() == Some(w))
-                        })
-                });
-                (m.selected.clone(), already_active)
-            };
             let api19 = control.welcome().api_revision >= FOCUS_HISTORY_MIN_API_REVISION;
-            if selected.as_ref() != Some(&session) {
-                if !(api19 && state.attached.contains(&session)) {
-                    attach(control, shared, state, sweep, &session).await?;
-                }
-                if window.is_none() || already_active_window {
-                    reselect(control, shared, state, sweep, &session, api19).await?;
-                }
+            let attached = state.attached.contains(&session);
+            let switching =
+                shared.model.lock().expect("host model").selected.as_ref() != Some(&session);
+            let needs_attach = switching && !(api19 && attached);
+            if needs_attach {
+                attach(control, shared, state, sweep, &session).await?;
             }
-            if let Some(window) = &window
-                && !already_active_window
-            {
-                request(
+            if let Some(window) = &window {
+                // Another client may have created and focused a tab or session before
+                // its event reaches us. Always confirm the named tab and record the visit.
+                let cached_revision =
+                    if attached && !needs_attach && !state.pending_tab_changes.contains(&session) {
+                        shared
+                            .model
+                            .lock()
+                            .expect("host model")
+                            .synced_tab_view(&session, window)
+                            .map(|view| view.revision)
+                    } else {
+                        None
+                    };
+                let reply = request(
                     control,
                     "session.focus_window",
                     json!({"session_id":session,"window_id":window}),
                 )
                 .await?;
-                refresh(control, shared, state, sweep, &session).await?;
+                if cached_revision
+                    .is_none_or(|revision| reply["revision"].as_u64() != Some(revision))
+                {
+                    refresh(control, shared, state, sweep, &session).await?;
+                }
+            } else if switching {
+                reselect(control, shared, state, sweep, &session, api19).await?;
             }
             shared.update(|m| {
                 m.background_views.remove(&session);
@@ -5495,7 +5508,15 @@ async fn run_data(
                                 }
                             }
                         },
-                        Ok(DataCommand::Visible(value)) => { if value && !visible { dirty = true; due = true; } else if !value && let Some(terminal) = &stream.terminal { selection.stop(terminal)?; } visible = value; }
+                        Ok(DataCommand::Visible(value)) => {
+                            if value && !visible {
+                                dirty = true;
+                                due = true;
+                            } else if !value && let Some(terminal) = &stream.terminal {
+                                selection.stop(terminal)?;
+                            }
+                            visible = value;
+                        }
                         Ok(DataCommand::Scroll(delta)) => if let Some(terminal) = &mut stream.terminal {
                             prompt_anchor = false;
                             pending_copy_search = None;

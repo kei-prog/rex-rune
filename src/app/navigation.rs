@@ -141,8 +141,8 @@ impl Workspace {
                 .and_then(|h| h.model.navigation_result);
             match result {
                 Some((id, false)) if id == pending.id => self.cancel_navigation(),
-                // The worker refreshed the view before reporting completion. Even if
-                // focus moved meanwhile, this request is finished, not waiting to time out.
+                // The worker has applied the visit. Even if focus moved meanwhile,
+                // this request is finished, not waiting to time out.
                 Some((id, true)) if id == pending.id => self.navigation.pending = None,
                 // Neither an unrelated notice nor a stale view acknowledges our request.
                 _ => return,
@@ -537,25 +537,22 @@ impl Workspace {
             |index| (index as isize + direction).rem_euclid(tabs.len() as isize) as usize,
         );
         let visit = tabs[next].clone();
-        // Same-session focus and already-attached hosts/sessions switch immediately.
-        // Crossing into an unattached session still settles for 150 ms so key repeat never
-        // attaches every unvisited session passed along the way.
-        let target_attached = self
-            .hosts
-            .iter()
-            .find(|h| h.id == visit.host)
-            .is_some_and(|h| {
-                h.model.attached.contains(&visit.session)
-                    && !h.model.background_views.contains(&visit.session)
-            });
-        let defer = self
+        // Once a repeat crosses an unopened session, wait for the last key as before.
+        // A cached layout alone does not mean this connection has joined the session.
+        let crossing = visit.host != self.hosts[self.active].id
+            || self.model().selected.as_ref() != Some(&visit.session);
+        let settling = self
             .navigation
             .pending
             .as_ref()
-            .is_some_and(|p| p.dispatch_at.is_some())
-            || (!target_attached
-                && (visit.host != self.hosts[self.active].id
-                    || self.model().selected.as_ref() != Some(&visit.session)));
+            .is_some_and(|p| p.dispatch_at.is_some());
+        let defer = settling
+            || crossing
+                && self.host_index(visit.host).is_none_or(|index| {
+                    let model = &self.hosts[index].model;
+                    !model.attached.contains(&visit.session)
+                        || model.background_views.contains(&visit.session)
+                });
         let origin = self.navigation.origin();
         self.begin_navigation(visit, origin, defer, TIMEOUT, tx);
     }

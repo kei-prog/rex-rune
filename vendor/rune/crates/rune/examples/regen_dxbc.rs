@@ -1,8 +1,8 @@
 //! Rewrites the precompiled DX12 uber shader (`uber.vs.dxbc`, `uber.fs.dxbc`, the subpixel
 //! variant's `uber.vs-dual.dxbc` and `uber.fs-dual.dxbc`, the fragments pinned to one kind each
-//! (`uber.fs-k0.dxbc`, `-k1`, `-k2`, `-k6`), and
-//! `src/render/uber/dxbc_hash.rs`), and the straight-alpha pass's `alpha.vs.dxbc`, `alpha.fs.dxbc` and
-//! `src/render/uber/pass_dxbc_hash.rs`, after `shader.wgsl`, `clip.wgsl`, `outline.wgsl`, the uber layout or wgpu
+//! (`uber.fs-k0.dxbc`, `-k1`, `-k2`, `-k6`, `-k2-atlas`, `-k7`, `-k8`), and `src/uber/dxbc_hash.rs`), the
+//! compact gray-glyph pass (`glyph_compact.{vs,fs}.dxbc`), and the straight-alpha/blur passes in
+//! `src/uber/pass_dxbc_hash.rs`, after `shader.wgsl`, `clip.wgsl`, `outline.wgsl`, `glyph_compact.wgsl`, the uber layout or wgpu
 //! changes, without building Rune's unit tests: `cargo run -p rune --example regen_dxbc` on
 //! Windows: the one way to regenerate them, since it writes every file, the pinned fragments and
 //! their hashes (`src/render/uber/dxbc_pinned_hash.rs`) included. It makes the uber pipeline from
@@ -25,11 +25,16 @@ fn main() {
     let uber_logged = HLSL.lock().unwrap().len();
     // The subpixel variant (render/variant.rs `dual_wgsl`): FXC takes about a minute for it.
     renderer.compile_subpixel_now(&gpu.device).expect("the subpixel pipeline compiles");
-    // The frame pass's pipelines pinned to one kind each (render/variant.rs `pinned_wgsl`, `DXBC_PINNED`).
-    let pinned_logged: Vec<(u32, usize)> = rune::render::DXBC_PINNED_KINDS.iter().map(|&kind| {
+    // The frame pass's pipelines pinned to one kind each (render/variant.rs `DXBC_PINNED`),
+    // including outline-free Classic atlas-glyph (`k2-atlas`), image (`k7`), and layer (`k8`).
+    let pinned_logged: Vec<(_, usize)> = rune::render::DXBC_PINNED.iter().map(|&spec| {
         let at = HLSL.lock().unwrap().len();
-        renderer.compile_pinned_now(&gpu.device, kind).expect("the pinned pipeline compiles");
-        (kind, at)
+        if spec.classic {
+            renderer.compile_pinned_classic_now(&gpu.device, spec.kind).expect("the pinned classic pipeline compiles");
+        } else {
+            renderer.compile_pinned_now(&gpu.device, spec.kind).expect("the pinned pipeline compiles");
+        }
+        (spec, at)
     }).collect();
     drop(renderer);
     let logged = HLSL.lock().unwrap();
@@ -58,35 +63,36 @@ fn main() {
     std::fs::write(format!("{dxbc_dir}/uber.fs-dual.dxbc"), &fs_dual).unwrap();
     // Each pinned fragment beside the shared vertex stage (render/dxbc.rs `uber_pinned_slot`), and its file's BLAKE3.
     let mut pinned_fs = Vec::new();
-    for (n, &(kind, at)) in pinned_logged.iter().enumerate() {
+    for (n, &(spec, at)) in pinned_logged.iter().enumerate() {
         let end = pinned_logged.get(n + 1).map_or(logged.len(), |p| p.1);
         let started = rune::time::now();
         let fs_pinned = fxc(&stage(&logged[at..end], "fs"), "fs", "ps_5_1");
-        std::fs::write(format!("{dxbc_dir}/uber.fs-k{kind}.dxbc"), &fs_pinned).unwrap();
+        let tag = spec.tag;
+        std::fs::write(format!("{dxbc_dir}/uber.fs-{tag}.dxbc"), &fs_pinned).unwrap();
         pinned_fs.push(format!("\"{}\"", blake3::hash(&fs_pinned).to_hex()));
-        println!("uber.fs-k{kind}.dxbc {} bytes (FXC {:.1} s)", fs_pinned.len(), started.elapsed().as_secs_f64());
+        println!("uber.fs-{tag}.dxbc {} bytes (FXC {:.1} s)", fs_pinned.len(), started.elapsed().as_secs_f64());
     }
     let dual = blake3::hash(format!("{dual_vertex}\0{dual_fragment}").as_bytes()).to_hex();
     std::fs::write(format!("{render_root}/src/uber/dxbc_hash.rs"), format!(
         "// Written by `cargo run -p rune --example regen_dxbc` on Windows, the one way to regenerate the uber bytecode:\n\
          // it also writes the pinned fragments and their hashes (dxbc_pinned_hash.rs), which nothing else updates.\n\
-         pub(super) const UBER_DXBC_WGSL_BLAKE3: &str = \"{wgsl}\";\n\
-         pub(super) const UBER_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
-         #[cfg(test)]\npub(super) const UBER_DXBC_HLSL_BLAKE3: &str = \"{hlsl}\";\n\
-         #[cfg(test)]\npub(super) const UBER_DXBC_DUAL_HLSL_BLAKE3: &str = \"{dual}\";\n")).unwrap();
+         pub const UBER_DXBC_WGSL_BLAKE3: &str = \"{wgsl}\";\n\
+         pub const UBER_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         #[cfg(any(test, feature = \"test-hooks\"))]\npub const UBER_DXBC_HLSL_BLAKE3: &str = \"{hlsl}\";\n\
+         #[cfg(any(test, feature = \"test-hooks\"))]\npub const UBER_DXBC_DUAL_HLSL_BLAKE3: &str = \"{dual}\";\n")).unwrap();
     // What each pinned fragment was compiled from, and the bytes it was compiled beside: render/dxbc.rs uses one only
     // while build.rs finds the same WGSL hash and the same two files (`PINNED_FRESH`).
     let pinned_wgsl: Vec<String> = pinned_logged.iter()
-        .map(|&(kind, _)| format!("\"{}\"", rune::render::pinned_wgsl_blake3(kind).expect("shader.wgsl's PINNED_KIND"))).collect();
+        .map(|&(spec, _)| format!("\"{}\"", rune::render::pinned_spec_wgsl_blake3(spec).expect("shader.wgsl's PINNED_KIND"))).collect();
     let pinned_vs = blake3::hash(&vs).to_hex();
-    let pinned_names: Vec<String> = pinned_logged.iter().map(|&(kind, _)| format!("k{kind}")).collect();
+    let pinned_names: Vec<String> = pinned_logged.iter().map(|&(spec, _)| spec.tag.to_owned()).collect();
     std::fs::write(format!("{render_root}/src/uber/dxbc_pinned_hash.rs"), format!(
         "// Written by `cargo run -p rune --example regen_dxbc` on Windows with uber.fs-{names}.dxbc; nothing else writes them.\n\
-         /// BLAKE3 of the WGSL each pinned fragment was compiled from (render/variant.rs `pinned_wgsl`, `DXBC_PINNED` order).\n\
-         pub(super) const UBER_DXBC_PINNED_WGSL_BLAKE3: [&str; {n}] = [{}];\n\
+         /// BLAKE3 of the WGSL each pinned fragment was compiled from (render/variant.rs `DXBC_PINNED` order).\n\
+         pub const UBER_DXBC_PINNED_WGSL_BLAKE3: [&str; {n}] = [{}];\n\
          /// BLAKE3 of each pinned fragment's file, and of the `uber.vs.dxbc` it was compiled beside.\n\
-         pub(super) const UBER_DXBC_PINNED_FS_BLAKE3: [&str; {n}] = [{}];\n\
-         pub(super) const UBER_DXBC_PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",
+         pub const UBER_DXBC_PINNED_FS_BLAKE3: [&str; {n}] = [{}];\n\
+         pub const UBER_DXBC_PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",
         pinned_wgsl.join(", "), pinned_fs.join(", "), names = pinned_names.join("/"), n = pinned_wgsl.len())).unwrap();
     println!("uber.vs.dxbc {} bytes, uber.fs.dxbc {} bytes, uber.fs-dual.dxbc {} bytes, WGSL {wgsl}", vs.len(), fs.len(), fs_dual.len());
     drop(logged);
@@ -141,6 +147,131 @@ fn main() {
 
     drop(logged);
 
+    // The 24 B compact gray-glyph pass (`clip.wgsl` + `glyph_compact.wgsl`), sharing Windfoil's group 0 layout.
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_compact_glyph(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (compact_vs, compact_fs) = (
+        fxc(&stage(&logged[start..], "vs_glyph_compact"), "vs_glyph_compact", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_glyph_compact"), "fs_glyph_compact", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/glyph_compact.vs.dxbc"), &compact_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/glyph_compact.fs.dxbc"), &compact_fs).unwrap();
+    let clip_src = read("clip.wgsl");
+    let glyph_compact_wgsl =
+        blake3::hash(format!("{clip_src}\n{}", read("glyph_compact.wgsl")).as_bytes()).to_hex();
+    let glyph_compact_vs = blake3::hash(&compact_vs).to_hex();
+    let glyph_compact_fs = blake3::hash(&compact_fs).to_hex();
+    let glyph_compact_abi = rune::render::glyph_compact_abi_hash();
+    println!("glyph_compact.vs.dxbc {} bytes, glyph_compact.fs.dxbc {} bytes, WGSL {glyph_compact_wgsl}, ABI {glyph_compact_abi:#018x}", compact_vs.len(), compact_fs.len());
+
+    drop(logged);
+
+    // The write-only flat opaque rect pass (`rect_opaque.wgsl`), sharing Windfoil's group 0 layout.
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_rect_opaque(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (rect_opaque_vs, rect_opaque_fs) = (
+        fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/rect_opaque.vs.dxbc"), &rect_opaque_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/rect_opaque.fs.dxbc"), &rect_opaque_fs).unwrap();
+    let rect_opaque_wgsl = blake3::hash(read("rect_opaque.wgsl").as_bytes()).to_hex();
+    let rect_opaque_vs_hash = blake3::hash(&rect_opaque_vs).to_hex();
+    let rect_opaque_fs_hash = blake3::hash(&rect_opaque_fs).to_hex();
+    println!("rect_opaque.vs.dxbc {} bytes, rect_opaque.fs.dxbc {} bytes, WGSL {rect_opaque_wgsl}, ABI {abi:#018x}", rect_opaque_vs.len(), rect_opaque_fs.len());
+
+    drop(logged);
+
+    // The fast solid/circular-rounded rect pass (`rect_fast.wgsl`), sharing Windfoil's group 0 layout.
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_rect_fast(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (rect_fast_vs, rect_fast_fs) = (
+        fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/rect_fast.vs.dxbc"), &rect_fast_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/rect_fast.fs.dxbc"), &rect_fast_fs).unwrap();
+    let rect_fast_wgsl = blake3::hash(read("rect_fast.wgsl").as_bytes()).to_hex();
+    let rect_fast_vs_hash = blake3::hash(&rect_fast_vs).to_hex();
+    let rect_fast_fs_hash = blake3::hash(&rect_fast_fs).to_hex();
+    println!("rect_fast.vs.dxbc {} bytes, rect_fast.fs.dxbc {} bytes, WGSL {rect_fast_wgsl}, ABI {abi:#018x}", rect_fast_vs.len(), rect_fast_fs.len());
+
+    drop(logged);
+
+    // The 24 B compact dual-source LCD-glyph pass (`glyph_compact_lcd.wgsl`).
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_compact_glyph_lcd(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (compact_lcd_vs, compact_lcd_fs) = (
+        fxc(&stage(&logged[start..], "vs_glyph_compact_lcd"), "vs_glyph_compact_lcd", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_glyph_compact_lcd"), "fs_glyph_compact_lcd", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/glyph_compact_lcd.vs.dxbc"), &compact_lcd_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/glyph_compact_lcd.fs.dxbc"), &compact_lcd_fs).unwrap();
+    let glyph_compact_lcd_wgsl = blake3::hash(
+        format!("enable dual_source_blending;\n{clip_src}\n{}", read("glyph_compact_lcd.wgsl"))
+            .as_bytes(),
+    )
+    .to_hex();
+    let glyph_compact_lcd_vs = blake3::hash(&compact_lcd_vs).to_hex();
+    let glyph_compact_lcd_fs = blake3::hash(&compact_lcd_fs).to_hex();
+    println!("glyph_compact_lcd.vs.dxbc {} bytes, glyph_compact_lcd.fs.dxbc {} bytes, WGSL {glyph_compact_lcd_wgsl}, ABI {glyph_compact_abi:#018x}", compact_lcd_vs.len(), compact_lcd_fs.len());
+
+    drop(logged);
+
+    // The outline-free wide dual-source LCD atlas glyph pass (`glyph_lcd_atlas.wgsl`).
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_glyph_lcd_atlas(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (lcd_atlas_vs, lcd_atlas_fs) = (
+        fxc(&stage(&logged[start..], "vs_glyph_lcd_atlas"), "vs_glyph_lcd_atlas", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_glyph_lcd_atlas"), "fs_glyph_lcd_atlas", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/glyph_lcd_atlas.vs.dxbc"), &lcd_atlas_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/glyph_lcd_atlas.fs.dxbc"), &lcd_atlas_fs).unwrap();
+    let glyph_lcd_atlas_wgsl = blake3::hash(
+        format!("enable dual_source_blending;\n{clip_src}\n{}", read("glyph_lcd_atlas.wgsl"))
+            .as_bytes(),
+    )
+    .to_hex();
+    let glyph_lcd_atlas_vs = blake3::hash(&lcd_atlas_vs).to_hex();
+    let glyph_lcd_atlas_fs = blake3::hash(&lcd_atlas_fs).to_hex();
+    println!("glyph_lcd_atlas.vs.dxbc {} bytes, glyph_lcd_atlas.fs.dxbc {} bytes, WGSL {glyph_lcd_atlas_wgsl}, ABI {abi:#018x}", lcd_atlas_vs.len(), lcd_atlas_fs.len());
+
+
+    drop(logged);
+
+    // The batched blur-atlas pass (`blur_atlas.wgsl`) and composite (`clip.wgsl` + `blur_atlas_composite.wgsl`).
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_blur_atlas(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (blur_atlas_vs, blur_atlas_fs) = (
+        fxc(&stage(&logged[start..], "vs_blur_atlas"), "vs_blur_atlas", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_blur_atlas"), "fs_blur_atlas", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/blur_atlas.vs.dxbc"), &blur_atlas_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/blur_atlas.fs.dxbc"), &blur_atlas_fs).unwrap();
+    let blur_atlas_wgsl = blake3::hash(read("blur_atlas.wgsl").as_bytes()).to_hex();
+    let blur_atlas_vs_hash = blake3::hash(&blur_atlas_vs).to_hex();
+    let blur_atlas_fs_hash = blake3::hash(&blur_atlas_fs).to_hex();
+    let blur_atlas_abi = rune::render::blur_atlas_abi_hash();
+    println!("blur_atlas.vs.dxbc {} bytes, blur_atlas.fs.dxbc {} bytes, WGSL {blur_atlas_wgsl}, ABI {blur_atlas_abi:#018x}", blur_atlas_vs.len(), blur_atlas_fs.len());
+
+    let (blur_atlas_comp_vs, blur_atlas_comp_fs) = (
+        fxc(&stage(&logged[start..], "vs_blur_atlas_composite"), "vs_blur_atlas_composite", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_blur_atlas_composite"), "fs_blur_atlas_composite", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/blur_atlas_composite.vs.dxbc"), &blur_atlas_comp_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/blur_atlas_composite.fs.dxbc"), &blur_atlas_comp_fs).unwrap();
+    let blur_atlas_comp_wgsl = blake3::hash(format!("{clip_src}\n{}", read("blur_atlas_composite.wgsl")).as_bytes()).to_hex();
+    let blur_atlas_comp_vs_hash = blake3::hash(&blur_atlas_comp_vs).to_hex();
+    let blur_atlas_comp_fs_hash = blake3::hash(&blur_atlas_comp_fs).to_hex();
+    println!("blur_atlas_composite.vs.dxbc {} bytes, blur_atlas_composite.fs.dxbc {} bytes, WGSL {blur_atlas_comp_wgsl}, ABI {abi:#018x}", blur_atlas_comp_vs.len(), blur_atlas_comp_fs.len());
+    drop(logged);
+
     // rune-media's video pass (native surfaces: browser pages, video frames), written into rune-media.
     let start = HLSL.lock().unwrap().len();
     rune::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
@@ -158,10 +289,39 @@ fn main() {
 
     std::fs::write(format!("{render_root}/src/uber/pass_dxbc_hash.rs"), format!(
         "// Written by `cargo run -p rune --example regen_dxbc` on Windows.\n\
-         pub(super) const ALPHA_DXBC_WGSL_BLAKE3: &str = \"{alpha_wgsl}\";\n\
-         pub(super) const LAYER_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl}\";\n\
-         pub(super) const BACKDROP_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl_hash}\";\n\
-         pub(super) const BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{composite_wgsl_hash}\";\n")).unwrap();
+         pub const ALPHA_DXBC_WGSL_BLAKE3: &str = \"{alpha_wgsl}\";\n\
+         pub const LAYER_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl}\";\n\
+         pub const BACKDROP_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl_hash}\";\n\
+         pub const BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{composite_wgsl_hash}\";\n\
+         pub const GLYPH_COMPACT_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_wgsl}\";\n\
+         pub const GLYPH_COMPACT_DXBC_VS_BLAKE3: &str = \"{glyph_compact_vs}\";\n\
+         pub const GLYPH_COMPACT_DXBC_FS_BLAKE3: &str = \"{glyph_compact_fs}\";\n\
+         pub const GLYPH_COMPACT_DXBC_ABI_FNV64: u64 = {glyph_compact_abi:#018x};\n\
+         pub const RECT_OPAQUE_DXBC_WGSL_BLAKE3: &str = \"{rect_opaque_wgsl}\";\n\
+         pub const RECT_OPAQUE_DXBC_VS_BLAKE3: &str = \"{rect_opaque_vs_hash}\";\n\
+         pub const RECT_OPAQUE_DXBC_FS_BLAKE3: &str = \"{rect_opaque_fs_hash}\";\n\
+         pub const RECT_OPAQUE_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         pub const RECT_FAST_DXBC_WGSL_BLAKE3: &str = \"{rect_fast_wgsl}\";\n\
+         pub const RECT_FAST_DXBC_VS_BLAKE3: &str = \"{rect_fast_vs_hash}\";\n\
+         pub const RECT_FAST_DXBC_FS_BLAKE3: &str = \"{rect_fast_fs_hash}\";\n\
+         pub const RECT_FAST_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         pub const GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_lcd_wgsl}\";\n\
+         pub const GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3: &str = \"{glyph_compact_lcd_vs}\";\n\
+         pub const GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3: &str = \"{glyph_compact_lcd_fs}\";\n\
+         pub const GLYPH_COMPACT_LCD_DXBC_ABI_FNV64: u64 = {glyph_compact_abi:#018x};\n\
+         pub const GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3: &str = \"{glyph_lcd_atlas_wgsl}\";\n\
+         pub const GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3: &str = \"{glyph_lcd_atlas_vs}\";\n\
+         pub const GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3: &str = \"{glyph_lcd_atlas_fs}\";\n\
+         pub const GLYPH_LCD_ATLAS_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         pub const BLUR_ATLAS_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_wgsl}\";\n\
+         pub const BLUR_ATLAS_DXBC_VS_BLAKE3: &str = \"{blur_atlas_vs_hash}\";\n\
+         pub const BLUR_ATLAS_DXBC_FS_BLAKE3: &str = \"{blur_atlas_fs_hash}\";\n\
+         pub const BLUR_ATLAS_DXBC_ABI_FNV64: u64 = {blur_atlas_abi:#018x};\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_comp_wgsl}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{blur_atlas_comp_vs_hash}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{blur_atlas_comp_fs_hash}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64: u64 = {abi:#018x};\n")).unwrap();
+
 }
 
 #[cfg(not(target_os = "windows"))]

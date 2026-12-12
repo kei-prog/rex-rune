@@ -1,7 +1,7 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`9eb34a72b9e9b841d81deb2b2325ed2500dd73d5` (MIT, see `LICENSE`). Its `Cargo.toml`
+`b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
 The other Rune crates and four of upstream's five registry patches (`winit`,
@@ -15,6 +15,10 @@ in Rune's git source (see #271 below).
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `svg`, `tooling` and
 `x11`. It leaves Hunspell, Rune's default embedded fonts and `pdf-preview` off.
+`b3adba15` keeps the same defaults as `541435f0`. The opt-in `exr` and `heif`
+decoders stay off. Rune's workspace now requires `libc` 0.2.190 or later
+([#6552](https://github.com/anomalyco/rune/pull/6552)). Both inherited
+entries use that floor and Rex already locks 0.2.191.
 Since [#6053](https://github.com/anomalyco/rune/pull/6053), `rune-media` is
 optional. Rex drops `ogg-audio`, which previously pulled in `macos-media`
 and its AVFoundation and CoreMedia playback/recording links. Rex uses no
@@ -79,12 +83,31 @@ code. `rune-present` has no build script, and `rune-transfer`'s build script
 only emits `x11` / `wayland_only` cfg flags (no asset staging); neither needs a
 new system library. Since [#5485](https://github.com/anomalyco/rune/pull/5485),
 `rune-kit` re-exports `rune-kit-core` with `studio` enabled, while the OpenCode
-theme depends on `rune-kit-core` directly. Rex keeps using the facade and the
-same `Kit` type and components. Since
+theme depends on `rune-kit-core` directly. The facade still enables the whole
+`studio` bundle after [#6496](https://github.com/anomalyco/rune/pull/6496)
+split it into per-widget features. Since
 [#5513](https://github.com/anomalyco/rune/pull/5513), Rune enables wgpu's GLES
 backend on Linux and can try hardware OpenGL/GLES when hardware Vulkan is
 unavailable. Vulkan stays first and EGL is loaded lazily; the existing
 Nix `libGL` runtime path supplies EGL as well.
+
+At `541435f0`, [#6331](https://github.com/anomalyco/rune/pull/6331) lets
+applications register OpenType defaults per resolved family. Neither Rex nor
+the OpenCode theme registers any for Inter or the terminal. Explicit features
+still win: `src/app/term.rs` disables `liga`, `calt`, `clig` and `kern` in
+the terminal style. The Ligatures switch adds a span enabling only the first
+three after checking the run's advance. Run both
+`real_ligature_font_shapes_at_exact_cell_advances` and
+`ligatures_draw_in_the_pane_and_settings` with JetBrains Mono on a bump:
+the latter compares the pixels before and after switching back off.
+
+On macOS, [#6579](https://github.com/anomalyco/rune/pull/6579) and
+[#6596](https://github.com/anomalyco/rune/pull/6596) promote eligible foreground
+bundle launches at event-loop startup and flush the first frame before
+finishing deferred setup. Rex leaves the earlier `promote_launch_qos` call
+and `fast_exit_hide_after_last` opt-in unused. Rune still hides windows before
+`src/app/exit.rs` stops the workers and hands a restart to `exec`. A successful
+`exec` never returns to Rune to hide them later.
 
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
 expand `workspace = true` in its `Cargo.toml` from upstream's workspace table,
@@ -100,17 +123,24 @@ desktop's session bus out of reach
 `the_desktops_layout_is_kept_and_a_new_one_is_reported` expects the default
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
-enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`9eb34a72` all 141 selected tests passed that way, including
-`el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling;
-`Tx` is 344 bytes on x86_64 Linux both with and without the patch), and the
-patched crate checks for `wasm32-unknown-unknown` with and without default
-features.
+enough, since zbus then finds the bus under `/run/user/<uid>/bus`.
+
+At `b3adba15` all 145 selected tests passed with `--profile test-quick` and
+`RUST_MIN_STACK=16777216`. With that profile's default test-thread stack,
+`tooling::window_tests::headless_chrome_overlay_follows_dynamic_titlebar_changes`
+overflowed on both unpatched and patched Rune on x86_64 Linux. All seven
+unpatched `cold_tests` passed. In
+`el::tx::cold_tests::default_tx_is_small_and_boxes_nothing`, `Tx` measured
+384 bytes both ways, below the 400-byte ceiling. Another 89 tests passed
+covering glyphs, blur, partial redraw, retained textures, scroll copies,
+macOS launch policy and quit order. The patched crate also checks for
+`wasm32-unknown-unknown` with and without default features.
+
 `runtime::tests::row_baseline::system_text_scale_and_mixed_scripts_stay_baseline_aligned_and_secure_omits_tree_baseline`
 (upstream [#4621](https://github.com/anomalyco/rune/pull/4621), picked up by
 the `text_scale` filter), which failed on unpatched `9917f7d5` by comparing
 Latin and CJK baselines in the machine's installed fonts, also passes at
-`9eb34a72`. Checking these tests needs an upstream checkout with the patches
+`b3adba15`. Checking these tests needs an upstream checkout with the patches
 applied: alone, `vendor/rune/crates/rune/Cargo.toml` has no `[patch]` table and
 cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
 Close-only layout, one of these tests passed alone but failed in the set, even
@@ -129,17 +159,17 @@ missing in AccessKit's AT-SPI adapter, which re-filters only the nodes an
 update changed, while `common_filter` keeps a clipping node's child only when
 it is inside (or next to a visible sibling inside) the node's bounding box:
 rows a scroll brought in were listed as children but never registered on
-D-Bus. [#6039](https://github.com/anomalyco/rune/pull/6039) extends the AT-SPI
-crate's spelling attributes, leaving `src/adapter.rs` untouched. All five
-regression tests still fail against the upstream adapter at `9eb34a72`,
-so Rex carries the same fix.
+D-Bus. Rune's adapter at `b3adba15` is unchanged from `541435f0`. All five
+regressions still fail against upstream with only the test hunks and the
+`collect::<Vec<_>>()` annotation needed by the upstream spelling test.
+Rex carries the same fix.
 
 ## Local patches
 
 - **Newly scrolled-in rows on AT-SPI (#271), outside this crate:** this
   crate is unchanged for it; the fix is in
   [`vendor/rune-accesskit-atspi-common`](../rune-accesskit-atspi-common/REX-RUNE.md),
-  Rune's internal adapter at `9eb34a72` plus a re-filter of a clipping node's
+  Rune's internal adapter at `b3adba15` plus a re-filter of a clipping node's
   children when its bounds or transform change. The root `Cargo.toml` patches
   the adapter in Rune's git source, so a Rune bump
   re-makes that copy from the new revision (or drops it once Rune's own copy
@@ -181,6 +211,8 @@ so Rex carries the same fix.
   separate from the system reading. The `Tx` snapshot follows that reading
   and preserves the new `key_platform` initializer added by
   [#5561](https://github.com/anomalyco/rune/pull/5561).
+  At `541435f0`, the same initializer keeps the new `wall_time_ns` reading
+  from [#6337](https://github.com/anomalyco/rune/pull/6337).
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
   including paced overlays, and AutoVsync otherwise by default. Rune's
@@ -250,6 +282,12 @@ so Rex carries the same fix.
   when latency is explicitly 1. The override follows that automatic choice
   and uses the same queried capabilities. Overlay attachment moved to
   `src/overlay/surface/attach.rs` and still passes `top_level: false`.
+  At `541435f0`, [#6364](https://github.com/anomalyco/rune/pull/6364) makes
+  Windows honour explicit frame latency and defaults it to 2. Both Windows
+  handover paths now pass the requested `frame_latency` to
+  `surface_config_scoped` with `top_level: true`. The test-only surface in
+  `src/render/element_shader/prewarm_pending_tests.rs` needs `top_level: false`
+  too, as it did at `9eb34a72`, for the upstream library tests to compile.
 - **IME purpose read-back:** `Runtime::ime_purpose` reports the content purpose
   sent with the frame's `ime_area` (`El::ime_purpose`), beside the public
   `ime_area` field, so Rex's headless tests can check that the terminal caret
@@ -272,6 +310,8 @@ so Rex carries the same fix.
   [#4509](https://github.com/anomalyco/rune/pull/4509) (`942268e7`) reads
   GNOME's `overlay-scrolling` for `system_scroll_bars()` the same way
   (`src/platform/scroll_bars.rs`), so it is guarded too.
+  The hour-cycle fallback at `541435f0`
+  ([#6318](https://github.com/anomalyco/rune/pull/6318)) shares that reader.
   Upstream's `leave_preferences_to_app()` skips these reads
   altogether, but with them the desktop's appearance, contrast, text scale and
   blink rate that Rex follows, so Rex does not call it and the guard stays.

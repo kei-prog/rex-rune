@@ -496,8 +496,10 @@ impl El {
     /// outside it), whole from `outer` points, and ramping linearly between, as CSS
     /// `mask-image: radial-gradient(circle at x y, transparent inner, black outer)` does. Equal
     /// radii cut an anti-aliased edge. Room for a badge over an avatar's corner:
-    /// `.cutout_circle([16.0, 0.0], 4.0, 5.0)` under a 6 point dot at the corner. The subtree
-    /// draws in an isolated layer, whose composite cuts the hole; hit testing ignores it.
+    /// `.cutout_circle([16.0, 0.0], 4.0, 5.0)` under a 6 point dot at the corner. A single leaf
+    /// fill or image cuts the hole inline without an offscreen layer pass; subtrees with children
+    /// or multiple overlapping primitives draw in an isolated layer whose composite cuts the hole.
+    /// Hit testing ignores cutouts.
     /// Replaces any circular cutouts already on this element; use [`Self::cutout_circles`] to
     /// punch several holes.
     pub fn cutout_circle(mut self, center: [f32; 2], inner: f32, outer: f32) -> Self {
@@ -559,6 +561,31 @@ impl El {
             Some((stops, len)) => self.mask_linear(std::f32::consts::PI, &stops[..len]),
             None => self.clear_mask(),
         }
+    }
+
+    /// Bind a [`conic_gradient`](Self::conic_gradient)'s start angle in radians directly to a
+    /// latest-wins [`Live`](crate::Live) value, smoothed [`Live::smooth`](crate::Live::smooth)
+    /// binding, or [`Tween`](crate::Tween) without rebuilding or laying out the view.
+    ///
+    /// Overrides the static `from_angle` passed to [`Self::conic_gradient`] while bound (a
+    /// [`LoopKind::ConicAngle`](rune_motion::LoopKind::ConicAngle) loop adds on top). Non-finite
+    /// values normalize to `0.0`.
+    pub fn live_conic_angle(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::ConicAngle));
+        self
+    }
+
+    /// Bind a dashed border's dash phase ([`border_dash`](Self::border_dash) /
+    /// [`border_dash_phase`](Self::border_dash_phase)), in logical points, directly to a latest-wins
+    /// [`Live`](crate::Live) value, smoothed [`Live::smooth`](crate::Live::smooth) binding, or
+    /// [`Tween`](crate::Tween) without rebuilding or laying out the view.
+    ///
+    /// Overrides [`Self::border_dash_phase`] while bound (a
+    /// [`LoopKind::DashPhase`](rune_motion::LoopKind::DashPhase) loop adds on top). Non-finite
+    /// values normalize to `0.0`.
+    pub fn live_dash_phase(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::DashPhase));
+        self
     }
 
     /// Applies this element's soft clip fade ramps ([`Self::clip_fade`], [`Self::clip_fade_linear`])

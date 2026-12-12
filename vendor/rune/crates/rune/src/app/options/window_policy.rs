@@ -40,6 +40,12 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         keep_awake(keep_awake: bool) => keep_awake;
+        /// Initial mobile system chrome preferences (supported orientations, status bar visibility
+        /// and style, home indicator auto-hide, and deferred screen-edge system gestures). Applied
+        /// natively on iOS (`UIViewController`); stored as a zero-overhead no-op on desktop and
+        /// web. Update at runtime with [`Tx::set_system_chrome`](crate::Tx::set_system_chrome) or
+        /// [`WindowHandle::set_system_chrome`](crate::WindowHandle::set_system_chrome).
+        system_chrome(chrome: crate::SystemChrome) => system_chrome;
         /// Preferred native light or dark chrome for this window, applied on creation and retained
         /// across native recreation. Defaults to [`ColorScheme::System`](crate::ColorScheme::System).
         ///
@@ -108,9 +114,12 @@ impl<S: 'static> App<S> {
         /// Windows gets caption buttons Rune draws, and `Cx::chrome_insets` says what they take.
         /// Mark the band `.window_drag()`.
         titlebar(titlebar: crate::Titlebar) => titlebar;
-        /// Excludes this window from screen captures on Windows (`WDA_EXCLUDEFROMCAPTURE`) and macOS
-        /// (`NSWindowSharingNone`), applied before the window first shows and reapplied on native
-        /// recreation. `false` explicitly restores normal capture visibility. Ignored on Linux and web.
+        /// Excludes this window from screen captures on Windows (`WDA_EXCLUDEFROMCAPTURE`), macOS
+        /// (`NSWindowSharingNone`), and Android (`WindowManager.LayoutParams.FLAG_SECURE` plus
+        /// `SurfaceView.setSecure`), applied before the window first shows and reapplied on native
+        /// recreation or window attach. On Android, in-activity pages share one `Activity` window, so
+        /// capture exclusion stays active while any visible page requests it. `false` explicitly
+        /// restores normal capture visibility. Ignored on Linux, iOS, and web.
         ///
         /// When set, this takes precedence over `WindowsWindowOptions::exclude_from_capture` and
         /// `MacWindowOptions::exclude_from_capture`; when unset, those platform options still apply.
@@ -243,6 +252,18 @@ impl<S: 'static> App<S> {
     /// Leaving full screen returns to the frame it opened at, maximized if `maximized` is on too.
     pub fn full_screen(mut self, full_screen: bool) -> Self {
         self.open_as = self.open_as.full_screen(full_screen);
+        self
+    }
+
+    /// Opts into Rune's loopback-only live inspector socket (`rune-inspect` v2 JSON-RPC) on
+    /// Android and iOS for real-device automation over `adb forward` or `iproxy`.
+    ///
+    /// Accepts only strict loopback endpoints: `127.0.0.1:<port>`, `[::1]:<port>`, or
+    /// `localabstract:<name>` (Android abstract Unix socket). Never listens unless explicitly
+    /// configured, and is refused in release builds unless compiled with `rune/tooling` or
+    /// `rune/hot`.
+    pub fn inspect_socket(mut self, endpoint: impl Into<String>) -> Self {
+        self.inspect_socket = Some(endpoint.into());
         self
     }
 }

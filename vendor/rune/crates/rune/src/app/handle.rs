@@ -125,6 +125,15 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn is_visible(&self) -> bool { self.shared.core.is_visible() }
 
+    /// Whether the window is currently minimized.
+    ///
+    /// Returns `Some(true)` when the window is shown and minimized, `Some(false)` when it is shown
+    /// and not minimized, and `None` before the window is created, while hidden or closed, or on
+    /// backends that cannot reliably report minimized state (Wayland, web, mobile, and headless).
+    /// Safe to call from any thread.
+    #[inline]
+    pub fn is_minimized(&self) -> Option<bool> { self.shared.core.is_minimized() }
+
     /// Why the window couldn't be created last time (no display, no GPU adapter or device),
     /// until a later creation succeeds. Needs `keep_running` or `windowless` to stay alive.
     #[inline]
@@ -158,6 +167,23 @@ impl<S: 'static> AppHandle<S> {
     /// next change.
     pub fn update_if(&self, f: impl FnOnce(&mut S, &mut Tx) -> bool + Send + 'static) {
         self.shared.push_update(Box::new(f));
+    }
+
+    /// Captures the running app's current laid-out frame as a static `[data-rune-static]` HTML
+    /// and CSS first-frame snapshot on the UI thread without mutating layout, scroll, or
+    /// animations.
+    ///
+    /// Call [`Tx::live_only`](crate::Tx::live_only) inside `f` when persisting the snapshot
+    /// without changing view state so no extra view rebuild is triggered.
+    pub fn snapshot_static_html(
+        &self,
+        opts: crate::StaticHtmlOptions,
+        f: impl FnOnce(&mut S, Result<crate::StaticHtmlSnapshot, crate::StaticHtmlError>, &mut Tx) + Send + 'static,
+    ) {
+        self.update_if(move |_, tx| {
+            tx.snapshot_static_html(opts, f);
+            false
+        });
     }
 
     /// Requests a Wayland `ext_session_lock_v1` screen lock on this app's display session.
@@ -226,5 +252,22 @@ impl<S: 'static> AppHandle<S> {
         #[cfg(target_arch = "wasm32")]
         let _ = spec;
         handle
+    }
+
+    /// Opts in to non-consuming desktop-wide pointer motion and mouse button observation while
+    /// this app is running.
+    ///
+    /// Returns [`DesktopPointerError::NotRunning`](crate::DesktopPointerError::NotRunning) if this
+    /// app has not started yet or has already closed. See
+    /// [`observe_desktop_pointer`](crate::observe_desktop_pointer) for coordinate, threading, and
+    /// platform details.
+    pub fn observe_desktop_pointer(
+        &self,
+        on_event: impl FnMut(crate::DesktopPointerEvent) + Send + 'static,
+    ) -> Result<crate::DesktopPointerSubscription, crate::DesktopPointerError> {
+        if !self.shared.core.is_running() {
+            return Err(crate::DesktopPointerError::NotRunning);
+        }
+        crate::desktop_pointer::observe_desktop_pointer(on_event)
     }
 }

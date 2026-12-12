@@ -4,14 +4,15 @@
 //! under the finger (`runtime/scroll/touch.rs`), flinging it on with momentum, and cancels
 //! the press. A finger held still for [`LONG_PRESS`] is a secondary click there, as Chromium's
 //! long press sends `contextmenu`: the press it began lets go without a click and the menu opens
-//! under the finger, which then lifts on nothing. When a second finger lands with an
-//! `El::on_magnify` handler under the fingers' midpoint, the first finger's pending press,
-//! hold, drag or pan cancels cleanly without a click or fling, and two-finger pinches route to
-//! `on_magnify` through [`touch_machine::step_touch`]; otherwise further fingers are ignored.
+//! under the finger, which then lifts on nothing. When a second finger lands with a two-finger
+//! gesture handler (`on_wheel`, `on_magnify`, `on_rotate`) under the midpoint, the first finger's
+//! pending press, hold, drag or pan cancels cleanly without a click or fling and hands off to
+//! `TwoFinger`; otherwise a pending single-finger press/hold cancels cleanly while keeping scroll
+//! panning alive, and active pans/drags/menus ignore extra contacts.
 use crate::machine::{Attempt, Effects, Seq};
 
 #[cfg(test)]
-use super::touch_machine::Finger;
+use super::touch_machine::{Finger, PanOrigin};
 use super::touch_machine::{
     Mode, SlopResolution, TouchEffect, TouchInput, TouchState, TwoFingerTargets, step_touch,
 };
@@ -106,6 +107,13 @@ impl Touch {
 
     #[inline]
     pub(super) fn state(&self) -> TouchState { self.state }
+
+    /// Live window-point position of a single active finger still in `Mode::Pending`
+    /// (within `TOUCH_SLOP`, before entering a pan, drag, edge swipe, long-press menu, or cancel).
+    #[inline]
+    pub(in crate::runtime) fn pending_pos(&self) -> Option<(f32, f32)> {
+        self.state.single().and_then(|f| matches!(f.mode, Mode::Pending { .. }).then_some(f.pos))
+    }
 }
 
 impl capture::PointerState {
@@ -122,6 +130,11 @@ impl capture::PointerState {
     /// Next wake deadline on the runtime clock for an armed touch hold, or `None` when idle.
     #[inline]
     pub(in crate::runtime) fn touch_hold_deadline(&self) -> Option<f64> { self.touch.hold_deadline() }
+
+    /// Live window-point position of a single pending touch finger, or `None` once it pans, drags,
+    /// triggers long-press, cancels, or lifts.
+    #[inline]
+    pub(in crate::runtime) fn touch_pending_pos(&self) -> Option<(f32, f32)> { self.touch.pending_pos() }
 }
 
 impl RuntimeCore {
@@ -170,11 +183,69 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn touching(&self) -> bool { self.pointer.touching() }
 
+    /// Whether a touch finger is active or a touch down/up event is being processed now.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn is_touch_input(&self) -> bool { self.pointer.is_touch_input() }
+
+    /// Whether the runtime is strictly inside an active single-finger touch-scroll pan
+    /// (`Mode::Pan` + `TouchScroll::Dragging` on the same viewport) with no drag, selection,
+    /// edge-drag, pinch, raw touch contact, gesture arena contact, or uncancelled press capture.
+    #[inline]
+    pub(crate) fn touch_pan_active(&self) -> bool {
+        self.touch_pan_viewport(None).is_some()
+    }
+
+    /// Like [`Self::touch_pan_active`], restricted to finger `id`.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn touch_pan_active_for(&self, id: u64) -> bool {
+        self.touch_pan_viewport(Some(id)).is_some()
+    }
+
+    #[inline]
+    fn touch_pan_viewport(&self, finger_id: Option<u64>) -> Option<NodeId> {
+        let finger = self.pointer.touch.state.single()?;
+        if finger_id.is_some_and(|want| finger.id != want) {
+            return None;
+        }
+        let Mode::Pan { scroll, horizontal, .. } = finger.mode else {
+            return None;
+        };
+        if !matches!(
+            self.pointer.touch.scroll,
+            Some(scroll_touch::TouchScroll::Dragging { id, horizontal: th, .. })
+                if id == scroll && th == horizontal
+        ) {
+            return None;
+        }
+        if self.pointer.touch.raw.has_down_contact()
+            || self.pointer.gesture_arena.has_touch_contact()
+            || self.pointer.touch.active_edge.is_some()
+            || self.pointer.has_non_pan_capture()
+            || self.pointer.drags_open > 0
+            || self.has_active_drag_out()
+            || self.edit.selectable.phase.drag_active()
+            || self.text_selection().is_some_and(|(_, r)| !r.is_empty())
+            || self.has_pending_input()
+        {
+            return None;
+        }
+        Some(scroll)
+    }
+
     /// Whether the active touch already entered `Mode::Menu` (long press), so lifting it does
     /// nothing and must not activate DOM focus.
     #[inline]
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn touch_in_menu(&self) -> bool { self.pointer.touch.state.in_menu() }
+
+    /// Whether lifting the active touch must suppress web DOM focus activation (a long-press menu,
+    /// a touch that caught a coasting/rebounding viewport without pressing content, or a pending
+    /// press cancelled by a second finger).
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn touch_suppresses_activation(&self) -> bool { self.pointer.touch.state.suppresses_activation() }
 
     fn apply_hold_effects(&mut self, effects: Effects<HoldEffect>) -> bool {
         let mut fire = false;
@@ -228,7 +299,7 @@ impl RuntimeCore {
 
     /// Queries which two-finger gesture channels have a live, allowed handler (`on_wheel`,
     /// `on_magnify`, or `on_rotate`) under window point `mid`. Plain scroll viewports without an
-    /// `on_wheel` handler do not match, keeping two-finger touches ignored over scroll lists.
+    /// `on_wheel` handler do not match, so pending presses cancel while scroll panning stays alive.
     fn two_finger_targets(&self, mid: (f32, f32)) -> TwoFingerTargets {
         let mut targets = TwoFingerTargets::default();
         let mut at = self.chain_start(mid.0, mid.1);
@@ -255,18 +326,31 @@ impl RuntimeCore {
                 }
                 TouchEffect::ClearTitlebar => self.host.titlebar.clear(),
                 TouchEffect::BeginPan { origin, horizontal, vertical } => {
-                    if self.touch_scroll_pan(origin.0, origin.1, horizontal, vertical).0.is_some()
-                        && self.pointer.app_drag.is_pending()
-                    {
+                    let pan_id = self.touch_scroll_pan(origin.0, origin.1, horizontal, vertical).0;
+                    if pan_id.is_some() && self.pointer.app_drag.is_pending() {
                         self.cancel_app_drag_with(false);
                         if let Some(held) = self.pointer.press.held_mut() {
                             held.hit = held.hit.step(capture::HitEvent::Cancel);
                         }
                         self.sync_pressing_observer(false);
                     }
+                    self.begin_touch_keyboard_dismiss(origin, horizontal, pan_id, self.pointer.touch.down_time);
                 }
-                TouchEffect::PanMove { scroll, along } => self.touch_scroll_move(scroll, along),
-                TouchEffect::EndScroll { scroll, velocity } => self.touch_scroll_end(scroll, velocity),
+                TouchEffect::PanMove { scroll, along } => {
+                    let before_offset = self
+                        .paint
+                        .has_active_retained_layers()
+                        .then(|| self.scroll.scrolls.get(&scroll).map(|s| (s.x.offset, s.offset)))
+                        .flatten();
+                    self.touch_scroll_move(scroll, along);
+                    if self.paint.has_active_retained_layers() {
+                        let _ = self.route_touch_scroll_to_retained_pose(scroll, before_offset);
+                    }
+                }
+                TouchEffect::EndScroll { scroll, velocity } => {
+                    self.finish_touch_keyboard_dismiss(true);
+                    self.touch_scroll_end(scroll, velocity);
+                }
                 TouchEffect::BeginTouchSelectionDrag { origin: (x, y) } => self.begin_touch_selection_drag(x, y),
                 TouchEffect::CommitTap((x, y)) => self.commit_touch_tap(app, x, y),
                 TouchEffect::CommitWindowDragTap { origin: (x, y) } => {
@@ -283,8 +367,8 @@ impl RuntimeCore {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
                     self.pointer_leave();
                 }
-                TouchEffect::ClaimDrag { node, horizontal } => {
-                    if self.claim_press_drag(node, horizontal) && let Some((x, y)) = self.pointer.pos {
+                TouchEffect::ClaimDrag { node, horizontal, origin } => {
+                    if self.claim_press_drag_at(node, horizontal, Some(origin)) && let Some((x, y)) = self.pointer.pos {
                         self.refresh_hover(x, y);
                     }
                 }
@@ -317,45 +401,84 @@ impl RuntimeCore {
     fn touch_down_inner(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
         if self.arena_pointer_down(app, id, (x, y), time, true, None) { return; }
         if self.pointer.touch.state.is_active() {
-            if let Some(mid) = self.pointer.touch.state.second_down_midpoint(id, (x, y)) {
-                let targets = self.two_finger_targets(mid);
-                self.dispatch_touch(app, TouchInput::SecondDown { id, pos: (x, y), targets });
-            }
+            let targets = self.pointer.touch.state.second_down_midpoint(id, (x, y))
+                .map_or_else(TwoFingerTargets::default, |mid| self.two_finger_targets(mid));
+            self.dispatch_touch(app, TouchInput::SecondDown { id, pos: (x, y), targets });
             return;
         }
         let edge = self.edge_drag_candidates(x, y);
         let has_edge = edge_drag::any_candidate(edge);
-        let scroll = self.touch_scroll_start(x, y);
+        let start = self.touch_scroll_start(x, y);
+        let scroll = start.vertical;
         if !self.pointer_position_locked() {
             self.release_hover_hold();
             self.pointer.pos = Some((x, y));
             if self.in_viewport(x, y) { self.pointer.set_left(false); }
             self.refresh_hover(x, y);
         }
-        let tap_focus = self.press_down(app, x, y, true);
         let now = self.now_clock();
         let policy = self.pointer.touch.policy;
-        let (mode, start_hold) = if self.host.titlebar.resize.is_some() {
-            (Mode::WindowDragging, false)
-        } else {
-            match self.host.titlebar.action {
-                Some(TitlebarAction::Drag) => {
-                    // Hold the drag until the finger crosses `TOUCH_SLOP`, so taps, double-taps
-                    // and long-press window menus on bare `.window_drag()` regions still work.
-                    self.host.titlebar.action = None;
-                    (Mode::WindowDragPending, true)
+        let target = self.primary_target(x, y);
+        let bypass_catch = self.pointer.autoscroll_active()
+            || self.pointer.captured()
+            || self.pointer.any_button_down()
+            || self.edit.selectable.phase.drag_active()
+            || self.edit.input_click.captured()
+            || self.modal_blocking_point(x, y).is_some()
+            || match (target, start.caught) {
+                (None, _) => self.host.titlebar.in_native_band(y),
+                (Some(ti), Some(caught)) => {
+                    self.bare_resize_edge(ti).is_some()
+                        || self.bare_drag_region(ti)
+                        || self.tree.node_index.get(&caught.id).is_none_or(|&ci| {
+                            !self.node_holds(ci, ti) || self.has_direct_drag_in_subtree(ti, ci)
+                        })
                 }
-                Some(TitlebarAction::DoubleClick) => (Mode::WindowDragging, false),
-                // `El::touch_drags_at_once`: a drag from the first move, and no long press to cut
-                // it, unless an edge swipe or axis constraint needs to read the slop first.
-                None if !has_edge && self.press_drags_at_once() && self.press_drag_axis().is_none() => (Mode::Drag, false),
-                // `on_drag` without its own `on_secondary_press` (or any `touch_drags_at_once`)
-                // suppresses long-press context menus so apps can time long-press pickup themselves.
-                None => (Mode::Pending { scroll, edge, tap_focus }, self.touch_should_arm_hold(x, y)),
+                (Some(_), None) => false,
+            };
+        let (mode, start_hold) = if let Some(caught) = start.caught && !bypass_catch {
+            // Landed on an actively coasting or rebounding viewport: skip `press_down` so flying
+            // content neither flashes pressed highlight nor steals/blurs focus, and never arm a hold.
+            self.pointer.clear_press_clicks();
+            let _ = self.pointer.press.take_first();
+            self.host.titlebar.other_press();
+            self.sync_presented_scroll_chrome_for_input();
+            let caught_vel = self.caught_finger_velocity(caught);
+            (
+                Mode::Caught {
+                    scroll,
+                    edge,
+                    caught_id: caught.id,
+                    caught_horizontal: caught.horizontal,
+                    caught_vel,
+                },
+                false,
+            )
+        } else {
+            let tap_focus = self.press_down(app, x, y, true);
+            if self.host.titlebar.resize.is_some() {
+                (Mode::WindowDragging, false)
+            } else {
+                match self.host.titlebar.action {
+                    Some(TitlebarAction::Drag) => {
+                        // Hold the drag until the finger crosses `TOUCH_SLOP`, so taps, double-taps
+                        // and long-press window menus on bare `.window_drag()` regions still work.
+                        self.host.titlebar.action = None;
+                        (Mode::WindowDragPending, true)
+                    }
+                    Some(TitlebarAction::DoubleClick) => (Mode::WindowDragging, false),
+                    // `El::touch_drags_at_once`: a drag from the first move, and no long press to cut
+                    // it, unless an edge swipe or axis constraint needs to read the slop first.
+                    None if !has_edge && self.press_drags_at_once() && self.press_drag_axis().is_none() => (Mode::Drag, false),
+                    // `on_drag` without its own `on_secondary_press` (or any `touch_drags_at_once`)
+                    // suppresses long-press context menus so apps can time long-press pickup themselves.
+                    None => (Mode::Pending { scroll, edge, tap_focus }, self.touch_should_arm_hold(x, y)),
+                }
             }
         };
         let pending = matches!(mode, Mode::Pending { .. });
-        if !pending { self.touch_scroll_end(scroll, 0.0); }
+        let holds_scroll = pending || matches!(mode, Mode::Caught { .. });
+        if !holds_scroll { self.touch_scroll_end(scroll, 0.0); }
         let hold_event = self.prepare_touch_hold(start_hold, pending, (x, y), now, time, policy);
         let _ = self.step_touch_hold(hold_event);
         self.pointer.touch.down_mods = self.kbd.held_mods;
@@ -378,15 +501,24 @@ impl RuntimeCore {
                     held.vel.record(Some(time), runtime_now, x - held.at.0, y - held.at.1);
                 }
             }
+            let caught_axis = match rt.pointer.touch.state.single().map(|f| f.mode) {
+                Some(Mode::Caught { caught_horizontal, .. }) => Some(caught_horizontal),
+                _ => None,
+            };
             let slop = rt.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
                 let (press_drags, drag_axis) = (rt.press_drags(), rt.press_drag_axis());
                 let across = horizontal_bias.then(|| rt.scroll_at_axis(origin.0, origin.1, true)).flatten();
                 let same_axis_scroll = if horizontal_bias { across } else { scroll };
-                let can_claim = !press_drags || drag_axis == Some(!horizontal_bias);
-                SlopResolution {
-                    press_drags, drag_axis, across,
-                    claim: can_claim.then(|| rt.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten(),
-                }
+                let claim = match caught_axis {
+                    Some(caught_h) => (horizontal_bias != caught_h)
+                        .then(|| rt.touch_drag_claim_at(origin, horizontal_bias, same_axis_scroll))
+                        .flatten(),
+                    None => {
+                        let can_claim = !press_drags || drag_axis == Some(!horizontal_bias);
+                        can_claim.then(|| rt.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten()
+                    }
+                };
+                SlopResolution { press_drags, drag_axis, across, claim }
             });
             let effects = step_touch(&mut rt.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
             if rt.pointer.touch.active_edge.is_none()
@@ -395,6 +527,9 @@ impl RuntimeCore {
                 rt.pointer.touch.pending_edge_vel = rt.pointer.press.held().filter(|h| h.touch).map(|h| Box::new(h.vel));
             }
             rt.apply_touch_effects(app, effects);
+            if rt.pointer.touch.state.single().is_some_and(|f| f.id == id) {
+                rt.update_touch_keyboard_dismiss(y, time);
+            }
             rt.pointer.touch.pending_edge_vel = None;
         });
     }
@@ -403,6 +538,12 @@ impl RuntimeCore {
         self.with_touch_scope(id, time, true, |rt| {
             if rt.pointer.gesture_arena.has_contact(id) && rt.arena_pointer_up(app, id, (x, y), time, true, cancelled) {
                 return;
+            }
+            if rt.pointer.touch.state.single().is_some_and(|f| f.id == id) {
+                if !cancelled {
+                    rt.update_touch_keyboard_dismiss(y, time);
+                }
+                rt.finish_touch_keyboard_dismiss(cancelled);
             }
             rt.dispatch_touch(app, TouchInput::End { id, pos: (x, y), time, cancelled });
             if !rt.pointer.touch.state.is_active() { rt.pointer.touch.down_telemetry = None; }
@@ -422,7 +563,7 @@ impl RuntimeCore {
     /// cancelled attempts do nothing and return `false`.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn confirm_touch_hold(&mut self, app: &dyn ViewDriver, attempt: Attempt) -> bool {
-        if !self.pointer.touch.state.hold_eligible() {
+        if !self.pointer.touch.state.hold_eligible() || self.has_queued_raw_touch() {
             let _ = self.step_touch_hold(HoldEvent::Cancel);
             return false;
         }
@@ -435,6 +576,7 @@ impl RuntimeCore {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn host_touch_hold(&mut self, app: &dyn ViewDriver, id: u64) -> bool {
         if !self.pointer.touch.state.single().is_some_and(|f| f.id == id && f.mode.hold_eligible())
+            || self.has_queued_raw_touch()
             || self.pointer.long_press.touch_uses_rune_timer()
             || (!self.pointer.long_press.has_touch_armed() && self.press_suppresses_hold())
         {
@@ -487,6 +629,20 @@ impl RuntimeCore {
         true
     }
 
+    /// Whether `ti` (or an enclosing control strictly inside `caught_idx`) is a direct
+    /// `on_drag` or `El::touch_drags_at_once` control that should bypass `Mode::Caught`.
+    fn has_direct_drag_in_subtree(&self, ti: usize, caught_idx: usize) -> bool {
+        focus::ancestor_indices(&self.tree.nodes, Some(ti))
+            .take_while(|&p| p != caught_idx)
+            .any(|p| {
+                let n = &self.tree.nodes[p];
+                let h = &*n.handlers;
+                let has_payload = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
+                let has_drag = !self.drags_out(n) && h.on_drag.is_some();
+                has_drag || (h.touch_at_once && has_payload)
+            })
+    }
+
     /// Returns the held drag/payload source's handlers and whether it is an in-app payload source
     /// (`true`) vs a direct `on_drag` source (`false`).
     fn press_drag_source(&self) -> Option<(&crate::el::Handlers, bool)> {
@@ -522,7 +678,7 @@ impl RuntimeCore {
     /// field's focus and soft keyboard undisturbed.
     fn commit_touch_tap(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         self.move_pointer(app, x, y, false, false);
-        if self.pointer.press.held().is_some_and(|h| !h.inside()) { return; }
+        if self.pointer.press.held().is_some_and(|h| !h.inside() || h.modified_press.is_some()) { return; }
         let target = self.primary_target(x, y);
         if target.and_then(|t| self.textbox_input(t)).is_none() { self.edit.clear_input_click(); }
         self.press_selection(target, x, y);
@@ -597,3 +753,11 @@ mod payload_drag_tests;
 #[cfg(test)]
 #[path = "touch_hold_tests.rs"]
 mod hold_tests;
+
+#[cfg(test)]
+#[path = "touch_catch_tests.rs"]
+mod catch_tests;
+
+#[cfg(test)]
+#[path = "touch_fling_boost_tests.rs"]
+mod fling_boost_tests;

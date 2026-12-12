@@ -3,8 +3,6 @@
 //! starts that tile over: nothing before it there can show.
 
 use rustc_hash::FxHashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Scene;
 use super::cache::{CacheKey, CacheRef, LayerCache, MAX_LAYER_COORD};
@@ -13,21 +11,21 @@ use crate::render::instance::shader_consts;
 use crate::render::layers::is_scissor_clip;
 use crate::render::{Instance, Kind, NO_CLIP, corner_extent, unpack_u64_f32};
 
+mod bounds;
+mod cutout;
 mod patch;
 #[cfg(test)]
 #[path = "bin_tests.rs"]
 mod tests;
 
+use cutout::detect_inline_cutouts;
+pub(super) use cutout::{InlineCutoutSpec, layer_counts};
 pub(super) use patch::{MAX_PATCH_TILES, may_occlude_full_tile, pack_edit};
 
 pub(super) const TILE_W: u32 = 64;
 /// `Bins::within` for an instance that draws straight into the window.
 pub(super) const TOP: u32 = u32::MAX;
 pub(super) const TILE_H: u32 = 32;
-/// Minimum contiguous non-scope instance run before `pixel_bounds` splits across pool workers.
-const PARALLEL_BIN_MIN: usize = 2048;
-/// Instances per parallel `pixel_bounds` work chunk.
-const BIN_CHUNK: usize = 512;
 
 /// Instances by tile: tile `t`'s are `index[start[t]..start[t + 1]]`.
 #[derive(Default)]
@@ -54,6 +52,7 @@ pub(super) struct Bins {
     pub layers: Vec<Layer>,
     /// Trusted internal instance index → plan index, probed per layer marker each frame (Fx hash).
     pub scope: FxHashMap<u32, u32>,
+    pub inline_cutouts: Vec<InlineCutoutSpec>,
 }
 
 /// Reusable temporary buffers for [`Bins::refill`].
@@ -65,6 +64,8 @@ pub(super) struct BinsScratch {
     open: Vec<OpenLayer>,
     /// Strictly ascending `(instance_index, plan_index)` markers inserted into `Bins::scope`.
     scope_marks: Vec<(u32, u32)>,
+    /// Ascending visible non-scope instance runs between scope markers.
+    runs: Vec<bounds::BoundsRun>,
     /// Ascending indices of `TOP` `Rect`/`Effect` instances whose bounds cover at least one full tile.
     full_tile: Vec<u32>,
 }
@@ -76,6 +77,7 @@ impl BinsScratch {
         self.stack.clear();
         self.open.clear();
         self.scope_marks.clear();
+        self.runs.clear();
         self.full_tile.clear();
     }
 }
@@ -98,6 +100,8 @@ pub(in crate::render) enum Show {
     Hidden,
     /// Opaque and unclipped: its contents draw straight into the parent.
     Flat,
+    /// Single-leaf circular cutout drawn inline without a scratch tile.
+    InlineCutout(u32),
     /// Into its own `Rgba16Float` target, composited at its end.
     Render,
 }
@@ -376,6 +380,7 @@ impl Bins {
         self.culled = 0;
         self.layers.clear();
         self.scope.clear();
+        self.inline_cutouts.clear();
     }
 
     pub(super) fn refill(&mut self, scene: &Scene<'_>, scratch: &mut BinsScratch) {
@@ -394,6 +399,7 @@ impl Bins {
         self.cols = cols;
         self.rows = rows;
         plan_layers_inner(scene.instances, (w, h), &mut self.layers, &mut self.scope, &mut scratch.open, &mut scratch.scope_marks);
+        detect_inline_cutouts(scene.instances, &mut self.layers, &mut self.inline_cutouts);
         let wide = match cache {
             Some((layer_cache, stamps, wide)) => {
                 layer_cache.plan_and_rasterize(scene, &mut self.layers, stamps, wide);
@@ -415,9 +421,11 @@ impl Bins {
         self.quiet.clear();
         self.quiet.resize(tiles, false);
         scratch.stack.clear();
+        scratch.runs.clear();
         scratch.full_tile.clear();
         let mut mark_cur = 0usize;
         let mut n = 0usize;
+        let mut total_non_scope = 0usize;
         while n < count {
             while mark_cur < scratch.scope_marks.len() && (scratch.scope_marks[mark_cur].0 as usize) < n {
                 mark_cur += 1;
@@ -443,35 +451,25 @@ impl Bins {
                                 let (cx0, cy0) = (i.clip[0].max(0.0), i.clip[1].max(0.0));
                                 let (cx1, cy1) = (i.clip[2].min(w as f32), i.clip[3].min(h as f32));
                                 let s = if cx1 > cx0 && cy1 > cy0 {
-                                    [
-                                        cx0.floor().clamp(0.0, w as f32) as i32,
-                                        cy0.floor().clamp(0.0, h as f32) as i32,
-                                        cx1.ceil().clamp(0.0, w as f32) as i32,
-                                        cy1.ceil().clamp(0.0, h as f32) as i32,
-                                    ]
-                                } else {
-                                    [0; 4]
-                                };
+                                    [cx0.floor().clamp(0.0, w as f32) as i32, cy0.floor().clamp(0.0, h as f32) as i32,
+                                     cx1.ceil().clamp(0.0, w as f32) as i32, cy1.ceil().clamp(0.0, h as f32) as i32]
+                                } else { [0; 4] };
                                 inside.map_or(s, |o| cut(s, o))
                             };
                             scratch.stack.push((scissor, within_val));
                         }
-                        // A turned scope's contents paint into a target of their own first
-                        // (`raster::turn`); here only its end draws, compositing that.
-                        Show::Render if l.turn.is_some() => {
+                        // Turned, cached, and inline leaf cutout scopes draw only at their `LayerEnd`.
+                        Show::InlineCutout(_) => {
                             let end = l.end as usize;
                             self.bounds[end] = inside.map_or(l.bounds, |o| cut(l.bounds, o));
                             self.within[end] = within_val;
-                            n = end + 1;
-                            continue;
+                            n = end + 1; continue;
                         }
-                        // A cached `El::cache()` scope composites its retained bitmap at `end`.
-                        Show::Render if l.cache_ref.is_some() => {
-                            let end = l.end as usize;
-                            self.bounds[end] = inside.map_or(l.vis, |o| cut(l.vis, o));
+                        Show::Render if l.turn.is_some() || l.cache_ref.is_some() => {
+                            let (end, rect) = (l.end as usize, if l.turn.is_some() { l.bounds } else { l.vis });
+                            self.bounds[end] = inside.map_or(rect, |o| cut(rect, o));
                             self.within[end] = within_val;
-                            n = end + 1;
-                            continue;
+                            n = end + 1; continue;
                         }
                         Show::Render => {
                             self.bounds[n] = inside.map_or(l.bounds, |o| cut(l.bounds, o));
@@ -487,91 +485,30 @@ impl Bins {
                 continue;
             }
             let run_end = scratch.scope_marks.get(mark_cur).map_or(count, |&(m, _)| m as usize);
-            let stack_empty = scratch.stack.is_empty();
-            if within_val != TOP {
-                self.within[n..run_end].fill(within_val);
-            }
-            let track_full = within_val == TOP;
-            if let Some(exec) = wide && exec.threads() > 1 && run_end - n >= PARALLEL_BIN_MIN {
-                let saw_blur = AtomicBool::new(false);
-                let saw_full = AtomicBool::new(false);
-                let slice = &scene.instances[n..run_end];
-                let work = Mutex::new((0usize, self.bounds[n..run_end].chunks_mut(BIN_CHUNK)));
-                exec.run(&|| loop {
-                    let next = {
-                        let mut guard = work.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.1.next().map(|chunk| {
-                            let off = guard.0;
-                            guard.0 += chunk.len();
-                            (off, chunk)
-                        })
-                    };
-                    let Some((off, chunk)) = next else { break };
-                    let mut local_blur = false;
-                    let mut local_full = false;
-                    for (k, slot) in chunk.iter_mut().enumerate() {
-                        let i = &slice[off + k];
-                        let kind = i.kind();
-                        if kind == Some(Kind::BackdropBlur) {
-                            local_blur = true;
-                            *slot = [0; 4];
-                            continue;
-                        }
-                        let b = non_scope_bounds(i, w as i32, h as i32, inside);
-                        *slot = b;
-                        if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, w, h, cols, rows) {
-                            local_full = true;
-                        }
-                    }
-                    if local_blur { saw_blur.store(true, Ordering::Relaxed); }
-                    if local_full { saw_full.store(true, Ordering::Relaxed); }
-                });
-                if stack_empty && saw_blur.load(Ordering::Relaxed) {
-                    for (idx, i) in scene.instances[n..run_end].iter().enumerate() {
-                        if i.kind() != Some(Kind::BackdropBlur) { continue; }
-                        let at = n + idx;
-                        self.bounds[at] = super::backdrop::bounds(i, (w, h));
-                        if let Some(rec) = super::backdrop::plan(i, (w, h)) {
-                            for t in region_tiles(rec.region, cols, rows) { self.quiet[t] = true; }
-                            self.blurs.push((at as u32, rec));
-                        }
-                    }
-                }
-                if saw_full.load(Ordering::Relaxed) {
-                    for (off, (b, i)) in self.bounds[n..run_end].iter().zip(&scene.instances[n..run_end]).enumerate() {
-                        if covers_any_full_tile(*b, w, h, cols, rows)
-                            && matches!(i.kind(), Some(Kind::Rect | Kind::Effect))
-                        {
-                            scratch.full_tile.push((n + off) as u32);
-                        }
-                    }
-                }
-            } else {
-                for (off, (slot, i)) in self.bounds[n..run_end].iter_mut().zip(&scene.instances[n..run_end]).enumerate() {
-                    let idx = n + off;
-                    let kind = i.kind();
-                    if kind == Some(Kind::BackdropBlur) {
-                        // A backdrop blur nested inside a layer scope cannot split the rasterizer's
-                        // phase loop without resetting open layer scratch tiles; in degraded
-                        // fallback mode skip the blur record so the element paints unblurred.
-                        if stack_empty {
-                            *slot = super::backdrop::bounds(i, (w, h));
-                            if let Some(rec) = super::backdrop::plan(i, (w, h)) {
-                                for t in region_tiles(rec.region, cols, rows) { self.quiet[t] = true; }
-                                self.blurs.push((idx as u32, rec));
-                            }
-                        }
-                        continue;
-                    }
-                    let b = non_scope_bounds(i, w as i32, h as i32, inside);
-                    *slot = b;
-                    if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, w, h, cols, rows) {
-                        scratch.full_tile.push(idx as u32);
-                    }
-                }
-            }
+            scratch.runs.push(bounds::BoundsRun {
+                start: n as u32,
+                end: run_end as u32,
+                inside,
+                within_val,
+                stack_empty: scratch.stack.is_empty(),
+            });
+            total_non_scope += run_end - n;
             n = run_end;
         }
+        bounds::compute_bounds(
+            scene,
+            &scratch.runs,
+            total_non_scope,
+            (w, h),
+            cols,
+            rows,
+            wide,
+            &mut self.bounds,
+            &mut self.within,
+            &mut self.quiet,
+            &mut self.blurs,
+            &mut scratch.full_tile,
+        );
         // The last opaque instance covering each tile whole, plus one (0: none).
         scratch.first.clear();
         scratch.first.resize(tiles, 0);
@@ -698,13 +635,22 @@ pub(super) struct Solid {
 }
 
 impl Solid {
-    /// How far in from its top and bottom edges the span stops narrowing for the corners.
-    pub(super) fn bands(&self) -> (f32, f32) {
+    fn corner_reaches(&self) -> [f32; 4] {
         let [x0, y0, x1, y1] = self.edges;
         let m = ((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
-        let reach = |r: f32| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) };
-        let r = self.radii.map(reach);
+        self.radii.map(|r| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) })
+    }
+
+    /// How far in from its top and bottom edges the span stops narrowing for the corners.
+    pub(super) fn bands(&self) -> (f32, f32) {
+        let r = self.corner_reaches();
         (r[0].max(r[1]).max(self.inset), r[3].max(r[2]).max(self.inset))
+    }
+
+    /// How far in from its left and right edges the span stops narrowing for the corners.
+    pub(super) fn h_bands(&self) -> (f32, f32) {
+        let r = self.corner_reaches();
+        (r[0].max(r[3]).max(self.inset), r[1].max(r[2]).max(self.inset))
     }
 
     /// The pixel centres `[a, b]` on the row with centre `y` that lie at least `inset` inside the
@@ -751,6 +697,33 @@ pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
     }
 }
 
+/// Horizontal pixel-centre span on row `y` where `clip.alpha([px, y])` is constant across `x`,
+/// paired with that constant row alpha (`1.0` when `y` is past top/bottom insets).
+///
+/// Outside the horizontal interior or for an empty clip, returns `EMPTY`. For non-rounded clips
+/// the horizontal interior span `(c[0] + inset[0], c[2] - inset[2])` stays valid across every row
+/// including top/bottom `ScrollFade` strips (with `row_alpha = clip.vertical_alpha(y)`).
+#[inline]
+pub(super) fn clip_row_span(clip: &Clip, y: f32) -> ((f32, f32), f32) {
+    let c = clip.rect;
+    if !(c[2] > c[0] && c[3] > c[1]) {
+        return (EMPTY, 0.0);
+    }
+    let inset = clip.inset();
+    let row_alpha = if y >= c[1] + inset[1] && y <= c[3] - inset[3] {
+        1.0
+    } else {
+        clip.vertical_alpha(y)
+    };
+    let edges = (c[0] + inset[0], c[2] - inset[2]);
+    let span = match clip.radii {
+        None => edges,
+        Some(_) if (c[2] - c[0]) > 4_194_304.0 || (c[3] - c[1]) > 4_194_304.0 => EMPTY,
+        Some(radii) => intersect(edges, Solid { edges: c, radii, inset: 0.5 }.span(y)),
+    };
+    (span, row_alpha)
+}
+
 /// The region a box kind paints in one colour, if it's opaque there: the interior of a
 /// `KIND_RECT` (inside its border, when it has one) whose colour there has alpha 1.
 pub(super) fn opaque_box(i: &Instance) -> Option<Solid> {
@@ -765,7 +738,7 @@ pub(super) fn opaque_box(i: &Instance) -> Option<Solid> {
 
 /// Where a `KIND_RECT` or `KIND_GRADIENT` paints its fill whole, over nothing of its border.
 pub(super) fn interior(i: &Instance) -> Option<Solid> {
-    if i.kind() == Some(Kind::Rect) && is_slanted(i) { return None; }
+    if i.kind() == Some(Kind::Rect) && (is_slanted(i) || i.uv[2] < 0.0) { return None; }
     let edges = [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]];
     let soft = i.params[2].max(shader_consts::SOFT_MIN);
     let bw = i.params[0];

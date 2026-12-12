@@ -16,6 +16,7 @@ pub(crate) struct HostState {
     pub(in crate::runtime) titlebar_inset: f32,
     pub(in crate::runtime) maximized: bool,
     pub(in crate::runtime) full_screen: bool,
+    pub(in crate::runtime) has_native_menubar: bool,
     /// Confirmed OS-active whole-window backdrop reported by [`Cx::window_backdrop`].
     pub(in crate::runtime) window_backdrop: crate::WindowBackdrop,
     /// Bitmask of non-`None` `WindowBackdrop` variants currently supported by the active host
@@ -39,8 +40,18 @@ pub(crate) struct HostState {
     pub(in crate::runtime) system_increased_contrast: bool,
     /// What [`Cx::system_text_scale`] reports (`1.0` by default).
     pub(in crate::runtime) system_text_scale: f32,
+    /// What [`Cx::large_content_viewer_enabled`] reports (`false` off iOS).
+    pub(in crate::runtime) large_content_viewer_enabled: bool,
     /// What [`Cx::system_reduced_transparency`] reports.
     pub(in crate::runtime) system_reduced_transparency: bool,
+    /// What [`Cx::bold_text`] reports.
+    pub(in crate::runtime) system_bold_text: bool,
+    /// What [`Cx::button_shapes`] reports.
+    pub(in crate::runtime) system_button_shapes: bool,
+    /// What [`Cx::differentiate_without_color`] reports.
+    pub(in crate::runtime) system_differentiate_without_color: bool,
+    /// What [`Cx::invert_colors`] reports.
+    pub(in crate::runtime) system_invert_colors: bool,
     pub(in crate::runtime) scroll_bars: system_settings::ScrollBarHost,
     pub(in crate::runtime) companion: rest::CompanionStore,
     /// Preferred languages set via `Runtime::set_languages`, browser `languagechange`, or Windows `WM_SETTINGCHANGE` (`None`: lazy OS query).
@@ -52,6 +63,12 @@ pub(crate) struct HostState {
     pub(in crate::runtime) languages_gen: u64,
     #[cfg(target_os = "windows")]
     pub(in crate::runtime) languages_setting_gen: u64,
+    /// System 12/24-hour preference (`None`: lazy OS query).
+    pub(in crate::runtime) system_hour_cycle: Option<crate::HourCycle>,
+    /// True when `Runtime::set_system_hour_cycle` explicitly overrode OS hour-cycle detection.
+    pub(in crate::runtime) system_hour_cycle_override: bool,
+    #[cfg(target_os = "windows")]
+    pub(in crate::runtime) hour_cycle_setting_gen: u64,
     pub(crate) native_overlay: bool,
     /// True on non-activating overlays (`KeyPolicy::None`) that intentionally never take OS
     /// keyboard focus: a shown overlay with a focused field (or caret-browsing text) still shows
@@ -80,6 +97,15 @@ pub(crate) struct HostState {
     pub(crate) window_opacity: Option<crate::window::opacity::OpacityRequest>,
     /// Key of the window hosting this runtime (`Cx::window_key`, `Tx::window_key`).
     pub(in crate::runtime) window_key: Option<Rc<str>>,
+    /// Current browser page URL (`Cx::current_url`, `Runtime::current_url`), seeded on web
+    /// startup and kept in sync across `popstate`, `hashchange`, `Tx::push_url`, and
+    /// `Tx::replace_url`.
+    pub(in crate::runtime) current_url: Option<Rc<str>>,
+    /// Whether this live web runtime mirrors the shared thread-local live page URL cell so
+    /// reentrant `web::push_url` / `web::replace_url` calls update `Cx::current_url` immediately.
+    pub(in crate::runtime) syncs_live_page_url: bool,
+    /// Last `web_history::live_page_url_gen()` synced into `current_url`.
+    pub(in crate::runtime) live_url_gen: u64,
     /// The window's title (`Tx::set_title`), from `AppSpec`'s.
     pub(crate) window_title: Title,
     /// Per-window native color scheme requested via `Tx::set_color_scheme`, taken by the host.
@@ -117,6 +143,12 @@ pub(crate) struct HostState {
     pub(crate) represented_file: Latched<Option<std::path::PathBuf>>,
     /// macOS document edited dot (`MacWindowOptions::document_edited`, `Tx::set_document_edited`).
     pub(crate) document_edited: Latched<bool>,
+    /// Web `beforeunload` dirty-state guard (`App::confirm_leave`, `Tx::set_confirm_leave`).
+    pub(crate) confirm_leave: Latched<bool>,
+    /// Per-screen mobile system chrome (`App::system_chrome`, `Tx::set_system_chrome`, `WindowHandle::set_system_chrome`).
+    pub(crate) system_chrome: Latched<crate::SystemChrome>,
+    /// Live cell mirroring `system_chrome` for per-read `memo` / `region` invalidation (`Cx::system_chrome`).
+    pub(in crate::runtime) system_chrome_cell: Rc<std::cell::Cell<crate::SystemChrome>>,
     /// How the root fits its content (`App::fit_content_height` sets `ContentSizing::FitHeight`;
     /// `OverlaySpec::sizing` / `fit_content_height` sets any `ContentSizing` mode).
     pub(crate) content_sizing: crate::ContentSizing,
@@ -141,6 +173,8 @@ pub(crate) struct HostState {
     pub(crate) minimize: crate::window::Minimize,
     /// Links handlers asked to open that this runtime left unopened (`Runtime::take_url_requests`).
     url_requests: Vec<String>,
+    /// History updates (`Tx::push_url` / `Tx::replace_url`) recorded in headless runs (`Runtime::take_history_requests`).
+    history_requests: Vec<crate::open_url::HistoryRequest>,
     /// Local paths handlers asked to open or reveal that this runtime left unopened (`Runtime::take_path_requests`).
     path_requests: Vec<crate::open_path::PathRequest>,
     /// Schemes `AppHandle::register_url_scheme` asked to claim that this runtime left alone (`Runtime::take_url_scheme_requests`).
@@ -172,6 +206,21 @@ pub(crate) struct HostState {
     pub(crate) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::edr_headroom`.
     pub(crate) edr_headroom_read: bool,
+    /// Per-window settled custom element shader statuses (`Cx::shader_status`, `Cx::is_shader_ready`).
+    pub(crate) shader_statuses: cx::shader_status::ShaderStatusCell,
+    /// Shader content hashes queried by the last committed view (or any reused `memo` / `region`).
+    pub(crate) shader_status_reads: Vec<u64>,
+    /// Host network reachability snapshot (`Cx::network_status`, `Runtime::network_status`).
+    pub(crate) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
+    pub(crate) network_status_read: bool,
+    /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
+    pub(crate) has_on_network_change: bool,
+    /// Reactive generation incremented on every system clock / time-zone change (`Cx::clock_generation`).
+    pub(crate) clock_generation: Rc<std::cell::Cell<u64>>,
+    /// Current wall-clock timestamp (nanoseconds since `UNIX_EPOCH`) refreshed before every view measure
+    /// so `Cx::wall_time` and `Read::WallWake` stay consistent across views and memos.
+    pub(crate) wall_now_ns: Rc<std::cell::Cell<i128>>,
     /// Shared `PopupMenuRequest::is_open` flag for the currently open fallback pop-up menu.
     pub(in crate::runtime) popup_fallback_request_open: Option<Rc<std::cell::Cell<bool>>>,
     /// Test-only seam forcing `App::on_popup_menu` even where `popup_menu_supported()` is true.
@@ -243,7 +292,10 @@ pub(crate) struct HostState {
     /// Bottom overlap of an on-screen software keyboard in logical points
     /// (`Runtime::set_keyboard_inset`), kept separate from `safe_area` so edge-drag bands stay
     /// bound to hardware bars and cutouts.
-    pub(in crate::runtime) keyboard_inset: f32,
+    pub(in crate::runtime) keyboard_inset: cx::keyboard_inset::KeyboardInsetTracker,
+    /// Latched `true` once the view reads `Cx::keyboard_inset` or `Cx::visible_viewport`, so the
+    /// web shell suppresses whole-canvas `keyboardShift` when the app handles keyboard layout itself.
+    pub(in crate::runtime) keyboard_inset_read: Rc<std::cell::Cell<bool>>,
     /// Host-supplied foldable display features (`Runtime::set_display_features`); `None` falls
     /// back to `RUNE_DISPLAY_FEATURES` on desktop native targets or `&[]` elsewhere.
     pub(in crate::runtime) display_features: Option<Rc<[crate::DisplayFeature]>>,
@@ -275,6 +327,7 @@ impl HostState {
             titlebar_inset: 0.0,
             maximized: false,
             full_screen: false,
+            has_native_menubar: false,
             window_backdrop: crate::WindowBackdrop::None,
             window_backdrop_supported: 0,
             renderer_kind: crate::RendererKind::Gpu,
@@ -286,7 +339,12 @@ impl HostState {
             system_contrast: None,
             system_increased_contrast: false,
             system_text_scale: crate::platform::text_scale::DEFAULT,
+            large_content_viewer_enabled: false,
             system_reduced_transparency: false,
+            system_bold_text: false,
+            system_button_shapes: false,
+            system_differentiate_without_color: false,
+            system_invert_colors: false,
             scroll_bars,
             companion,
             system_languages: None,
@@ -294,6 +352,10 @@ impl HostState {
             languages_gen: 0,
             #[cfg(target_os = "windows")]
             languages_setting_gen: 0,
+            system_hour_cycle: None,
+            system_hour_cycle_override: false,
+            #[cfg(target_os = "windows")]
+            hour_cycle_setting_gen: 0,
             native_overlay: false,
             nonactivating_overlay: false,
             surface_stats: None,
@@ -308,6 +370,9 @@ impl HostState {
             window_frame: None,
             window_opacity: None,
             window_key: None,
+            current_url: None,
+            syncs_live_page_url: false,
+            live_url_gen: 0,
             window_title: Default::default(),
             window_color_scheme: None,
             color_scheme: crate::ColorScheme::System,
@@ -325,6 +390,9 @@ impl HostState {
 
             represented_file: Default::default(),
             document_edited: Default::default(),
+            confirm_leave: Default::default(),
+            system_chrome: Default::default(),
+            system_chrome_cell: Rc::new(std::cell::Cell::new(crate::SystemChrome::default())),
             content_sizing: crate::ContentSizing::Fixed,
             content_limits: (None, None),
             fit: Default::default(),
@@ -334,6 +402,7 @@ impl HostState {
             hold_frame: None,
             minimize: Default::default(),
             url_requests: Vec::new(),
+            history_requests: Vec::new(),
             path_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             open_urls_natively: false,
@@ -349,6 +418,13 @@ impl HostState {
             popup_fallback_open: Rc::new(std::cell::Cell::new(false)),
             edr_headroom: Rc::new(std::cell::Cell::new(crate::EdrHeadroom::SDR)),
             edr_headroom_read: false,
+            shader_statuses: Default::default(),
+            shader_status_reads: Vec::new(),
+            network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
+            network_status_read: false,
+            has_on_network_change: false,
+            clock_generation: Rc::new(std::cell::Cell::new(0)),
+            wall_now_ns: Rc::new(std::cell::Cell::new(0)),
             popup_fallback_request_open: None,
             #[cfg(test)]
             force_popup_menu_fallback: false,
@@ -383,7 +459,8 @@ impl HostState {
             #[cfg(target_os = "windows")]
             tablet_setting_gen: 0,
             safe_area: None,
-            keyboard_inset: 0.0,
+            keyboard_inset: cx::keyboard_inset::KeyboardInsetTracker::default(),
+            keyboard_inset_read: Rc::new(std::cell::Cell::new(false)),
             display_features: None,
             visual_viewport_y: None,
             viewport_state: cx::viewport::HostViewportState::default(),
@@ -423,6 +500,18 @@ impl HostState {
     #[inline]
     pub(crate) fn push_url_request(&mut self, url: String) {
         self.url_requests.push(url);
+    }
+
+    /// Takes browser history mutations (`Tx::push_url` / `Tx::replace_url`) recorded in headless
+    /// runs and tests.
+    #[inline]
+    pub(crate) fn take_history_requests(&mut self) -> Vec<crate::open_url::HistoryRequest> {
+        std::mem::take(&mut self.history_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_history_request(&mut self, req: crate::open_url::HistoryRequest) {
+        self.history_requests.push(req);
     }
 
     #[inline]

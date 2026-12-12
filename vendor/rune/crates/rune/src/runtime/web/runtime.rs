@@ -127,6 +127,7 @@ pub(crate) struct Mirror {
     pub secure: bool,
     pub single_line: bool,
     pub input_mode: crate::InputMode,
+    pub enter_key_hint: Option<crate::EnterKeyHint>,
     pub autofill: Option<crate::Autofill>,
     pub peer: Option<CredentialPeer>,
     pub test_id: String,
@@ -192,7 +193,7 @@ impl Mirror {
 
     #[cfg(test)]
     fn update(&mut self, key: &str, edit: Option<&crate::TextEdit>) -> bool {
-        self.update_with(key, edit, false, crate::InputMode::Text, None, None, "", false)
+        self.update_with(key, edit, false, crate::InputMode::Text, None, None, None, "", false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -202,6 +203,7 @@ impl Mirror {
         edit: Option<&crate::TextEdit>,
         single_line: bool,
         input_mode: crate::InputMode,
+        enter_key_hint: Option<crate::EnterKeyHint>,
         autofill: Option<crate::Autofill>,
         peer: Option<CredentialPeer>,
         test_id: &str,
@@ -219,6 +221,7 @@ impl Mirror {
             && self.secure == secure
             && self.single_line == single_line
             && self.input_mode == input_mode
+            && self.enter_key_hint == enter_key_hint
             && self.autofill == autofill
             && self.peer == peer
             && self.test_id == test_id
@@ -230,7 +233,8 @@ impl Mirror {
         self.app_ime = app_ime;
         self.text.clear(); self.text.push_str(text);
         self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
-        self.single_line = single_line; self.input_mode = input_mode; self.autofill = autofill;
+        self.single_line = single_line; self.input_mode = input_mode;
+        self.enter_key_hint = enter_key_hint; self.autofill = autofill;
         self.peer = peer;
         self.test_id.clear(); self.test_id.push_str(test_id);
         true
@@ -253,10 +257,10 @@ impl RuntimeCore {
     /// frame inside that event. The rest (a move's hover, enter and leave, what a frame reports
     /// for the next: layout, visibility, rows shown, a selection's change) waits for the display.
     fn web_needs_event(action: &Action) -> bool {
-        matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
+        matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
             | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Touch(..) | Action::GestureArena(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
             | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::UserPresence(..) | Action::Key { .. }
-            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur
+            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur | Action::HostBlur(_)
             | Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)))
     }
 
@@ -294,18 +298,19 @@ impl RuntimeCore {
         if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
             || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
                 || cold.copy.is_some() || cold.paste > 0 || !cold.clipboard_reads.is_empty() || !cold.primary_selection_reads.is_empty() || !cold.clipboard_formats_reads.is_empty() || !cold.clipboard_format_reads.is_empty() || !cold.primary_format_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.gpu_resource_reads.is_empty() || cold.release_damage_copy || !cold.highlight_reads.is_empty()
-                || !cold.open_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
+                || !cold.open_urls.is_empty() || !cold.history_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
             return None;
         }
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
         let input = self.focused_input()?;
         let access = input.access.clone()?;
-        let (single_line, input_mode, autofill) = (input.single_line, input.input_mode, input.autofill);
+        let (single_line, input_mode, enter_key_hint, autofill) =
+            (input.single_line, input.input_mode, input.enter_key_hint, input.autofill);
         let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
         let test_id = self.focused_input_test_id();
         let key = self.kbd.focus.path()?;
         let edit = access(app.states())?;
-        Some(mirror.update_with(key, Some(edit), single_line, input_mode, autofill, peer, test_id, false))
+        Some(mirror.update_with(key, Some(edit), single_line, input_mode, enter_key_hint, autofill, peer, test_id, false))
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
@@ -429,13 +434,14 @@ impl RuntimeCore {
                     Some(&input.edit),
                     input.single_line,
                     input.input_mode,
+                    input.enter_key_hint,
                     input.autofill,
                     peer,
                     self.focused_input_test_id(),
                     false,
                 )
             }
-            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, "", self.web_has_app_ime()),
+            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, None, "", self.web_has_app_ime()),
         }
     }
 
@@ -454,20 +460,32 @@ impl RuntimeCore {
     /// (for example, iOS keyboard dismissal or focus moving outside the canvas). Matches `key` so
     /// a stale blur never clears a field that took focus afterwards.
     pub(crate) fn web_field_blur(&mut self, key: &str) -> bool {
+        self.web_field_blur_with_escape(key, false)
+    }
+
+    /// Like [`Self::web_field_blur`], also firing `on_focus_exit(FocusExit::Escape)` when
+    /// triggered by an unhandled `Escape` under `App::preserve_host_focus(true)`.
+    pub(crate) fn web_field_blur_with_escape(&mut self, key: &str, escape: bool) -> bool {
         if key.is_empty() || self.kbd.focus.path() != Some(key) || self.focused_input().is_none() {
             return false;
         }
-        self.frame.queue.push(Action::Blur);
+        self.frame.queue.push(Action::HostBlur(escape.then_some(crate::FocusExit::Escape)));
         true
     }
 
     /// Blurs any focused Rune control when the canvas lost DOM focus to an external host element
     /// under `App::preserve_host_focus(true)`.
     pub(crate) fn web_canvas_blur(&mut self) -> bool {
+        self.web_canvas_blur_with_escape(false)
+    }
+
+    /// Like [`Self::web_canvas_blur`], also firing `on_focus_exit(FocusExit::Escape)` when
+    /// triggered by an unhandled `Escape` under `App::preserve_host_focus(true)`.
+    pub(crate) fn web_canvas_blur_with_escape(&mut self, escape: bool) -> bool {
         if !self.has_focus() {
             return false;
         }
-        self.frame.queue.push(Action::Blur);
+        self.frame.queue.push(Action::HostBlur(escape.then_some(crate::FocusExit::Escape)));
         true
     }
 
@@ -627,8 +645,17 @@ impl RuntimeCore {
                     edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
                     return EditOutcome::default();
                 }
+                let from = base + a;
+                let expected_len = edit.text.len().saturating_sub(b - a).saturating_add(text.len());
                 edit.insert_user(text);
-                if snapped { return EditOutcome::default(); }
+                // Keep `insert_user`'s caret when pill snapping, `max_len`/`input_budget`
+                // clamping or rejection (including equal-UTF-8-byte replacements), single-line
+                // stripping, or multi-caret editing diverged from the browser's optimistic edit.
+                let applied = edit.text.len() == expected_len
+                    && edit.text.get(from..from.saturating_add(text.len())) == Some(text);
+                if snapped || !applied {
+                    return EditOutcome::default();
+                }
             }
             if let Some((anchor, focus)) = number("anchor").zip(number("focus"))
                 && let Some((a, f)) = byte_at(&edit.text[base..], anchor).zip(byte_at(&edit.text[base..], focus)) {
@@ -650,3 +677,7 @@ mod tests;
 #[cfg(test)]
 #[path = "ime_tests.rs"]
 mod ime_tests;
+
+#[cfg(test)]
+#[path = "mobile_input_tests.rs"]
+mod mobile_input_tests;

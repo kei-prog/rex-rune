@@ -3,14 +3,98 @@
 
 use super::*;
 
+/// Level of non-focus-stealing user attention requested for a window via
+/// [`WindowHandle::request_attention`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Attention {
+    /// Bounded attention: bounces the macOS Dock icon once, flashes the Windows taskbar button
+    /// twice (`FLASHW_TRAY`, leaving it lit until foreground), sets X11 urgency, or requests
+    /// Wayland `xdg_activation_v1` attention. Equivalent to [`WindowHandle::flash(true)`](WindowHandle::flash).
+    #[default]
+    Informational,
+    /// Persistent attention: bounces the macOS Dock icon continuously until the app becomes
+    /// active, flashes the Windows taskbar button continuously until the window comes to the
+    /// foreground (`FLASHW_TRAY | FLASHW_TIMERNOFG`), sets X11 urgency, or requests Wayland
+    /// `xdg_activation_v1` attention.
+    Critical,
+}
+
 pub(super) type Request = Box<dyn FnOnce(usize) -> WakeEvent + Send>;
 
+pub(super) const MINIMIZED_UNKNOWN: u8 = 0;
+pub(super) const MINIMIZED_FALSE: u8 = 1;
+pub(super) const MINIMIZED_TRUE: u8 = 2;
+
+pub(super) const fn encode_minimized(state: Option<bool>) -> u8 {
+    match state {
+        None => MINIMIZED_UNKNOWN,
+        Some(false) => MINIMIZED_FALSE,
+        Some(true) => MINIMIZED_TRUE,
+    }
+}
+
+pub(super) const fn decode_minimized(raw: u8) -> Option<bool> {
+    match raw {
+        MINIMIZED_FALSE => Some(false),
+        MINIMIZED_TRUE => Some(true),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MinimizedFlags {
+    pub(super) closed: bool,
+    pub(super) shown: bool,
+    pub(super) non_winit: bool,
+    pub(super) panel: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MinimizedStrategy {
+    /// Read the atomic cache directly without upgrading `Weak<Window>` (macOS off-main-thread).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    CachedOnly,
+    /// Query the live platform backend (Win32 HWND, macOS main thread, X11 on demand, or None).
+    Live,
+}
+
+pub(super) fn resolve_minimized_state(
+    flags: MinimizedFlags,
+    strategy: MinimizedStrategy,
+    cache: &std::sync::atomic::AtomicU8,
+    query_live: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    if flags.closed || !flags.shown || flags.non_winit {
+        return None;
+    }
+    if flags.panel {
+        return Some(false);
+    }
+    match strategy {
+        MinimizedStrategy::CachedOnly => decode_minimized(cache.load(Ordering::Acquire)),
+        MinimizedStrategy::Live => {
+            let value = query_live();
+            if let Some(minimized) = value {
+                cache.store(encode_minimized(Some(minimized)), Ordering::Release);
+            }
+            value
+        }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct NativeWindow {
+pub(crate) struct NativeWindow {
     pub(super) window: Mutex<Weak<Window>>,
     pub(super) number: AtomicU32,
     pub(super) transient_outcome: std::sync::atomic::AtomicU8,
     pub(super) ready: AtomicBool,
+    /// Whether the host currently considers this window shown (`Life::shown() && win.is_some()`).
+    pub(super) shown: AtomicBool,
+    /// macOS: whether this window is backed by an adopted `NSPanel` (which cannot minimize).
+    pub(super) panel: AtomicBool,
+    /// Cached minimized state for lock-free off-thread reads (macOS):
+    /// `0` = unknown (`None`), `1` = not minimized (`Some(false)`), `2` = minimized (`Some(true)`).
+    pub(super) minimized: std::sync::atomic::AtomicU8,
     /// True when routed through `Route::Callback` (no `winit::window::Window` backs this handle).
     pub(super) non_winit: AtomicBool,
     /// Logical scale bits published by non-winit hosts while shown (0 = unset/closed).
@@ -18,6 +102,8 @@ pub(super) struct NativeWindow {
     pub(super) non_winit_placement: Mutex<Option<(crate::windows::WindowPlacement, (f32, f32))>>,
     /// Requested keep-awake state (`0` = unset, `1` = false, `2` = true).
     pub(super) keep_awake: std::sync::atomic::AtomicU8,
+    /// Requested mobile system chrome (`0` = unset/default; bit 15 = seeded/set, bits 0..=12 = packed `SystemChrome`).
+    pub(super) system_chrome: std::sync::atomic::AtomicU16,
     /// Whether pointer hit-testing is disabled (`set_click_through`).
     pub(super) click_through: AtomicBool,
     /// Whether the window is concealed (`set_concealed`): invisible, click-through, still key.
@@ -30,6 +116,9 @@ pub(super) struct NativeWindow {
     pub(super) tool_window: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(super) skip_taskbar: AtomicBool,
+    /// Raw Win32 `HWND` published on the UI thread for lock-free cross-thread `IsIconic` queries.
+    #[cfg(target_os = "windows")]
+    pub(super) hwnd: std::sync::atomic::AtomicIsize,
     /// What the host's meter last published.
     pub(super) stats: Arc<Mutex<SurfaceStats>>,
     pub(super) residency: frame::ResidencyCell,
@@ -38,6 +127,57 @@ pub(super) struct NativeWindow {
     pub(super) closed: AtomicBool,
     /// Why the window could not be opened or created, when known.
     pub(super) failure: Mutex<Option<String>>,
+}
+
+impl NativeWindow {
+    pub(super) fn live_window(&self) -> Option<Arc<Window>> {
+        let window = crate::sync::lock_unpoisoned(&self.window).upgrade();
+        #[cfg(target_os = "windows")]
+        let window = window.filter(|w| crate::platform::win32::is_live_window(w));
+        window
+    }
+
+    pub(crate) fn query_minimized(&self) -> Option<bool> {
+        let flags = MinimizedFlags {
+            closed: self.closed.load(Ordering::Acquire),
+            shown: self.shown.load(Ordering::Acquire),
+            non_winit: self.non_winit.load(Ordering::Acquire),
+            panel: self.panel.load(Ordering::Acquire),
+        };
+        #[cfg(target_os = "macos")]
+        let strategy = if crate::platform::macos::is_main_thread() {
+            MinimizedStrategy::Live
+        } else {
+            MinimizedStrategy::CachedOnly
+        };
+        #[cfg(not(target_os = "macos"))]
+        let strategy = MinimizedStrategy::Live;
+        resolve_minimized_state(flags, strategy, &self.minimized, || {
+            self.query_live_minimized()
+        })
+    }
+
+    fn query_live_minimized(&self) -> Option<bool> {
+        #[cfg(target_os = "windows")]
+        {
+            crate::platform::win32::is_hwnd_minimized(self.hwnd.load(Ordering::Acquire))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Only reached on the AppKit main thread (`MinimizedStrategy::Live`), so upgrading
+            // and dropping `Arc<Window>` stays on the main thread and cannot deadlock `Drop`.
+            let window = self.live_window()?;
+            crate::platform::macos::is_minimized_on_main(&window)?
+        }
+        #[cfg(x11)]
+        {
+            self.live_window()?.is_minimized()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", x11)))]
+        {
+            None
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -233,6 +373,71 @@ impl WindowHandle {
     /// duplicate-key rejection). Requests sent through a closed handle are dropped.
     /// False before start, while open, and while hidden under `keep_running`.
     pub fn is_closed(&self) -> bool { self.native.closed.load(Ordering::Acquire) }
+    /// Whether this window is currently minimized.
+    ///
+    /// Returns `Some(true)` when the window is shown and minimized, `Some(false)` when it is
+    /// shown and not minimized, and `None` before the window is created, while hidden or closed,
+    /// or on backends that cannot reliably report minimized state (Wayland, web, mobile, and
+    /// headless). Safe to call from any thread.
+    pub fn is_minimized(&self) -> Option<bool> { self.native.query_minimized() }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn set_shown(&self, shown: bool) {
+        self.native.shown.store(shown, Ordering::Release);
+    }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn clear_minimized_cache(&self) {
+        self.native.minimized.store(MINIMIZED_UNKNOWN, Ordering::Release);
+    }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn clear_minimized_state(&self) {
+        self.native.shown.store(false, Ordering::Release);
+        self.native.panel.store(false, Ordering::Release);
+        self.native.minimized.store(MINIMIZED_UNKNOWN, Ordering::Release);
+        #[cfg(target_os = "windows")]
+        self.native.hwnd.store(0, Ordering::Release);
+    }
+    #[cfg(target_os = "windows")]
+    pub(super) fn set_win32_hwnd(&self, window: &Window) {
+        let raw = crate::platform::win32::hwnd(window).map_or(0, |h| h as isize);
+        self.native.hwnd.store(raw, Ordering::Release);
+    }
+    #[cfg(target_os = "macos")]
+    pub(super) fn attach_macos_minimized(
+        &self,
+        window: &Window,
+        is_panel: bool,
+    ) -> Option<crate::platform::macos::MiniaturizeObserver> {
+        self.native.panel.store(is_panel, Ordering::Release);
+        if is_panel {
+            self.native.minimized.store(MINIMIZED_UNKNOWN, Ordering::Release);
+            return None;
+        }
+        let initial = crate::platform::macos::is_minimized_on_main(window).flatten();
+        self.native
+            .minimized
+            .store(encode_minimized(initial), Ordering::Release);
+        let weak = Arc::downgrade(&self.native);
+        crate::platform::macos::MiniaturizeObserver::new(
+            window,
+            Arc::new(move |minimized| {
+                if let Some(native) = weak.upgrade() {
+                    native
+                        .minimized
+                        .store(encode_minimized(Some(minimized)), Ordering::Release);
+                }
+            }),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    pub(super) fn refresh_macos_minimized(&self, window: &Window) {
+        if self.native.panel.load(Ordering::Acquire) {
+            return;
+        }
+        let current = crate::platform::macos::is_minimized_on_main(window).flatten();
+        self.native
+            .minimized
+            .store(encode_minimized(current), Ordering::Release);
+    }
     /// Why this window could not be opened or created, matching `OverlayHandle::failure`.
     pub fn failure(&self) -> Option<String> { crate::sync::lock_unpoisoned(&self.native.failure).clone() }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -248,6 +453,7 @@ impl WindowHandle {
             if slot.is_none() { *slot = Some(reason); }
         }
         self.native.ready.store(false, Ordering::Release);
+        self.clear_minimized_state();
         self.native.closed.store(true, Ordering::Release);
         let dropped = std::mem::replace(&mut *crate::sync::lock_unpoisoned(&self.native.route), Route::Closed);
         drop(dropped);
@@ -257,10 +463,7 @@ impl WindowHandle {
     /// and pacing: current totals, and per-second rates updated once a second while it draws.
     pub fn surface_stats(&self) -> SurfaceStats { crate::frame::surface_stats::read(&self.native.stats) }
     pub(super) fn window(&self) -> Result<Arc<Window>, String> {
-        let window = crate::sync::lock_unpoisoned(&self.native.window).upgrade();
-        #[cfg(target_os = "windows")]
-        let window = window.filter(|w| crate::platform::win32::is_live_window(w));
-        window.ok_or_else(|| "window is closed".into())
+        self.native.live_window().ok_or_else(|| "window is closed".into())
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
@@ -368,17 +571,37 @@ impl WindowHandle {
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let _ = state;
     }
-    /// Requests (`true`) or clears (`false`) non-focus-stealing user attention without raising or
-    /// unminimizing the window. Safe from any thread, works while minimized, and preserves redraw
-    /// pacing; no-op when closed, headless, or on web (`false` still clears live hidden windows).
-    /// Windows flashes twice (`FLASHW_TRAY`, skipped when foreground or in Focus Assist) and stops
-    /// on `false` (`FLASHW_STOP`); elsewhere uses winit's `request_user_attention(Informational)` /
-    /// `None` (macOS Dock, X11 urgency, Wayland `xdg_activation_v1`; see [`App::flash_wait`](crate::App::flash_wait)).
-    pub fn flash(&self, on: bool) {
+    /// Requests (`Some(_)`) or clears (`None`) non-focus-stealing user attention without raising
+    /// or unminimizing the window. Safe from any thread, works while minimized, and preserves
+    /// redraw pacing; no-op when closed, headless, or on web (`None` still clears live hidden
+    /// windows).
+    ///
+    /// - **macOS:** calls `NSApplication::requestUserAttention:` /
+    ///   `cancelUserAttentionRequest:` directly on the main thread, tracking the active request
+    ///   ID per window: [`Attention::Informational`] (`NSInformationalRequest`) bounces the Dock
+    ///   icon once, [`Attention::Critical`] (`NSCriticalRequest`) bounces it continuously until
+    ///   the app becomes active or the request is cancelled, a new request cancels any prior
+    ///   active request first, and `None` (or window hide/close) cancels the active request.
+    /// - **Windows:** skips flashing when the window is foreground or Focus Assist holds
+    ///   notifications back; [`Attention::Informational`] flashes twice (`FLASHW_TRAY`, leaving
+    ///   the taskbar button lit), [`Attention::Critical`] flashes continuously until the window
+    ///   comes to the foreground (`FLASHW_TRAY | FLASHW_TIMERNOFG`), and `None` stops flashing
+    ///   (`FLASHW_STOP`).
+    /// - **Linux:** delegates to winit's `request_user_attention` (X11 `WM_HINTS.urgent`,
+    ///   Wayland `xdg_activation_v1`; see [`App::flash_wait`](crate::App::flash_wait)).
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    pub fn request_attention(&self, attention: Option<Attention>) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.send(move |slot| WakeEvent::Flash(slot, on));
-        #[cfg(target_arch = "wasm32")]
-        let _ = on;
+        self.send(move |slot| WakeEvent::Flash(slot, attention));
+    }
+    /// Requests (`true`, [`Attention::Informational`]) or clears (`false`, `None`)
+    /// non-focus-stealing user attention without raising or unminimizing the window.
+    ///
+    /// Shorthand for [`Self::request_attention`]: `flash(true)` requests
+    /// `Some(Attention::Informational)` and `flash(false)` clears any active informational or
+    /// critical attention request (`None`).
+    pub fn flash(&self, on: bool) {
+        self.request_attention(on.then_some(Attention::Informational));
     }
     pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
         if self.native.non_winit.load(Ordering::Acquire) && !self.is_closed() {
@@ -570,4 +793,6 @@ pub(crate) use frame::sanitize_scale;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use frame::top_down_to_appkit_rect;
 
+#[cfg(test)] mod attention_tests;
+#[cfg(test)] mod minimized_tests;
 #[cfg(test)] #[path = "handle_tests.rs"] mod tests;

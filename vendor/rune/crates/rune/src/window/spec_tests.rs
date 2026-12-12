@@ -178,10 +178,12 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .on_focus(|_, _, _| {})
         .on_modifiers(|_, _, _| {})
         .on_visibility(|_, _, _| {})
+        .on_network_change(|_, _, _| {})
         .on_file_drag(|_, _, _| {})
         .on_frame_landed(|_, _, _| {})
         .on_rest(|_, _| false)
         .on_ime(|_, _, _| false)
+        .on_back_gesture(|_, _, _| false)
         .on_field_menu(|_, _, _| {})
         .on_popup_menu(|_, _, _| {})
         .in_window_popup_menus(true)
@@ -196,6 +198,7 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .on_open_files(|_, _, _| {})
         .on_open_args(|_, _, _| {})
         .on_spotlight_open(|_, _, _| {})
+        .on_share(|_, _, _| {})
         .on_window(|_| {})
         .on_window_released(|_| {})
         .on_ready(|_| {})
@@ -218,14 +221,14 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     assert_eq!(window.app.runtime.max_native_materials, 8);
     assert!(window.app.runtime.modifier_keys && window.app.runtime.media_keys && window.app.runtime.tab_visits_controls);
     assert!(window.app.runtime.on_focus.is_some() && window.app.runtime.on_mods.is_some());
-    assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_file_drag.is_some() && window.app.runtime.on_frame_landed.is_some() && window.app.runtime.on_ime.is_some() && window.app.runtime.on_field_menu.is_some() && window.app.runtime.on_popup_menu.is_some() && window.app.runtime.in_window_popup_menus);
+    assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_network_change.is_some() && window.app.runtime.on_file_drag.is_some() && window.app.runtime.on_frame_landed.is_some() && window.app.runtime.on_ime.is_some() && window.app.runtime.on_back_gesture.is_some() && window.app.runtime.on_field_menu.is_some() && window.app.runtime.on_popup_menu.is_some() && window.app.runtime.in_window_popup_menus);
     assert_eq!(window.app.runtime.dev_stats.map(|f| f()).as_deref(), Some("stats"));
     assert!(window.app.fit_content_height && window.app.float_on_open && window.app.open_inactive);
     assert_eq!(window.app.app_id.as_deref(), Some("io.example.Main.Secondary"));
     assert!(window.app.open_as.maximizes() && window.app.open_as.full_screens());
     assert!(window.app.release_gpu && window.app.keep_running);
     assert!(window.app.on_rest.is_some() && window.app.on_close_request.is_some() && window.app.on_quit_request.is_some() && window.app.on_close.is_some() && window.app.on_quit.is_some());
-    assert!(window.app.runtime.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_clipboard_change.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some() && window.app.on_open_args.is_some() && window.app.on_spotlight_open.is_some());
+    assert!(window.app.runtime.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_clipboard_change.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some() && window.app.on_open_args.is_some() && window.app.on_spotlight_open.is_some() && window.app.on_share.is_some());
     assert!(window.app.on_window.is_some() && window.app.on_window_released.is_some() && window.app.on_ready.is_some() && window.app.on_display_close.is_some());
     assert!(window.app.on_frame_encoded.is_some() && window.app.on_frame_presented.is_some() && window.app.on_frame_drawn.is_some());
     assert!(window.app.observability.on_frame_stage.is_some() && window.app.observability.on_window_key.is_some() && window.app.observability.on_window_focus.is_some());

@@ -245,7 +245,10 @@ impl RuntimeCore {
         self.note_atlas_miss_recovery();
         self.images.end_frame();
         if was_idle && self.motion.flights().is_empty() {
-            self.record_idle_paint_stamp(self.animating, build_anim);
+            let sources = self.motion.anim_sources();
+            let other_anim = self.animating
+                && (sources == 0 || (sources & !(AnimSource::LOOP | AnimSource::ICON_ANIM)) != 0);
+            self.record_idle_paint_stamp(other_anim, self.animating, build_anim);
         }
         if let Some(at) = self.paint.icon_anim_wake() {
             self.wake_for_icon_anim(at);
@@ -266,6 +269,7 @@ impl RuntimeCore {
             rev: u64,
             painted: bool,
             new_overlaps: bool,
+            shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
             abs_start: usize,
             abs_end: usize,
             scratch_start: usize,
@@ -354,6 +358,7 @@ impl RuntimeCore {
                     rev: snapped_rev,
                     painted: false,
                     new_overlaps: false,
+                    shape_flags: Default::default(),
                     abs_start: 0,
                     abs_end: 0,
                     scratch_start: 0,
@@ -388,9 +393,9 @@ impl RuntimeCore {
             let spliced_rev = sb.resolved_rev().unwrap_or(snapped_rev);
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
             let scratch_start = scratch.len();
-            if let Some(shape) = new_shape.as_deref() {
-                shape_patch::emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
-            }
+            let shape_flags = new_shape
+                .as_deref()
+                .map_or_else(Default::default, |shape| shape_patch::emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None));
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
@@ -406,6 +411,7 @@ impl RuntimeCore {
                 rev: spliced_rev,
                 painted: true,
                 new_overlaps,
+                shape_flags,
                 abs_start,
                 abs_end,
                 scratch_start,
@@ -421,8 +427,14 @@ impl RuntimeCore {
             return false;
         }
 
+        let (pre_paint, pre_len) = (self.paint_count(), self.instances.len());
+        let (mut dirty_min, mut dirty_max_end) = (pre_len, 0usize);
         for p in &patches {
             if p.painted {
+                if p.abs_start < p.abs_end {
+                    dirty_min = dirty_min.min(p.abs_start);
+                    dirty_max_end = dirty_max_end.max(p.abs_end);
+                }
                 let new_slice = &scratch[p.scratch_start..p.scratch_end];
                 self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
                 if self.track_marks {
@@ -435,10 +447,10 @@ impl RuntimeCore {
                     slot.had_overlaps = p.new_overlaps;
                 }
                 self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-                self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev);
+                self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
             } else {
                 self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev);
+                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, Default::default());
             }
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
@@ -449,7 +461,7 @@ impl RuntimeCore {
         }
         self.clear_versioned_shape_frame_revs();
         self.paint.keep.cycles.begin(self.commit.commits);
-        self.paint.fast.invalidate_upload_prefix();
+        self.finish_upload_prefix_splice((pre_paint, pre_len), (dirty_min, dirty_max_end), false, false, false);
         let total = self.tree.nodes.len();
         let misses = patches.len().min(total);
         self.paint.keep.frame_hits = (total - misses).min(u32::MAX as usize) as u32;
@@ -466,6 +478,7 @@ impl RuntimeCore {
     }
 
     pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
+        self.paint.fast.node_unshiftable_shape = false;
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend;
         let now = self.t;
@@ -530,7 +543,19 @@ impl RuntimeCore {
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
             if let Some(shape) = resolved.as_deref() {
-                shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
+                let flags = shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
+                if flags.unquantized_tri {
+                    self.paint.keep.node_unquantized_tri = true;
+                    if self.paint.has_open_retained_capture() {
+                        self.paint.fast.retained_unquantized_tri = true;
+                    }
+                }
+                if flags.unshiftable {
+                    self.paint.fast.node_unshiftable_shape = true;
+                    if self.paint.has_open_retained_capture() {
+                        self.paint.fast.retained_unshiftable_shape = true;
+                    }
+                }
             }
             if is_versioned {
                 self.paint.fast.pending_shape_slot = Some(shape_patch::PendingShapeSlot {
@@ -582,6 +607,7 @@ impl RuntimeCore {
                 self.paint.node_image = held.map_or(paint_keep::NodeImage::Unkeepable, paint_keep::NodeImage::Held);
                 let image_filter = n.vis.image_filter;
                 let pixels_tint = n.vis.pixels_tint;
+                let ignores_invert = n.ignores_invert_colors();
                 if let Some(at) = next {
                     self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
                 }
@@ -597,7 +623,12 @@ impl RuntimeCore {
                         flags |= crate::render::shader_consts::IMAGE_FLAG_TINT;
                         premul(tint, o, srgb)
                     }
-                    None => [0.0, 0.0, 0.0, o],
+                    None => {
+                        if self.host.system_invert_colors && ignores_invert {
+                            flags |= crate::render::shader_consts::IMAGE_FLAG_INVERT;
+                        }
+                        [0.0, 0.0, 0.0, o]
+                    }
                 };
                 self.instances.push(Instance {
                     rect,

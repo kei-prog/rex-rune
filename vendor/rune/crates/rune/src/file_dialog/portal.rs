@@ -2,7 +2,7 @@
 //! (`platform::portal::spawn`), so any executor can poll them, the event loop never blocks,
 //! and no thread is leaked per call. Dropping the future closes the portal request.
 use super::{DialogAnswer, DialogOutcome, FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult, SaveFileDialogResult};
-use super::portal_format::{Filter, filters, filters_indexed, outcome, outcome_many, outcome_save, parent_window, path_bytes};
+use super::portal_format::{Filter, accept_label, filters, filters_indexed, outcome, outcome_many, outcome_save, parent_window, path_bytes};
 use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
 use futures_lite::FutureExt;
 use std::{collections::HashMap, sync::atomic::{AtomicU32, Ordering}, time::Duration};
@@ -60,6 +60,9 @@ fn request_options<'a>(kind: FileDialogKind, multiple: bool, options: &'a FileDi
     if kind == FileDialogKind::Save && let Some(name) = options.file_name.as_deref().filter(|s| !s.is_empty()) {
         map.insert("current_name", Value::from(name));
     }
+    if let Some(label) = accept_label(options) {
+        map.insert("accept_label", Value::from(label));
+    }
     map
 }
 /// A reply's `uris`, empty when absent or mistyped.
@@ -84,12 +87,31 @@ pub(super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResul
     show_outcome(FileDialogKind::Save, false, options).await.map(DialogAnswer::into_save_choice)
 }
 
-pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
+async fn show_outcome_with_parent(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+    parent: String,
+) -> DialogOutcome {
     let (reply, result) = async_channel::bounded(1);
-    let wayland = crate::platform::wayland::foreign::wire::parent();
-    let parent = parent_window(PARENT.load(Ordering::Relaxed), wayland.as_deref());
     portal::spawn(move || run(kind, multiple, options, parent, reply)).map_err(FileDialogError)?;
     result.recv().await.unwrap_or_else(|_| Err(FileDialogError("file dialog worker stopped".into())))
+}
+
+pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
+    let wayland = crate::platform::wayland::foreign::wire::parent();
+    let parent = parent_window(PARENT.load(Ordering::Relaxed), wayland.as_deref());
+    show_outcome_with_parent(kind, multiple, options, parent).await
+}
+
+/// Presents a standalone portal FileChooser with an empty `parent_window` (`""`) so a floating
+/// overlay never attaches the dialog to (or raises/unminimizes) a background main window.
+pub(super) async fn show_standalone_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
+    show_outcome_with_parent(kind, multiple, options, standalone_parent_window()).await
+}
+
+fn standalone_parent_window() -> String {
+    String::new()
 }
 
 async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, parent: String, reply: async_channel::Sender<DialogOutcome>) {
@@ -224,6 +246,29 @@ mod tests {
         assert!(!empty_save.contains_key("filters"));
         assert!(!empty_save.contains_key("current_folder"));
         assert!(!empty_save.contains_key("current_name"));
+        assert!(!empty_save.contains_key("accept_label"));
+
+        let labeled = FileDialogOptions::new()
+            .confirm_label("Öffnen")
+            .name_field_label("Dateiname:")
+            .message("Ignored on portal");
+        for (kind, multiple) in [
+            (FileDialogKind::Open, false),
+            (FileDialogKind::Open, true),
+            (FileDialogKind::Folder, false),
+            (FileDialogKind::Save, false),
+        ] {
+            let map = request_options(kind, multiple, &labeled, "t7");
+            assert_eq!(map.get("accept_label"), Some(&Value::from("Öffnen")));
+            assert!(!map.contains_key("name_field_label"));
+            assert!(!map.contains_key("message"));
+        }
+
+        for ignored in ["", "   \t", "bad\0label"] {
+            let blank = FileDialogOptions::new().confirm_label(ignored);
+            assert!(!request_options(FileDialogKind::Open, false, &blank, "t8").contains_key("accept_label"));
+            assert!(!request_options(FileDialogKind::Save, false, &blank, "t9").contains_key("accept_label"));
+        }
     }
     #[test]
     fn missing_portal_is_a_clear_error() {
@@ -241,5 +286,12 @@ mod tests {
         assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.UnknownMethod")), unavailable());
         assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.Spawn.ChildExited")), unavailable());
         assert_ne!(dbus_error(method_err("org.freedesktop.DBus.Error.Failed")), unavailable());
+    }
+    #[test]
+    fn standalone_parent_window_is_always_empty() {
+        assert_eq!(standalone_parent_window(), "");
+        assert_eq!(parent_window(0, None), "");
+        assert_ne!(parent_window(0x1234, None), "");
+        assert_ne!(parent_window(0, Some("wayland:handle")), "");
     }
 }

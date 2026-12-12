@@ -267,9 +267,11 @@ pub(in crate::overlay) fn apply_attached_cpu_renderer(rt: &mut RuntimeCore) {
     rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));
 }
 
-/// Clears an overlay's settled `RenderTier` once its native surface detaches or is refused.
+/// Clears an overlay's settled `RenderTier` and custom element shader statuses once its native
+/// surface or GPU renderer detaches, parks, fails, or closes.
 pub(in crate::overlay) fn clear_detached_render_tier(rt: &mut RuntimeCore) {
     rt.set_render_tier(None);
+    rt.reset_shader_statuses();
 }
 
 impl Drop for OverlayCore {
@@ -331,6 +333,45 @@ impl OverlayCore {
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.fail(app, reason);
+    }
+
+    /// Drops a Windows overlay swap chain whose waitable semaphore permanently lost a signal and
+    /// immediately attaches a fresh swap chain + semaphore on the same backing window.
+    #[cfg(target_os = "windows")]
+    pub(super) fn recreate_stalled_surface(&mut self, app: &mut dyn OverlayApp) {
+        self.assert_no_live_frame_texture();
+        let (window, scale) = {
+            let Some(mut live) = self.surface.take_live() else { return };
+            #[cfg(feature = "windows-system-material")]
+            live.materials.teardown(live.handover.as_mut());
+            live.slot.reset();
+            let scale = live.scale;
+            // Drop every owner of the old surface before leaving this block (including `a11y` so
+            // its HWND subclass unhooks cleanly before `attach` installs the new one, and
+            // `surface` before `handover`).
+            let Live {
+                #[cfg(feature = "windows-system-material")]
+                materials,
+                #[cfg(feature = "windows-system-material")]
+                handover,
+                alpha,
+                surface,
+                backing: Backing::Window(window),
+                ..
+            } = live;
+            #[cfg(feature = "windows-system-material")]
+            drop(materials);
+            drop(alpha);
+            drop(surface);
+            #[cfg(feature = "windows-system-material")]
+            drop(handover);
+            (window, scale)
+        };
+        if let Some(fresh) = self.attach(app, Backing::Window(window.clone()), scale) {
+            self.surface.made(fresh);
+        } else {
+            self.surface.park(Backing::Window(window));
+        }
     }
 
     /// Drops the surface and every native owner of its window; the next show makes new ones.

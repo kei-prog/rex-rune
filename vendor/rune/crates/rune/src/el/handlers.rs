@@ -1,5 +1,6 @@
 //! Handlers: queued, run between frames with `&mut S`.
 
+mod closure_bytes;
 mod drag_drop;
 #[cfg(test)]
 mod erased_extra_tests;
@@ -19,6 +20,7 @@ mod pointer;
 mod pointer_tests;
 mod press_drag;
 mod setters;
+mod system_context_menu;
 mod text;
 
 pub use drag_drop::{
@@ -37,7 +39,7 @@ pub use keymap::ActionHandler;
 pub use observers::{
     AnyPressHandler, ButtonHandler, DragEndHandler, GestureArenaHandler, RotateHandler,
     ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler,
-    SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler,
+    SpellcheckLanguagesHandler, TouchHandler, VisibleRowsDetailHandler, VisibleRowsHandler,
 };
 pub(crate) use pointer::PointerTelemetry;
 #[cfg(any(test, target_os = "ios"))]
@@ -45,9 +47,11 @@ pub(crate) use pointer::altitude_azimuth_to_tilt;
 #[cfg(any(test, target_os = "android"))]
 pub(crate) use pointer::android_tilt_orientation_to_tilt;
 pub use pointer::{PointerEvent, PointerKind, PointerMetrics, PointerPress};
+pub use system_context_menu::{SystemContextMenuActionHandler, SystemContextMenuBuildHandler};
+pub(crate) use system_context_menu::{SystemContextMenuActionFn, SystemContextMenuBuildFn};
 pub use text::{
     FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler,
-    InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
+    InputPressHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
     PasteHandler, PillPressHandler,
 };
 
@@ -321,6 +325,8 @@ pub(crate) fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, boo
 
 pub(crate) type A11yActionFn =
     Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
+pub(crate) type MagicTapFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx) -> bool>;
+pub(crate) type BackGestureFn = Rc<dyn Fn(crate::states::States<'_>, crate::BackGestureEvent, &mut Tx) -> bool>;
 pub(crate) type AnimCompleteFn = Rc<dyn Fn(crate::states::States<'_>, u64, bool, &mut Tx)>;
 pub(crate) type PressFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx)>;
 pub(crate) type InputKeyFn =

@@ -225,6 +225,10 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
     let next = AtomicUsize::new(0);
     let store = &atlas.outlines;
     let queued: &[QueuedFill] = &scratch.queued;
+    debug_assert!(
+        queued.iter().all(|q| store.has_cpu_record(q.fill.record, q.fill.hint)),
+        "take_cpu_fills must not yield fills whose CPU outline records were dropped",
+    );
     let done: &[Mutex<GroupBuf>] = &scratch.done[..groups.len()];
     let worker = || loop {
         let k = next.fetch_add(1, Ordering::Relaxed);
@@ -239,7 +243,7 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
             out.clear();
             out.reserve(need);
         }
-        outline::fill_shared::<outline::F4>(store, queued, group, &mut buf.masks[..group.len()], None);
+        outline::fill_shared::<outline::F8>(store, queued, group, &mut buf.masks[..group.len()], None);
         buf.state = GroupState::Ready;
     };
     let exec = exec(texels.div_ceil(TEXELS_PER_THREAD).max(1) as usize);

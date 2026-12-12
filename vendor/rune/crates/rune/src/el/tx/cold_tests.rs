@@ -99,8 +99,9 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 19] = [
+    let others: [(&str, Ask); 20] = [
         ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
+        ("defer_hover_enter", |tx| tx.defer_hover_enter(std::time::Duration::from_millis(50))),
         ("forward_wheel_to", |tx| tx.forward_wheel_to("list")),
         ("release_wheel_owner", |tx| tx.release_wheel_owner()),
         ("drag_repeat_next_frame", |tx| tx.drag_repeat_next_frame()),
@@ -154,7 +155,7 @@ fn return_focus_keeps_a_focus_already_asked() {
     assert!(tx.cold.is_some());
     tx.focus("picked", true);
     tx.return_focus("trigger", false);
-    assert_eq!(tx.cold().and_then(|cold| cold.focus_to.clone()), Some(("picked".into(), true, FocusAsk::Focus)));
+    assert_eq!(tx.cold().and_then(|cold| cold.focus_to.clone()), Some((None, "picked".into(), true, FocusAsk::Focus)));
 }
 
 #[test]

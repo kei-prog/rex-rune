@@ -2,6 +2,7 @@
 use crate::machine::Attempt;
 use crate::{KeyModifierState, Mods, SystemAccent, TouchPhase};
 
+use super::super::hover;
 use super::super::keys::{MappedKey, RawUiKey};
 use super::super::touch;
 
@@ -29,6 +30,9 @@ pub(crate) enum Event {
     Backgrounded,
     /// `UIApplicationDidReceiveMemoryWarningNotification` (or `didReceiveMemoryWarning`).
     MemoryWarning,
+    /// `NSSystemTimeZoneDidChangeNotification`, `NSSystemClockDidChangeNotification`, or
+    /// `UIApplicationSignificantTimeChangeNotification`.
+    ClockChanged(crate::ClockChangeKind),
     /// `UIApplicationWillTerminateNotification`.
     WillTerminate,
     /// `layoutSubviews` reported bounds and scale in points.
@@ -38,9 +42,18 @@ pub(crate) enum Event {
     },
     /// `safeAreaInsetsDidChange` reported insets already mapped to `[top, right, bottom, left]`.
     SafeAreaChanged([f32; 4]),
-    /// Host or keyboard observer reported bottom keyboard overlap in points.
+    /// Host FFI reported an immediate bottom keyboard overlap in points.
     KeyboardInsetChanged(f32),
+    /// UIKit keyboard notification reported an animated frame/show/hide transition.
+    KeyboardInsetAnimated {
+        begin: f32,
+        end: f32,
+        duration_secs: f32,
+        curve: crate::KeyboardCurve,
+    },
     DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
+    /// `Network.framework` `nw_path_monitor` reported a path reachability transition.
+    NetworkStatusChanged(crate::NetworkStatus),
     /// `traitCollectionDidChange:` reported a resolved light/dark style.
     TraitDarkChanged(bool),
     /// `tintColorDidChange` or `traitCollectionDidChange:` resolved light/dark UIKit tint color.
@@ -51,8 +64,20 @@ pub(crate) enum Event {
     IncreasedContrastChanged(bool),
     /// `UIAccessibilityReduceTransparencyStatusDidChangeNotification` (or launch/foreground sync).
     ReducedTransparencyChanged(bool),
+    /// `UIAccessibilityBoldTextStatusDidChangeNotification` (or `traitCollectionDidChange:` / sync).
+    BoldTextChanged(bool),
+    /// `UIAccessibilityButtonShapesEnabledStatusDidChangeNotification` (or launch/foreground sync).
+    ButtonShapesChanged(bool),
+    /// `UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification` (or launch/foreground sync).
+    DifferentiateWithoutColorChanged(bool),
+    /// `UIAccessibilityInvertColorsStatusDidChangeNotification` (or launch/foreground sync).
+    InvertColorsChanged(bool),
     /// `UIContentSizeCategoryDidChangeNotification` or `traitCollectionDidChange:` Dynamic Type.
     TextScaleChanged(f32),
+    /// `NSCurrentLocaleDidChangeNotification`, `NSSystemClockDidChangeNotification`, or foreground sync.
+    HourCycleChanged(crate::HourCycle),
+    /// `UILargeContentViewerInteractionEnabledStatusDidChangeNotification` (or sync).
+    LargeContentViewerEnabledChanged(bool),
     /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
     ScrollToTop,
     /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
@@ -75,6 +100,15 @@ pub(crate) enum Event {
         time_secs: f64,
         telemetry: touch::RawUiTouchTelemetry,
     },
+    /// One `UIHoverGestureRecognizer` event in view points (iPadOS trackpad, mouse, or Pencil).
+    Hover {
+        raw_state: isize,
+        x: f32,
+        y: f32,
+        telemetry: hover::RawUiHoverTelemetry,
+    },
+    /// `UIHoverGestureRecognizer` ended or was cancelled (hovering pointer left the view).
+    HoverLeave,
     /// Hardware keyboard press began (`pressesBegan:withEvent:`).
     KeyDown(RawUiKey),
     /// Hardware keyboard press changed (`pressesChanged:withEvent:`).
@@ -104,10 +138,22 @@ pub(crate) enum Effect {
     SetReduceMotion(bool),
     SetIncreasedContrast(bool),
     SetReducedTransparency(bool),
+    SetBoldText(bool),
+    SetButtonShapes(bool),
+    SetDifferentiateWithoutColor(bool),
+    SetInvertColors(bool),
     SetTextScale(f32),
+    SetHourCycle(crate::HourCycle),
+    SetLargeContentViewerEnabled(bool),
     SetSafeArea([f32; 4]),
     SetKeyboardInset(f32),
+    AnimateKeyboardInset {
+        target: f32,
+        duration_secs: f32,
+        curve: crate::KeyboardCurve,
+    },
     SetDisplayFeatures(Vec<crate::DisplayFeature>),
+    SetNetworkStatus(crate::NetworkStatus),
     SetVisible(bool),
     SetActive(bool),
     TrimMemory {
@@ -124,6 +170,12 @@ pub(crate) enum Effect {
         time_secs: f64,
         telemetry: crate::el::PointerTelemetry,
     },
+    PointerHover {
+        x: f32,
+        y: f32,
+        telemetry: crate::el::PointerTelemetry,
+    },
+    PointerLeave,
     StartDisplayLink,
     StopDisplayLink,
     ScheduleWakeAfter {
@@ -144,6 +196,7 @@ pub(crate) enum Effect {
         secs: f64,
     },
     KeysLost,
+    ClockChanged(crate::ClockChangeKind),
     DrawFrame { target_timestamp: Option<f64> },
     Shutdown,
 }

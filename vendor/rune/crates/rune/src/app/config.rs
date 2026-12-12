@@ -44,13 +44,19 @@ pub(crate) type OnFrameLanded<S> = std::rc::Rc<dyn Fn(&mut S, crate::FrameLanded
 pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) map_pointer: Option<crate::runtime::PointerMap<S>>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_focus_exit: Option<fn(&mut S, crate::FocusExit, &mut Tx)>,
     pub(crate) on_key_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_key_up_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
+    pub(crate) on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    pub(crate) on_clock_change: Option<crate::clock::OnClockChange<S>>,
     pub(crate) on_file_drag: Option<OnFileDrag<S>>,
     pub(crate) on_frame_landed: Option<OnFrameLanded<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &crate::Ime, &mut Tx) -> bool>,
+    pub(crate) on_magic_tap: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(crate) on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
@@ -64,6 +70,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) respect_user_font_smoothing: bool,
     pub(crate) emoji_family: Option<String>,
     pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
+    pub(crate) family_features: crate::text::FamilyFeatureMap,
     pub(crate) lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
     pub(crate) max_native_materials: usize,
     pub(crate) reveal_fps: f32,
@@ -75,6 +82,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) dev_stats: Option<fn() -> String>,
     pub(crate) scene_setup: Option<crate::SceneSetup>,
     pub(crate) recover_panics: bool,
+    pub(crate) capture_panic_location: bool,
     pub(crate) strict_keys: Option<bool>,
     #[allow(clippy::type_complexity)]
     pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>>,
@@ -97,13 +105,19 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
         Self {
             map_pointer: self.map_pointer.clone(),
             on_focus: self.on_focus,
+            on_focus_exit: self.on_focus_exit,
             on_key_capture: self.on_key_capture,
             on_key_up_capture: self.on_key_up_capture,
             on_mods: self.on_mods,
             on_visibility: self.on_visibility,
+            on_url_change: self.on_url_change,
+            on_network_change: self.on_network_change,
+            on_clock_change: self.on_clock_change,
             on_file_drag: self.on_file_drag.clone(),
             on_frame_landed: self.on_frame_landed.clone(),
             on_ime: self.on_ime,
+            on_magic_tap: self.on_magic_tap,
+            on_back_gesture: self.on_back_gesture,
             on_field_menu: self.on_field_menu,
             on_popup_menu: self.on_popup_menu,
             turn_scope: self.turn_scope,
@@ -117,6 +131,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             respect_user_font_smoothing: self.respect_user_font_smoothing,
             emoji_family: self.emoji_family.clone(),
             script_fallbacks: self.script_fallbacks.clone(),
+            family_features: self.family_features.clone(),
             lazy_pua_fonts: self.lazy_pua_fonts.clone(),
             max_native_materials: self.max_native_materials,
             reveal_fps: self.reveal_fps,
@@ -128,6 +143,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             dev_stats: self.dev_stats,
             scene_setup: self.scene_setup.clone(),
             recover_panics: self.recover_panics,
+            capture_panic_location: self.capture_panic_location,
             strict_keys: self.strict_keys,
             panic_fallback: self.panic_fallback.clone(),
             on_panic: self.on_panic.clone(),
@@ -140,13 +156,19 @@ impl<S: 'static> Default for RuntimeConfig<S> {
         Self {
             map_pointer: None,
             on_focus: None,
+            on_focus_exit: None,
             on_key_capture: None,
             on_key_up_capture: None,
             on_mods: None,
             on_visibility: None,
+            on_url_change: None,
+            on_network_change: None,
+            on_clock_change: None,
             on_file_drag: None,
             on_frame_landed: None,
             on_ime: None,
+            on_magic_tap: None,
+            on_back_gesture: None,
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
@@ -160,6 +182,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             respect_user_font_smoothing: true,
             emoji_family: None,
             script_fallbacks: crate::text::ScriptFallbackMap::new(),
+            family_features: crate::text::FamilyFeatureMap::new(),
             lazy_pua_fonts: Vec::new(),
             max_native_materials: crate::MAX_NATIVE_MATERIALS,
             reveal_fps: 0.0,
@@ -171,6 +194,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             dev_stats: None,
             scene_setup: None,
             recover_panics: false,
+            capture_panic_location: false,
             strict_keys: None,
             panic_fallback: None,
             on_panic: None,
@@ -189,6 +213,7 @@ pub(crate) struct CoreConfig {
     pub(crate) respect_user_font_smoothing: bool,
     pub(crate) emoji_family: Option<String>,
     pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
+    pub(crate) family_features: crate::text::FamilyFeatureMap,
     pub(crate) lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
     pub(crate) max_native_materials: usize,
     pub(crate) wheel_glide: bool,
@@ -199,6 +224,7 @@ pub(crate) struct CoreConfig {
     pub(crate) dev_stats: Option<fn() -> String>,
     pub(crate) scene_setup: Option<crate::SceneSetup>,
     pub(crate) recover_panics: bool,
+    pub(crate) capture_panic_location: bool,
     pub(crate) strict_keys: Option<bool>,
 }
 
@@ -209,13 +235,19 @@ impl<S: 'static> Runtime<S> {
         let RuntimeConfig {
             map_pointer,
             on_focus,
+            on_focus_exit,
             on_key_capture,
             on_key_up_capture,
             on_mods,
             on_visibility,
+            on_url_change,
+            on_network_change,
+            on_clock_change,
             on_file_drag,
             on_frame_landed,
             on_ime,
+            on_magic_tap,
+            on_back_gesture,
             on_field_menu,
             on_popup_menu,
             turn_scope,
@@ -229,6 +261,7 @@ impl<S: 'static> Runtime<S> {
             respect_user_font_smoothing,
             emoji_family,
             script_fallbacks,
+            family_features,
             lazy_pua_fonts,
             max_native_materials,
             reveal_fps,
@@ -240,6 +273,7 @@ impl<S: 'static> Runtime<S> {
             dev_stats,
             scene_setup,
             recover_panics,
+            capture_panic_location,
             strict_keys,
             panic_fallback,
             on_panic,
@@ -247,6 +281,7 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().set_reveal_fps(reveal_fps);
         self.hooks.map_pointer = map_pointer;
         self.hooks.on_focus = on_focus;
+        self.hooks.on_focus_exit = on_focus_exit;
         self.hooks.on_key_capture = on_key_capture;
         self.core_mut().set_has_on_key_up_capture(on_key_up_capture.is_some());
         self.hooks.on_key_up_capture = on_key_up_capture;
@@ -254,9 +289,15 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().set_has_on_file_drag(on_file_drag.is_some());
         self.core_mut().host.has_on_frame_landed = on_frame_landed.is_some();
         self.hooks.on_visibility = on_visibility;
+        self.hooks.on_url_change = on_url_change;
+        self.core_mut().host.has_on_network_change = on_network_change.is_some();
+        self.hooks.on_network_change = on_network_change;
+        self.hooks.on_clock_change = on_clock_change;
         self.hooks.on_file_drag = on_file_drag;
         self.hooks.on_frame_landed = on_frame_landed;
         self.hooks.on_ime = on_ime;
+        self.hooks.on_magic_tap = on_magic_tap;
+        self.hooks.on_back_gesture = on_back_gesture;
         self.hooks.on_field_menu = on_field_menu;
         self.hooks.on_popup_menu = on_popup_menu;
         self.hooks.turn_scope = turn_scope;
@@ -273,6 +314,7 @@ impl<S: 'static> Runtime<S> {
             respect_user_font_smoothing,
             emoji_family,
             script_fallbacks,
+            family_features,
             lazy_pua_fonts,
             max_native_materials,
             wheel_glide,
@@ -283,6 +325,7 @@ impl<S: 'static> Runtime<S> {
             dev_stats,
             scene_setup,
             recover_panics,
+            capture_panic_location,
             strict_keys,
         });
     }
@@ -566,6 +609,28 @@ impl<S: 'static> crate::App<S> {
         self.runtime.strict_keys = Some(strict);
         self
     }
+
+    /// Opts into capturing `file:line:col` source locations into [`crate::PanicReport::location`]
+    /// when panic recovery ([`Self::recover_panics`], [`Self::recover_panics_with`], or
+    /// [`Self::on_panic`]) catches a panic (default `false`).
+    ///
+    /// Off by default so Rune never touches the process-wide `std::panic::set_hook` unless you
+    /// opt in, keeping host crash reporters in full control. When enabled alongside panic
+    /// recovery, Rune lazily chains `std::panic::set_hook` once (forwarding unconditionally to
+    /// the previously installed hook) and records `PanicHookInfo::location()` only while an
+    /// active recovery scope is executing on the panicking thread.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let _app = App::new(AppSpec::new("Embed", (390.0, 844.0), || (), |_, _| el()))
+    ///     .recover_panics(true)
+    ///     .capture_panic_location(true);
+    /// ```
+    pub fn capture_panic_location(mut self, enabled: bool) -> Self {
+        self.runtime.capture_panic_location = enabled;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -589,11 +654,16 @@ mod tests {
         App::new(spec)
             .map_pointer(|_, pt| Some(pt))
             .on_focus(|s, f, _| s.focus.push(f))
+            .on_focus_exit(|_, _, _| {})
             .on_modifiers(|s, m, _| s.mods.push(m))
             .on_visibility(|s, v, _| s.visibility.push(v))
+            .on_network_change(|_, _, _| {})
+            .on_clock_change(|_, _, _| {})
             .on_file_drag(|_, _, _| {})
             .on_frame_landed(|_, _, _| {})
             .on_ime(|s, _: &Ime, _| { s.ime += 1; true })
+            .on_magic_tap(|_, _| true)
+            .on_back_gesture(|_, _, _| true)
             .on_field_menu(|_, _, _| {})
             .on_popup_menu(|_, _, _| {})
             .in_window_popup_menus(true)
@@ -620,12 +690,18 @@ mod tests {
         let mut rt = configured_app().headless_runtime((200.0, 120.0), Env::default());
         assert!(rt.has_pointer_map());
         assert!(rt.hooks.on_focus.is_some());
+        assert!(rt.hooks.on_focus_exit.is_some());
         assert!(rt.hooks.on_mods.is_some());
         assert!(rt.hooks.on_visibility.is_some());
+        assert!(rt.hooks.on_network_change.is_some());
+        assert!(rt.core().host.has_on_network_change);
+        assert!(rt.hooks.on_clock_change.is_some());
         assert!(rt.hooks.on_file_drag.is_some());
         assert!(rt.hooks.on_frame_landed.is_some());
         assert!(rt.core().host.has_on_frame_landed);
         assert!(rt.hooks.on_ime.is_some());
+        assert!(rt.hooks.on_magic_tap.is_some());
+        assert!(rt.hooks.on_back_gesture.is_some());
         assert!(rt.hooks.on_field_menu.is_some());
         assert!(rt.hooks.on_popup_menu.is_some());
         assert!(rt.in_window_popup_menus());
@@ -688,7 +764,7 @@ mod tests {
         assert_eq!(cfg.trackpad_momentum, None);
         assert_eq!(cfg.test_id_attribute, None);
         assert!(cfg.map_pointer.is_none());
-        assert!(!cfg.recover_panics && cfg.strict_keys.is_none() && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
-        assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
+        assert!(!cfg.recover_panics && !cfg.capture_panic_location && cfg.strict_keys.is_none() && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
+        assert!(cfg.on_focus.is_none() && cfg.on_focus_exit.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_url_change.is_none() && cfg.on_network_change.is_none() && cfg.on_clock_change.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_magic_tap.is_none() && cfg.on_back_gesture.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
     }
 }

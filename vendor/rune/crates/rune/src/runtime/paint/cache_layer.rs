@@ -208,6 +208,7 @@ impl RuntimeCore {
                 self.text.families(),
                 crate::text::icon::swap_id(),
                 self.host.system_reduced_transparency,
+                self.host.system_invert_colors,
                 self.env.system_dark,
             )
                 .hash(&mut h);
@@ -254,8 +255,8 @@ impl RuntimeCore {
                                 && !self.host.system_reduced_transparency
                                 && (desc || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id)))
                     })
-                    || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
-                    || (!self.reduced_motion && !n.hidden() && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(crate::DotCycle::has_animated_dots)))
+                    || self.motion.loop_runs(n.id, store.node_time(n.id), self.reduced_motion)
+                    || (!n.hidden() && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(|d| !d.held(self.reduced_motion) && d.has_animated_dots())))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
                         && {
@@ -303,6 +304,7 @@ impl RuntimeCore {
                     // Never retain a raster of a secret, even when the field is unfocused.
                     || n.text().is_some_and(|t| t.redacted)
                     || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure())
+                    || self.edit.text_drag.drop_caret_for(&n.path).is_some()
                     || self.edit.caret_blink.is_target_node(n.id)
                     || n.text().is_some_and(|t| t.cold.advance_in.is_some());
                 let check = n.text().is_some_and(|t| t.cold.live.is_some())
@@ -317,9 +319,9 @@ impl RuntimeCore {
                 } else {
                     None
                 };
-                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
+                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
                     let raw = tagged_hash(CACHE_TAG_NODE, n.id.0, |ph| {
-                        for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y] {
+                        for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y, P_ROTATE_X, P_CONIC_ANGLE, P_DASH_PHASE] {
                             ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
                         }
                         if links { self.link_states(i).hash(ph); }

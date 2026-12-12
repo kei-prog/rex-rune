@@ -116,6 +116,29 @@ fn stock_shape_then_right_and_down_workspace_splits() {
 }
 
 #[test]
+fn cycling_to_an_attached_tab_in_another_slot_focuses_it_immediately() {
+    let (mut rt, rx) = fixture();
+    rt.update(|s, tx| {
+        s.split_workspace(SplitAxis::Horizontal, tx);
+        s.hosts[0].model.attached.insert("s0".into());
+        s.set_tab_position(rex_rune::settings::TabPosition::ByState);
+    });
+    assert_eq!(rt.state.active, 1);
+    rt.update(|s, tx| s.cycle_tab(1, tx));
+    assert_eq!(rt.state.active, 0);
+    assert_eq!(rt.state.slots.focused, SlotId(0));
+    assert!(rt.state.slots.has_siblings());
+    assert!(rt.state.navigation.pending.is_none());
+    for commands in rx {
+        assert!(
+            !commands
+                .try_iter()
+                .any(|c| matches!(c, HostCommand::Navigate { .. }))
+        );
+    }
+}
+
+#[test]
 fn by_state_focuses_an_existing_split_and_marks_only_the_keyboard_slot() {
     let (mut rt, rx) = fixture_at(true, (1024., 900.));
     rt.update(|s, tx| {

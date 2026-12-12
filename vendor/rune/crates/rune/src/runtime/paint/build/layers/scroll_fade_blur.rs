@@ -53,7 +53,7 @@ pub(super) fn isolate_mixed_and_flight_fade(
     flight_clips: &crate::runtime::motion::flight_clip::FlightClips,
     frame_stops: [f32; 2],
     bounds: [f32; 4],
-    mixed_mask_fade: Option<super::MixedMaskFade>,
+    mixed_mask_fade: Option<&super::MixedMaskFade>,
     (clip, fade, fade_origin): (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4]),
     instances: &mut Vec<Instance>,
     layers: &mut Vec<(usize, usize, usize)>,
@@ -105,8 +105,11 @@ impl RuntimeCore {
     /// enclosing `KIND_LAYER` so both ramps evaluate independently (`alpha_outer * alpha_inner`)
     /// with zero discontinuity across `d_out == w` or `d_in == o`. Non-conflicting edges stay in
     /// `(clip, fade, fade_origin)` so same-curve edges compose once inside the layer via
-    /// `inherit_fade` instead of applying twice. Returns the bitmask of isolated edges (`0` when
-    /// no layer was opened).
+    /// `inherit_fade` instead of applying twice. For scroll viewports, edges where the outer fade
+    /// starts co-located with `next_clip` (`d_out.abs() <= 0.5` px) also compose directly via
+    /// `inherit_fade` so a co-located outer fade never wraps the entire scrollport in an
+    /// `Rgba16Float` `KIND_LAYER`. Returns the bitmask of isolated edges (`0` when no layer was
+    /// opened).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint::build) fn maybe_isolate_mixed_fade_layer(
         &mut self,
@@ -120,15 +123,24 @@ impl RuntimeCore {
         layers: &mut Vec<(usize, usize, usize)>,
     ) -> u8 {
         if !allow_layer
+            || *fade == [0.0; 4]
+            || own == [0.0; 4]
             || self.paint.is_snapshot()
             || !(next_clip[2] > next_clip[0] && next_clip[3] > next_clip[1])
             || !(clip[2] > clip[0] && clip[3] > clip[1])
         {
             return 0;
         }
-        let mask = crate::runtime::paint::soft_edges::mixed_fade_overlap_mask(
-            *fade, *fade_origin, next_clip, inner_origin, own,
-        );
+        let n = &self.tree.nodes[i];
+        let mask = if n.scroll.is_some() || n.scroll_axes.x() {
+            crate::runtime::paint::soft_edges::scroll_mixed_fade_overlap_mask(
+                *fade, *fade_origin, next_clip, inner_origin, own,
+            )
+        } else {
+            crate::runtime::paint::soft_edges::mixed_fade_overlap_mask(
+                *fade, *fade_origin, next_clip, inner_origin, own,
+            )
+        };
         if mask == 0 {
             return 0;
         }
@@ -179,6 +191,10 @@ impl RuntimeCore {
             let (own, origin) = self.scroll_edge_fade(i, f, rs, k, bottom);
             (own, origin, None)
         };
+        if own == [0.0; 4] && blur_spec.is_none() {
+            *clip = next_clip;
+            return own;
+        }
         let mut isolated_mask = self.maybe_isolate_mixed_fade_layer(
             i, bounds, allow_layer, next_clip, origin, own,
             (clip, fade, fade_origin), layers,
@@ -217,6 +233,8 @@ impl RuntimeCore {
     /// with a different curve tag. Only conflicting edges are placed on `MixedMaskFade::outer_*`;
     /// non-conflicting edges stay composed once in `inner_*` via `inherit_fade`. Also updates
     /// `growth_bottom` for streaming/paced growth rows.
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint::build) fn apply_node_mask_and_row_fade(
         &self,
@@ -283,15 +301,16 @@ impl RuntimeCore {
         if row_mask >= 0.0 {
             let mut next_clip = *clip;
             next_clip[3] = next_clip[3].min(r[3]);
-            // A fold's lifted contents (`GrowTrack::hide_above`) never draw above its top.
-            let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i);
-            if lift_top {
-                next_clip[1] = next_clip[1].max(r[1]);
+            // A fold's lifted contents (`GrowTrack::hide_above`) never draw above its held header.
+            let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i)
+                .then(|| self.fold_lift_clip_top_px(i, r, k));
+            if let Some(top) = lift_top {
+                next_clip[1] = next_clip[1].max(top);
             }
             let fea = [0.0, 0.0, 0.0, self.growth_feather(i)];
             if let Some(mf) = mixed.as_mut() {
-                if lift_top {
-                    mf.inner_clip[1] = mf.inner_clip[1].max(r[1]);
+                if let Some(top) = lift_top {
+                    mf.inner_clip[1] = mf.inner_clip[1].max(top);
                 }
                 let inner_next_bottom = mf.inner_clip[3].min(r[3]);
                 let mut check_clip = mf.inner_clip;
@@ -314,7 +333,7 @@ impl RuntimeCore {
                 }
                 inherit_fade(&mut mf.inner_fade, &mut mf.inner_origin, mf.inner_clip, r, fea);
             } else {
-                let own_clip = [NO_CLIP[0], if lift_top { r[1] } else { NO_CLIP[1] }, NO_CLIP[2], r[3]];
+                let own_clip = [NO_CLIP[0], lift_top.unwrap_or(NO_CLIP[1]), NO_CLIP[2], r[3]];
                 mixed = split_edges(*clip, *fade, *fade_origin, next_clip, own_clip, r, fea);
             }
             *clip = next_clip;

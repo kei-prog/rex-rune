@@ -55,7 +55,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "rex-rune";
-  version = "0.18.0";
+  version = "0.19.0";
   src = lib.cleanSourceWith {
     src = lib.cleanSource ../.;
     # Keep local build trees out of `path:` builds.
@@ -73,7 +73,7 @@ rustPlatform.buildRustPackage {
     lockFile = ../Cargo.lock;
     outputHashes = {
       # All Rune git packages, including the registry patches, share this checkout.
-      "rune-kit-0.0.1" = "sha256-3/2iv2Ijy1kZ7W3HGrknCrTPRBMIRXO3L0yz92R3eFc=";
+      "rune-kit-0.0.1" = "sha256-VGSiYQqHiP/RteYoCZplUwz3D/gpcHKampdET7ZcaO8=";
     };
   };
   nativeBuildInputs = [
@@ -117,6 +117,12 @@ rustPlatform.buildRustPackage {
     vendor="''${cargoDepsCopy:?}"
     paint="$vendor/rune-paint-0.0.1"
     shaders="$vendor/rune-render-0.0.1/src/shaders"
+    for dir in "$paint" "$shaders"; do
+      if [ ! -d "$dir" ]; then
+        echo "Missing Rune shader staging directory: $dir. Check the vendored Rune layout in nix/package.nix." >&2
+        exit 1
+      fi
+    done
     mkdir -p "$paint/shaders"
     for shader in clip shader outline layer_blur backdrop_blur backdrop_composite; do
       cp "$shaders/$shader.wgsl" "$paint/shaders/"

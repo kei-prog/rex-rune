@@ -1,12 +1,13 @@
 //! The rail and finder are two views of the same connected, cached terminals.
 //! One terminal is one Rex tab, even when its panes report different things.
 use super::{
-    activity::{TabActivity, tab_activity, tab_name_or, tab_word},
+    activity::{TabActivity, focused_pane_label, tab_activity, tab_name_or, tab_word},
     activity_list::KnownTab,
     notify::NoteTarget,
     workspace::{HostId, Workspace},
 };
 use rex_rune::connection::activity::{ProgramState, TerminalProgress, time::Age};
+use rex_rune::connection::perform::sanitize_text;
 use std::{
     borrow::Cow,
     cmp::Ordering,
@@ -49,6 +50,23 @@ impl Section {
             (ProgramState::Idle, _) => Self::Idle,
         }
     }
+
+    // A bell, progress from another pane or a held state can put the tab in
+    // a different section. Only credit the reporter for its own state.
+    fn decided_by(self, state: ProgramState, unseen_done: bool) -> bool {
+        match self {
+            Self::NeedsYou => matches!(state, ProgramState::Blocked | ProgramState::Error),
+            Self::Paused => false,
+            Self::Running => state == ProgramState::Working && !unseen_done,
+            Self::Done => state == ProgramState::Done,
+            Self::Idle => state == ProgramState::Idle,
+        }
+    }
+}
+
+fn name_hint(raw: &str) -> Option<String> {
+    let hint = sanitize_text(raw, 48);
+    (!hint.is_empty()).then_some(hint)
 }
 
 /// A short gap between jobs shouldn't move the row away and back. Keep this on
@@ -172,7 +190,25 @@ impl Workspace {
             _ => tab_word(&activity, unseen, bell),
         };
         let name = tab_name_or(model, tab.window, self.generated_titles(), || {
-            format!("{} tab {}", tab.session.label, tab.position)
+            // Keep the location searchable even when several panes report the same app.
+            let location = format!("{} tab {}", tab.session.label, tab.position);
+            let hint = focused_pane_label(tab.window)
+                .and_then(name_hint)
+                .or_else(|| {
+                    if !shown || !section.decided_by(activity.state, unseen) {
+                        return None;
+                    }
+                    activity
+                        .source
+                        .as_deref()
+                        .filter(|app| !app.contains(['/', '\\']))
+                        .and_then(name_hint)
+                        .filter(|app| !app.eq_ignore_ascii_case("shell"))
+                });
+            match hint {
+                Some(hint) => format!("{hint} · {location}"),
+                None => location,
+            }
         });
         let focused = if self.slots.in_workspace() {
             self.slot_ctx(Some(self.slots.focused)).is_some_and(|cx| {

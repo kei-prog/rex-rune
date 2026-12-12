@@ -546,7 +546,7 @@ impl RuntimeCore {
             &mut active_caret, &mut selected_ink,
         );
 
-        let (rows, has_fx, has_grad, base_style) = {
+        let (rows, has_fx, has_grad, has_path, base_style) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                 if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
@@ -558,7 +558,7 @@ impl RuntimeCore {
             if let TextLayout::Paragraphs(p) = laid && p.waiting() {
                 self.paint.text_rows.insert(n.id, (rows.start, rows.end));
             }
-            (rows, spec.has_glyph_effects(), spec.has_text_gradient(), spec.style)
+            (rows, spec.has_glyph_effects(), spec.has_text_gradient(), spec.has_text_path(), spec.style)
         };
 
         // Span backgrounds, highlights, underline/strikethrough/overline decorations, inline icons/images.
@@ -577,6 +577,9 @@ impl RuntimeCore {
         }
         if has_grad {
             self.paint.snapshot_warn("text_gradient", key.as_deref());
+        }
+        if has_path {
+            self.paint.snapshot_warn("text_path", key.as_deref());
         }
         let base_family: Arc<str> = {
             let n = &self.tree.nodes[i];
@@ -781,7 +784,10 @@ impl RuntimeCore {
             }
         }
 
-        // Carets (primary, secondary, and browse caret).
+        // Collapsed caret highlights (above glyphs, non-blinking) and editing/browse carets.
+        if !redacted {
+            self.snapshot_highlight_carets(i, &key, r, s, inv_s, o, tk, gliding, origin, clip);
+        }
         self.snapshot_text_carets(i, inv_s, o, color, clip, active_caret);
 
         if pushed_text_clip

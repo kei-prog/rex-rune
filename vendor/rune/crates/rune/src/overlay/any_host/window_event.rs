@@ -16,7 +16,7 @@ impl OverlayCore {
         let core = self;
         match event {
             WindowEvent::Moved(_) => {
-                core.position_owner.step(input::PositionEvent::WindowMoved);
+                core.step_position_owner(input::PositionEvent::WindowMoved);
                 if core.sizing.mode.fits_any() {
                     let (area, _) = core.target_metrics(event_loop);
                     if area.is_some() { core.last_work_area = area; }
@@ -31,7 +31,6 @@ impl OverlayCore {
                 if let Some(window) = core.cpu.as_ref().map(|c| c.window.clone()) {
                     let scale = crate::window::backing_scale(&window);
                     core.rescale_cpu(app, scale);
-                    core.dirty = true;
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -65,11 +64,14 @@ impl OverlayCore {
                 if let Some(dark) = crate::platform::preferences::dark() && dark != core.dark {
                     core.theme_changed(app.rt_mut(), dark);
                 }
+                #[cfg(target_os = "macos")]
+                app.rt_mut().sync_os_hour_cycle(crate::platform::hour_cycle::cached());
                 #[cfg(target_os = "windows")]
                 {
                     let rt = app.rt_mut();
                     rt.sync_windows_tablet_mode_if_changed();
                     rt.sync_windows_languages_if_changed();
+                    rt.sync_windows_hour_cycle_if_changed();
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -80,6 +82,7 @@ impl OverlayCore {
                     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                     rt.double_click_interval = crate::platform::preferences::double_click_interval();
                     rt.set_system_caret_blink(crate::platform::caret_blink::current());
+                    rt.sync_os_hour_cycle(crate::platform::hour_cycle::cached());
                 }
                 core.dirty = true;
                 core.release_frame_hold();
@@ -153,7 +156,7 @@ impl OverlayCore {
                 core.take_titlebar_action(app);
                 core.begin_drag_out(app.rt_mut());
                 if matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled) {
-                    core.position_owner.step(input::PositionEvent::LeftReleased);
+                    core.step_position_owner(input::PositionEvent::LeftReleased);
                 }
                 core.dirty = true;
                 if !(is_edge && core.dispatch_immediate_pointer(app)) {

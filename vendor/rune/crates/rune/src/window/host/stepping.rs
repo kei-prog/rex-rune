@@ -184,6 +184,7 @@ impl Host {
     pub(in crate::window) fn run_on_ready(&mut self) -> bool {
         let mut finished = true;
         if self.app.rt().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.app.rt().panic_location_capture_enabled());
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.hooks.run_ready(&self.native_handle);
             })) {
@@ -505,6 +506,7 @@ impl Host {
                 span_note("startup.hook.session_lock", session_lock.name());
             }
         }
+        self.install_windows_input_pane();
     }
 
     pub(in crate::window) fn place(&mut self, event_loop: &ActiveEventLoop, request: crate::windows::PlaceRequest) {

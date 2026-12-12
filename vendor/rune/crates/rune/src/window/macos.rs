@@ -110,6 +110,7 @@ mod live {
         pub(in crate::window) visible: bool,
         pub(in crate::window) launcher: bool,
         pub(in crate::window) focus: bool,
+        pub(in crate::window) a11y_start: native::A11yStart,
     }
 
     /// Owned resources returned to `Host::try_create` if `Frames::new_macos` cannot attach a layer.
@@ -117,7 +118,6 @@ mod live {
         Arc<Window>,
         Option<crate::a11y::Adapter>,
         Option<crate::platform::macos::Panel>,
-        Option<crate::platform::macos::drop::DropTarget>,
     );
 
     /// Whether `host` should open its macOS window on `CpuPainter` instead of Metal.
@@ -148,10 +148,9 @@ mod live {
             window: Arc<Window>,
             a11y: Option<crate::a11y::Adapter>,
             panel: Option<crate::platform::macos::Panel>,
-            drop_target: Option<crate::platform::macos::drop::DropTarget>,
             stage: OpenStage,
         ) -> Result<(), CpuOpenRejected> {
-            let OpenStage { built, visible, launcher, focus } = stage;
+            let OpenStage { built, visible, launcher, focus, a11y_start } = stage;
             let phys = window.inner_size();
             let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
             let scale = window.scale_factor() as f32;
@@ -162,7 +161,7 @@ mod live {
                 self.macos_window.color_space,
                 self.resize_anchor,
             ) else {
-                return Err((window, a11y, panel, drop_target));
+                return Err((window, a11y, panel));
             };
             let has_alpha = frames.has_alpha();
             crate::platform::macos::window_shape::apply_corners(
@@ -193,6 +192,9 @@ mod live {
                     handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
                 }))
             };
+            let miniaturize_observer = self
+                .native_handle
+                .attach_macos_minimized(&window, panel.is_some());
             let native = Native {
                 // CPU windows pace animations with timer backoff rather than CVDisplayLink.
                 pacing: None,
@@ -200,6 +202,7 @@ mod live {
                 present_log: None,
                 shadow: None,
                 aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
+                attention: Default::default(),
                 background_color: Default::default(),
                 panel,
                 materials,
@@ -218,8 +221,10 @@ mod live {
                 copy_src: crate::window::MetalCopySrc::FramebufferOnly,
                 slot_wake,
                 mode: SurfaceMode::Cpu(cpu),
+                a11y_start,
                 _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
-                _drop: drop_target,
+                _drop: None,
+                _miniaturize: miniaturize_observer,
             };
             let init = CpuWinInit {
                 size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -233,7 +238,10 @@ mod live {
             self.sync_window_opacity_on_create();
             self.apply_placement(event_loop);
             if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
-            if !self.announce_created(false) { return Ok(()); }
+            if !self.announce_created(false) {
+                self.finish_macos_post_frame_setup();
+                return Ok(());
+            }
             self.first_frame_after_create(event_loop, visible, launcher);
             Ok(())
         }
@@ -255,6 +263,7 @@ mod live {
         fn gate(&mut self, host: &mut Host, state: &mut CpuFrameState) -> Gate {
             if host.poll_gpu_loss() { return Gate::Skip; }
             let launcher = host.launcher();
+            let rt_scale_bits = host.app.rt().env.scale.to_bits();
             let Some(l) = host.win.as_ref() else { return Gate::Skip };
             if !l.native.mode.cpu_draws() { return Gate::Skip; }
             let hidden = launcher && !host.life.shown();
@@ -263,6 +272,7 @@ mod live {
             if !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
             let Some(l) = host.win.as_mut() else { return Gate::Skip };
             l.timer_frame.drawn();
+            let mut presumed_shown = false;
             if !hidden {
                 if !l.natively_occluded() {
                     l.native.prime.stop();
@@ -271,24 +281,41 @@ mod live {
                     state.frame_scope.end();
                     host.missed_frame(Missed::Occluded, false);
                     return Gate::Skip;
-                } else if !crate::platform::macos::launching() {
-                    l.native.prime.spend();
+                } else {
+                    presumed_shown = true;
+                    if !crate::platform::macos::launching() {
+                        l.native.prime.spend();
+                    }
                 }
             }
+            let size = (l.config.width, l.config.height);
+            let scale = l.window.scale_factor();
+            let backing_mismatch = match &l.native.mode {
+                SurfaceMode::Cpu(cpu) => {
+                    cpu.frames.painted_size() != Some(size)
+                        || !cpu.painter.has_retained_size(size)
+                        || !scale.is_finite()
+                        || (cpu.frames.scale() - scale).abs() > f64::EPSILON
+                        || (scale as f32).to_bits() != rt_scale_bits
+                }
+                SurfaceMode::Gpu => true,
+            };
             let meter_paced = l.paced_for_stats() || state.resizing;
-            state.finish_gate(host, hidden, false, meter_paced)
+            state.finish_gate(host, hidden, false, meter_paced, presumed_shown || backing_mismatch)
         }
 
         fn advance_runtime(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant) -> (bool, f64) {
-            let _ = host.flush_edr_for_frame();
             let native_materials = host.win.as_ref().is_some_and(|l| l.native.materials.native());
             host.app.rt_mut().paint.set_native_materials(native_materials);
-            let res = host.app.clock_advance(&mut host.clock, now, state.hidden);
-            host.ensure_edr_observer();
-            res
+            host.app.clock_advance(&mut host.clock, now, state.hidden)
         }
 
-        fn before_sync_platform(&mut self, host: &mut Host, info: &mut StepInfo) {
+        fn before_sync_platform(
+            &mut self,
+            host: &mut Host,
+            state: &mut CpuFrameState,
+            info: &mut StepInfo,
+        ) {
             let (transparent, found) = {
                 let rt = host.app.rt();
                 (rt.transparent, !rt.system_materials().is_empty())
@@ -306,6 +333,7 @@ mod live {
                 host.app.rt_mut().paint.set_native_materials(now_native);
             }
             if rebuild {
+                state.ran_loop_step = false;
                 let more = host.app.frame(0.0);
                 info.runtime_animating |= more;
                 info.animating |= more;

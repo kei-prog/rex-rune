@@ -176,6 +176,8 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) brightness: f32,
     /// Composed 5×4 sRGB colour-matrix filter for this subtree (`None` = identity).
     pub(in crate::runtime) color_matrix: Option<crate::color_matrix::ColorMatrix>,
+    /// Whether this subtree is currently pre-inverted for Smart Invert exemption.
+    pub(in crate::runtime) smart_invert_exempt: bool,
     /// The part of `dx`/`dy` from flights' covers above.
     pub(in crate::runtime) cover: [f32; 2],
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
@@ -262,6 +264,7 @@ impl InhCold {
         blur: 0.0,
         brightness: 1.0,
         color_matrix: None,
+        smart_invert_exempt: false,
         cover: [0.0; 2],
         pressed: 0.0,
         press_to: None,
@@ -346,17 +349,49 @@ impl InhCold {
         }
     }
 
-    /// Compares two `InhCold` entries ignoring `clip_spill` (resolved clips are compared explicitly).
+    /// Bit-for-bit equality ignoring `clip_spill` (rejects `NaN` and distinguishes `-0.0`/`+0.0`)
+    /// so equality implies identical `inh_keys` without rehashing.
     #[inline]
     pub(in crate::runtime) fn eq_sans_clip_spill(&self, other: &Self) -> bool {
-        if self.clip_spill.is_none() && other.clip_spill.is_none() {
-            *self == *other
-        } else {
-            let (mut a, mut b) = (*self, *other);
-            a.clip_spill = None;
-            b.clip_spill = None;
-            a == b
-        }
+        let f32_eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
+        let f64_eq = |a: f64, b: f64| a.to_bits() == b.to_bits() && !a.is_nan();
+        let f2 = |a: [f32; 2], b: [f32; 2]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]);
+        let f4 = |a: [f32; 4], b: [f32; 4]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]) && f32_eq(a[2], b[2]) && f32_eq(a[3], b[3]);
+        let Self {
+            first_fade, fade, fade_origin, paint_fade, paint_fade_origin, rounded, outer,
+            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, cover,
+            pressed, press_to, group_rect, group_hidden, still, held, scale_target,
+            scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
+            snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int, scroll_dy_err,
+            scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
+            in_scroll, rigid_corr, rigid_gliding, snap_layer, snap_parent, growth_bottom,
+            screen_units, clip_spill: _,
+        } = *self;
+        snap_layer == other.snap_layer && snap_shift_int == other.snap_shift_int
+            && group_hidden == other.group_hidden && scale_lands_at_one == other.scale_lands_at_one
+            && has_exact_anchor == other.has_exact_anchor && in_scroll == other.in_scroll
+            && smart_invert_exempt == other.smart_invert_exempt && rigid_gliding == other.rigid_gliding
+            && screen_units == other.screen_units && color_matrix == other.color_matrix
+            && f32_eq(first_fade, other.first_fade) && f32_eq(blur, other.blur)
+            && f32_eq(brightness, other.brightness) && f32_eq(pressed, other.pressed)
+            && f32_eq(scale_target, other.scale_target) && f32_eq(snap_phase, other.snap_phase)
+            && f2(anchor, other.anchor) && f2(anchor_to, other.anchor_to)
+            && f2(cover, other.cover) && f2(press_off_by, other.press_off_by)
+            && f2(snap_steady, other.snap_steady) && f2(snap_contain, other.snap_contain)
+            && f2(snap_offset, other.snap_offset) && f2(rigid_corr, other.rigid_corr)
+            && f4(fade, other.fade) && f4(fade_origin, other.fade_origin)
+            && f4(paint_fade, other.paint_fade) && f4(paint_fade_origin, other.paint_fade_origin)
+            && f4(group_rect, other.group_rect)
+            && f64_eq(snap_phase_err, other.snap_phase_err) && f64_eq(snap_phase_exact, other.snap_phase_exact)
+            && f64_eq(scroll_dy_err, other.scroll_dy_err) && f64_eq(scroll_rigid_err, other.scroll_rigid_err)
+            && f64_eq(exact_anchor_y, other.exact_anchor_y) && f64_eq(exact_anchor_to_y, other.exact_anchor_to_y)
+            && f32_eq(still.0, other.still.0) && f2(still.1, other.still.1) && f2(still.2, other.still.2)
+            && f32_eq(held.0, other.held.0) && f2(held.1, other.held.1) && f2(held.2, other.held.2)
+            && match (rounded, other.rounded) { (Some((a0, a1)), Some((b0, b1))) => f4(a0, b0) && f4(a1, b1), (None, None) => true, _ => false }
+            && match (outer, other.outer) { (Some(a), Some(b)) => f4(a[0], b[0]) && f4(a[1], b[1]) && f4(a[2], b[2]), (None, None) => true, _ => false }
+            && match (press_to, other.press_to) { (Some(a), Some(b)) => f4([a.r, a.g, a.b, a.a], [b.r, b.g, b.b, b.a]), (None, None) => true, _ => false }
+            && match (&snap_parent, &other.snap_parent) { (Some(a), Some(b)) => a.eq_bits(b), (None, None) => true, _ => false }
+            && match (growth_bottom, other.growth_bottom) { (Some(a), Some(b)) => f32_eq(a, b), (None, None) => true, _ => false }
     }
 }
 
@@ -488,6 +523,43 @@ pub(in crate::runtime) fn resolve_inh_clips(
     }
 }
 
+/// Interns `(clip, paint_clip)` into `clips` without touching `InhCold`, returning `None`
+/// only when the frame has already reached the `65,534`-entry inline limit and must spill.
+#[inline]
+pub(in crate::runtime) fn store_inh_clips_inline(
+    clips: &mut Vec<([f32; 4], [f32; 4])>,
+    parent_clip_id: u16,
+    clip: [f32; 4],
+    paint_clip: [f32; 4],
+) -> Option<u16> {
+    let pair = (clip, paint_clip);
+    if clip_pair_bits_eq(pair, (NO_CLIP, NO_CLIP)) {
+        return Some(CLIP_DEFAULT);
+    }
+    if parent_clip_id != CLIP_DEFAULT
+        && parent_clip_id != CLIP_OVERFLOW
+        && clips
+            .get((parent_clip_id - 1) as usize)
+            .is_some_and(|&prev| clip_pair_bits_eq(prev, pair))
+    {
+        return Some(parent_clip_id);
+    }
+    let max_inline = CLIP_OVERFLOW as usize - 1;
+    let scan_from = clips.len().saturating_sub(32);
+    for (off, &entry) in clips[scan_from..].iter().enumerate() {
+        let idx = scan_from + off;
+        if idx < max_inline && clip_pair_bits_eq(entry, pair) {
+            return Some((idx + 1) as u16);
+        }
+    }
+    if clips.len() < max_inline {
+        clips.push(pair);
+        Some(clips.len() as u16)
+    } else {
+        None
+    }
+}
+
 /// Interns `(clip, paint_clip)` into `clips`, returning `CLIP_DEFAULT` for `(NO_CLIP, NO_CLIP)`,
 /// reusing `parent_clip_id` or recent entries, and spilling cleanly into `cold.clip_spill` if
 /// more than `65,534` distinct clip pairs occur in one frame.
@@ -500,32 +572,12 @@ pub(in crate::runtime) fn store_inh_clips_into(
     cold: &mut InhCold,
 ) -> u16 {
     cold.clip_spill = None;
-    let pair = (clip, paint_clip);
-    if clip_pair_bits_eq(pair, (NO_CLIP, NO_CLIP)) {
-        return CLIP_DEFAULT;
-    }
-    if parent_clip_id != CLIP_DEFAULT
-        && parent_clip_id != CLIP_OVERFLOW
-        && clips
-            .get((parent_clip_id - 1) as usize)
-            .is_some_and(|&prev| clip_pair_bits_eq(prev, pair))
-    {
-        return parent_clip_id;
-    }
-    let max_inline = CLIP_OVERFLOW as usize - 1;
-    let scan_from = clips.len().saturating_sub(32);
-    for (off, &entry) in clips[scan_from..].iter().enumerate() {
-        let idx = scan_from + off;
-        if idx < max_inline && clip_pair_bits_eq(entry, pair) {
-            return (idx + 1) as u16;
+    match store_inh_clips_inline(clips, parent_clip_id, clip, paint_clip) {
+        Some(cid) => cid,
+        None => {
+            cold.clip_spill = Some((clip, paint_clip));
+            CLIP_OVERFLOW
         }
-    }
-    if clips.len() < max_inline {
-        clips.push(pair);
-        clips.len() as u16
-    } else {
-        cold.clip_spill = Some(pair);
-        CLIP_OVERFLOW
     }
 }
 
@@ -544,7 +596,7 @@ pub(in crate::runtime) fn inh_keys(
     h.write_u32(p.turn);
     h.write_u8(p.scale_motion as u8);
     h.write_u8(p.flags);
-    if is_default_cold || c.is_default_sans_clip_spill() {
+    if is_default_cold || (c.clip_spill.is_some() && c.is_default_sans_clip_spill()) {
         h.write_u8(0);
     } else {
         h.write_u8(1);
@@ -610,6 +662,7 @@ pub(in crate::runtime) fn inh_keys(
             Some(cm) => { h.write_u8(1); std::hash::Hash::hash(&cm, &mut h); }
             None => h.write_u8(0),
         }
+        h.write_u8(u8::from(c.smart_invert_exempt));
         hash_f32s(&mut h, &[c.still.0]);
         hash_f32s(&mut h, &c.still.1);
         hash_f32s(&mut h, &c.still.2);
@@ -698,6 +751,12 @@ impl state::PaintState {
         clip: [f32; 4],
         paint_clip: [f32; 4],
     ) {
+        if (inh.cold == 0 || self.inh_cold_of(inh).clip_spill.is_none())
+            && let Some(cid) = store_inh_clips_inline(&mut self.inh_clips, parent_clip_id, clip, paint_clip)
+        {
+            inh.clip_id = cid;
+            return;
+        }
         let mut cold = *self.inh_cold_of(inh);
         let had_spill = cold.clip_spill.is_some();
         let cid = self.store_inh_clips(parent_clip_id, clip, paint_clip, &mut cold);

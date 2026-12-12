@@ -270,6 +270,20 @@ fn the_command_list_is_pinned_and_shown_whole() {
 }
 
 #[test]
+fn filtering_sidebar_hosts_opens_a_followup_from_commands() {
+    let (mut ws, ..) = fixture();
+    search(&mut ws, "Filter sidebar hosts");
+    let entries = ws.entries();
+    assert_eq!(entries[0].id.as_deref(), Some("host.filter"));
+    assert!(entries[0].followup);
+    ws.submit(&mut rune::Tx::default());
+    assert!(matches!(
+        ws.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::HostFilter)
+    ));
+}
+
+#[test]
 fn every_registered_action_has_a_row_or_a_stated_reason() {
     let (mut ws, ..) = fixture();
     ws.settings.experimental.multi_server_workspaces = true;

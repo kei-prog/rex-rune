@@ -31,9 +31,12 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    pub(crate) on_clock_change: Option<crate::clock::OnClockChange<S>>,
     #[allow(clippy::type_complexity)]
     pub(crate) on_frame_landed: Option<std::sync::Arc<dyn Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
+    pub(crate) on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
@@ -163,7 +166,8 @@ impl<S: 'static> SharedWindowSpec<S> {
         Self {
             key, title, size, min_size: None, view,
             poll: None, on_key: None, on_key_capture: None, on_key_up_capture: None,
-            on_focus: None, on_mods: None, on_visibility: None, on_frame_landed: None, on_ime: None,
+            on_focus: None, on_mods: None, on_visibility: None, on_network_change: None, on_clock_change: None, on_frame_landed: None, on_ime: None,
+            on_back_gesture: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_event: None,
             on_close_request: None, on_open_failed: None, on_close: None, on_active_trim: None,
@@ -232,8 +236,15 @@ impl<S: 'static> SharedWindowSpec<S> {
         on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods;
         /// Runs when this window becomes visible or hidden/occluded.
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => on_visibility;
+        /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].
+        on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut Tx)) => on_network_change;
+        /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
+        /// [`App::on_clock_change`](crate::App::on_clock_change).
+        on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => on_clock_change;
         /// Handles IME events for a custom editor in this window.
         on_ime(f: fn(&mut S, &Ime, &mut Tx) -> bool) => on_ime;
+        /// Handles predictive back gesture events in this window, like [`App::on_back_gesture`](crate::App::on_back_gesture).
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture;
         /// Intercepts user-initiated close requests on this window.
         on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request;
         /// Runs once with the failure reason when initial native creation fails and the host finishes,

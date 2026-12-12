@@ -260,8 +260,9 @@ jobs:
           umask 077
           trap 'rm -f "$RUNNER_TEMP/release.key" "$RUNNER_TEMP/release.pub" "$RUNNER_TEMP/release-backup.pub"' EXIT
           export RELEASE_MINISIGN_PASSWORD=throwaway-test-password-not-a-secret
+          ed25519=$(python3 scripts/minisign-compat.py)
           printf '%s\n%s\n' "$RELEASE_MINISIGN_PASSWORD" "$RELEASE_MINISIGN_PASSWORD" |
-            minisign -G -p "$RUNNER_TEMP/release.pub" -s "$RUNNER_TEMP/release.key"
+            minisign -G ${ed25519:+"$ed25519"} -p "$RUNNER_TEMP/release.pub" -s "$RUNNER_TEMP/release.key"
           cp "$RUNNER_TEMP/release.pub" "$RUNNER_TEMP/release-backup.pub"
           export RELEASE_MINISIGN_KEY
           RELEASE_MINISIGN_KEY=$(< "$RUNNER_TEMP/release.key")

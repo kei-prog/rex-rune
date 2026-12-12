@@ -21,6 +21,7 @@ pub(crate) struct WebOverlayDefaults {
     pub(crate) families: (&'static str, &'static str),
     pub(crate) emoji_family: Option<String>,
     pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
+    pub(crate) family_features: crate::text::FamilyFeatureMap,
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
@@ -36,6 +37,7 @@ impl Default for WebOverlayDefaults {
             families: ("Inter", "IBM Plex Mono"),
             emoji_family: None,
             script_fallbacks: Default::default(),
+            family_features: Default::default(),
             font_smoothing: crate::FontSmoothing::default(),
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::default(),
@@ -86,6 +88,9 @@ impl PendingWebOverlay {
         if spec.runtime.script_fallbacks.is_empty() {
             spec.runtime.script_fallbacks = defaults.script_fallbacks.clone();
         }
+        if spec.runtime.family_features.is_empty() {
+            spec.runtime.family_features = defaults.family_features.clone();
+        }
         spec.runtime.font_smoothing = spec.font_smoothing.unwrap_or(defaults.font_smoothing);
         spec.runtime.wheel_glide = spec.wheel_glide.unwrap_or(defaults.wheel_glide);
         spec.runtime.wheel_curve = spec.wheel_curve.unwrap_or(defaults.wheel_curve);
@@ -114,6 +119,7 @@ impl PendingWebOverlay {
             core.set_window_key(Some(spec.name));
             core.set_os_drag(false);
             core.host.open_urls_natively = true;
+            core.enable_live_page_url();
             core.frame.set_record_events(false);
             crate::render::cpu_boot::attach_text(&mut core.text.atlas);
             core.set_renderer_kind(crate::RendererKind::Cpu);
@@ -319,7 +325,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         self.rt.set_live_visible(false);
         let _ = self.sync_rect(canvas, pointer, env.scale);
         if let Some(setup) = self.setup.take() {
-            setup(&mut self.rt.state, wake);
+            self.rt.in_turn_scope(|rt| setup(&mut rt.state, wake));
         }
         if let Some(mut on_created) = self.on_created.take() {
             on_created(OverlayCreated { window_number: None, capabilities: caps });
@@ -452,8 +458,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
     fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
 
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        let (core, mut driver) = self.rt.split_mut();
-        f(core, &mut driver);
+        self.rt.with_scoped_driver(|core, driver| f(core, driver));
     }
 
     fn close_now(&mut self) {

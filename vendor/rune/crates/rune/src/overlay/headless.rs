@@ -361,8 +361,14 @@ impl HeadlessOverlay {
     /// Resolves and applies the overlay's global logical frame on `desktop` (or `virtual_area`
     /// when `--size` overrides the virtual display for a single-window overlay run).
     pub(crate) fn resolve_frame(&mut self, desktop: &VirtualDesktop, scale: f32) {
+        let pinned = (!self.placement_dirty
+            && self.placed.is_some()
+            && !self.host.core.options.follow_pointer
+            && self.host.core.options.display == DisplayTarget::UnderPointer)
+            .then_some(self.display_id);
+        let project_outside = self.host.core.options.placement.is_some_and(OverlayPlacement::is_follow_pointer);
         let (display_id, origin, area, local_pointer) =
-            resolve_display(desktop, &self.host.core.options.display, self.virtual_area);
+            resolve_display(desktop, &self.host.core.options.display, self.virtual_area, pinned, project_outside);
         let core = &mut self.host.core;
         let mode = core.sizing.mode;
         let mut at = Placement { size: core.canvas_size, ..core.at };
@@ -458,6 +464,7 @@ impl HeadlessOverlay {
         self.host.app.close_after_hidden();
         let _closed = self.host.app.close_after_presented();
         let app_ref: &mut dyn OverlayApp = &mut *self.host.app;
+        app_ref.driver(|rt, app| rt.cancel_file_dialogs(app));
         if was_drawing {
             app_ref.keys_lost();
             app_ref.rt_mut().cancel_pointer();
@@ -556,6 +563,9 @@ impl HeadlessOverlay {
         if let Some(inhibit) = req.inhibit_shortcuts {
             self.host.core.options.inhibit_shortcuts = inhibit;
         }
+        if let Some(suspend) = req.suspend_during_file_dialog {
+            self.host.core.suspend_during_file_dialog = suspend;
+        }
         if let Some(outside) = req.outside { self.host.core.outside_area = outside; }
         if let Some(layer) = req.wayland_layer { self.host.core.wayland_layer.layer = layer; }
         if let Some(zone) = req.exclusive_zone { self.host.core.wayland_layer.exclusive_zone = zone; }
@@ -596,7 +606,9 @@ impl HeadlessOverlay {
             self.apply_presence_effects(eff);
             changes.release_keys = true;
         }
-        if self.placement_dirty || (self.host.core.options.follow_pointer && self.presence.drawing()) {
+        let follows = self.host.core.options.follow_pointer
+            || self.host.core.options.placement.is_some_and(OverlayPlacement::is_follow_pointer);
+        if self.placement_dirty || (follows && self.presence.drawing()) {
             let scale = self.host.app.rt().window_scale();
             self.resolve_frame(desktop, scale);
         }
@@ -630,11 +642,13 @@ fn resolve_display(
     desktop: &VirtualDesktop,
     target: &DisplayTarget,
     virtual_area: Option<(f32, f32)>,
+    pinned: Option<u32>,
+    project_outside: bool,
 ) -> (u32, (f32, f32), (f32, f32), Option<(f32, f32)>) {
     if let Some((w, h)) = virtual_area {
         let local_ptr = desktop.pointer.and_then(|(px, py)| {
             let (px, py) = (px as f32, py as f32);
-            (px >= 0.0 && py >= 0.0 && px < w && py < h).then_some((px, py))
+            (project_outside || (px >= 0.0 && py >= 0.0 && px < w && py < h)).then_some((px, py))
         });
         return (desktop.primary().id, (0.0, 0.0), (w.max(1.0), h.max(1.0)), local_ptr);
     }
@@ -649,8 +663,10 @@ fn resolve_display(
         .map(|d| [d.frame[0], d.frame[1], d.frame[0] + d.frame[2], d.frame[1] + d.frame[3]])
         .collect();
     let primary = desktop.displays.iter().position(|d| d.primary);
-    let requested = id.and_then(|id| desktop.displays.iter().position(|d| i64::from(d.id) == id));
-    let pointer = desktop.pointer.filter(|_| *target == DisplayTarget::UnderPointer);
+    let requested = pinned
+        .and_then(|pid| desktop.displays.iter().position(|d| d.id == pid))
+        .or_else(|| id.and_then(|id| desktop.displays.iter().position(|d| i64::from(d.id) == id)));
+    let pointer = desktop.pointer.filter(|_| pinned.is_none() && *target == DisplayTarget::UnderPointer);
     let idx = super::options::choose_display(&bounds, primary, requested, pointer).unwrap_or(0);
     let d = &desktop.displays[idx];
     let local_ptr = desktop.pointer.and_then(|(px, py)| {
@@ -658,7 +674,7 @@ fn resolve_display(
             && py >= d.frame[1]
             && px < d.frame[0] + d.frame[2]
             && py < d.frame[1] + d.frame[3];
-        inside.then_some(((px - d.frame[0]) as f32, (py - d.frame[1]) as f32))
+        (project_outside || inside).then_some(((px - d.frame[0]) as f32, (py - d.frame[1]) as f32))
     });
     (
         d.id,

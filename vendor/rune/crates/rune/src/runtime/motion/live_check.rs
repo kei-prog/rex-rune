@@ -274,7 +274,7 @@ impl NodePrint {
             return Some(Difference { path: self.path.clone(), what: "text", values: Some((snippet_str(a, ca), snippet_str(b, cb))) });
         }
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 34] = [
+        let parts: [TextPart; 35] = [
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
             ("text indent", |t| u64::from(if t.cold.text_indent == 0.0 { 0 } else { t.cold.text_indent.to_bits() }), Some(|t| format!("{:.1}pt", t.cold.text_indent))),
@@ -311,8 +311,12 @@ impl NodePrint {
                     b.style.bg_color(),
                     b.style.pad_left().to_bits(),
                     b.style.pad_right().to_bits(),
+                    b.style.pad_top().to_bits(),
+                    b.style.pad_bottom().to_bits(),
                     b.style.corner_radii().map(f32::to_bits),
                     b.style.border_ring().map(|(c, w)| (c, w.to_bits())),
+                    b.style.is_open_start(),
+                    b.style.is_open_end(),
                 ).hash(h);
             }), None),
             ("inline boxes", |t| key(|h| for b in &t.cold.inline_boxes {
@@ -330,7 +334,12 @@ impl NodePrint {
                 (w.at, w.height.to_bits(), w.child).hash(h);
             }), None),
             ("highlights", |t| key(|h| for hl in &t.cold.highlights {
-                (hl.start, hl.end, hl.bg, hl.fg, hl.pad.to_bits(), &hl.key, hl.ring.map(|(c, w)| (c, w.to_bits()))).hash(h)
+                (hl.start, hl.end, hl.authored_start, hl.authored_end).hash(h);
+                (
+                    hl.bg, hl.fg, hl.pad.to_bits(), &hl.key,
+                    hl.ring.map(|(c, w)| (c, w.to_bits())),
+                    hl.caret_width.to_bits(), hl.caret_inset.to_bits(), hl.caret_upstream,
+                ).hash(h);
             }), None),
             ("line fills", |t| key(|h| t.cold.line_fills.hash(h)), None),
             ("no-wrap ranges", |t| key(|h| t.cold.no_wrap_ranges.hash(h)), None),
@@ -344,6 +353,7 @@ impl NodePrint {
                 (sh.x.to_bits(), sh.y.to_bits(), sh.blur.to_bits(), rgba(sh.color)).hash(h);
             }), None),
             ("text gradient", |t| key(|h| t.cold.text_gradient.hash(h)), None),
+            ("text path", |t| key(|h| t.cold.text_path.as_deref().map(crate::TextPath::hash_bits).hash(h)), None),
             ("span styles", |t| key(|h| t.cold.span_styles.hash(h)), None),
             ("font features", |t| key(|h| t.cold.font_features.hash(h)), None),
             ("mono tab columns", |t| u64::from(t.cold.mono_tab_columns.get()), None),

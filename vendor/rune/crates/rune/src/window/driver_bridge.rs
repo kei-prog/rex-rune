@@ -52,6 +52,10 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| rt.set_live_visible(app, visible));
     }
 
+    fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        self.driver(|rt, app| rt.set_network_status(app, status))
+    }
+
     fn popup_answer(&mut self, popup: &mut crate::popup_menu::Presenter) -> bool {
         self.driver(|rt, app| popup.answer_core(rt, app))
     }
@@ -62,6 +66,10 @@ pub(crate) trait DriverBridge {
 
     fn popup_cancel(&mut self, popup: &mut crate::popup_menu::Presenter) {
         self.driver(|rt, app| popup.cancel_core(rt, app));
+    }
+
+    fn file_dialog_cancel(&mut self, file_dialog: &mut crate::file_dialog::Presenter) {
+        self.driver(|rt, app| file_dialog.cancel_core(rt, app));
     }
 
     fn has_pointer_map(&mut self) -> bool {

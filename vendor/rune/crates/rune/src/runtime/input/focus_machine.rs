@@ -184,6 +184,14 @@ impl FocusState {
         }
     }
 
+    /// Clears the sequential Tab starting point (`from`) so re-entering Rune via Tab or
+    /// Shift+Tab lands cleanly at the first or last reachable stop instead of a stale position.
+    pub(crate) fn clear_tab_start(&mut self) {
+        match &mut self.focus {
+            Focus::None { from, .. } | Focus::On { from, .. } => *from = None,
+        }
+    }
+
     /// Focus now, else the focus the gesture underway took away.
     pub(crate) fn now_or_blurred(&self) -> Option<&str> {
         match &self.focus {
@@ -319,7 +327,18 @@ pub(crate) const TYPE_SELECT_PAUSE: f64 = 1.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum FocusRequest {
     Blur,
-    Focus(String, bool, crate::el::FocusAsk),
+    Focus(Option<String>, String, bool, crate::el::FocusAsk),
+}
+
+/// Deferred focus transfer to an unmounted virtual list row being scrolled into view by
+/// `focus_group` navigation (`Arrow`, `Home`, `End`, `PageUp`/`PageDown`, type-select).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct PendingVirtualFocus {
+    pub(in crate::runtime) group_path: String,
+    pub(in crate::runtime) list_path: String,
+    pub(in crate::runtime) row_key: String,
+    pub(in crate::runtime) prefer_last: bool,
+    pub(in crate::runtime) ring: bool,
 }
 
 /// A list's type-select: nothing typed, or a prefix and when its last letter arrived.
@@ -474,8 +493,10 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) focus_before_commit: Option<String>,
     /// `Tx::focus*` or `Tx::blur`: the focus change the next commit applies.
     pub(in crate::runtime) focus_request: Option<FocusRequest>,
-    /// `Tx::focus_when_shown` still waiting for its element: the key and whether its ring shows.
-    pub(in crate::runtime) focus_owed: Option<(String, bool)>,
+    /// `Tx::focus_when_shown*` still waiting for its element: optional ancestor scope key, target key, and whether its ring shows.
+    pub(in crate::runtime) focus_owed: Option<(Option<String>, String, bool)>,
+    /// Deferred focus transfer into an unmounted virtual list row scrolled in by `focus_group` nav.
+    pub(in crate::runtime) pending_virtual_focus: Option<PendingVirtualFocus>,
     /// Focused text fields that unmounted without being blurred: while another field holds focus,
     /// remounting one with its old `focused = true` flag does not steal focus back.
     pub(super) unmounted_focused: Vec<std::sync::Weak<crate::edit::History>>,
@@ -510,8 +531,18 @@ pub(crate) struct KeyboardState {
     /// This commit's focus is a `Tx::return_focus` hand-back, which a modal opening in it
     /// doesn't take as where focus was.
     focus_returned: bool,
+    /// Whether `App::preserve_host_focus` / `WebIsland::preserve_host_focus` is active for this
+    /// surface (resolved false in `web_document` mode and on native targets by default).
+    pub(in crate::runtime) preserve_host_focus: bool,
+    /// Pending Tab boundary exit (`Forward` / `Backward`) emitted by the most recently
+    /// dispatched key press when focus exited Rune back to the host page.
+    last_tab_exit: Option<crate::FocusExit>,
     /// Whether the most recently dispatched key press was consumed by a Rune handler or editor.
     last_key_consumed: bool,
+    /// Re-entrancy guard active while `perform_magic_tap` is dispatching.
+    pub(in crate::runtime) in_magic_tap: bool,
+    /// Re-entrancy guard active while `back_gesture` is dispatching.
+    pub(in crate::runtime) in_back_gesture: bool,
     /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
     pub(crate) native_view_focus: crate::native_view::focus::NativeViewFocus,
 }
@@ -545,8 +576,13 @@ impl KeyboardState {
             focus_before_commit: None,
             focus_request: None,
             focus_owed: None,
+            pending_virtual_focus: None,
             focus_returned: false,
+            preserve_host_focus: false,
+            last_tab_exit: None,
             last_key_consumed: false,
+            in_magic_tap: false,
+            in_back_gesture: false,
             native_view_focus: crate::native_view::focus::NativeViewFocus::default(),
             unmounted_focused: Vec::new(),
             synced_inputs: rustc_hash::FxHashMap::default(),
@@ -567,6 +603,17 @@ impl KeyboardState {
     )]
     pub(in crate::runtime) fn take_key_consumed(&mut self) -> bool {
         std::mem::take(&mut self.last_key_consumed)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn note_tab_exit(&mut self, exit: Option<crate::FocusExit>) {
+        self.last_tab_exit = exit;
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(in crate::runtime) fn take_tab_exit(&mut self) -> Option<crate::FocusExit> {
+        self.last_tab_exit.take()
     }
 
     #[inline]

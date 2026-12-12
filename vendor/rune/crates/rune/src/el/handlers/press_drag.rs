@@ -96,6 +96,36 @@ impl El {
         self.handlers.on_middle_press = Some(handler.into_tx_handler().0);
         self
     }
+    /// Installs a pointer-only primary press handler for a non-empty modifier chord (`Alt+click`,
+    /// `Cmd+click`, `Ctrl+Shift+click`, etc.) without promoting the element's role to `"button"`,
+    /// advertising an AccessKit `Click` action, taking keyboard focus, or showing pressed paint.
+    ///
+    /// Hit-tested like [`El::on_press`]: the topmost live, enabled element wins, interactive
+    /// children that own primary presses keep their clicks, and overlying popups or modals block
+    /// presses behind them. When the modifiers held at pointer-down match `mods` (folded for the
+    /// active [`KeyPlatform`](crate::KeyPlatform): [`Mods::CMD`](crate::Mods::CMD) is ⌘ on macOS
+    /// and Ctrl elsewhere), releasing inside the element runs `handler` instead of plain
+    /// `on_press`. Plain clicks and presses with other modifiers leave `on_press` and ancestor
+    /// press handlers intact.
+    ///
+    /// Distinct chords stack on the same element; registering the same `mods` again replaces its
+    /// handler and moves it to the latest registration position (so when two chords alias on the
+    /// active platform, such as `Mods::CMD` and `Mods::CTRL` off macOS, the latest registration
+    /// always wins). An empty [`Mods::NONE`](crate::Mods::NONE) is a no-op so it never intercepts
+    /// plain clicks. Accepts any [`IntoPressHandler`].
+    #[inline]
+    pub fn on_press_with<M>(mut self, mods: crate::Mods, handler: impl IntoPressHandler<M>) -> Self {
+        if mods.is_empty() {
+            return self;
+        }
+        let f = handler.into_tx_handler().0;
+        let list = self.handlers.modified_presses.get_or_insert_with(Box::default);
+        if let Some(pos) = list.iter().position(|entry| entry.mods == mods) {
+            list.remove(pos);
+        }
+        list.push(crate::el::ModifiedPress { mods, handler: f });
+        self
+    }
 
     /// Secondary release inside the captured element (right-click or macOS control-click), at a
     /// point in window points: a context menu's anchor. [`El::on_secondary_press_local`] gives
@@ -202,8 +232,11 @@ impl El {
     /// while keeping focus; this element's `on_drag` hears `Down` at the original press point,
     /// `Move` with travel from there, then `Up` (or a cancelled `Up` on cancel), and this
     /// element's own `on_press` does not run. Descendants that drag for themselves (`on_drag`,
-    /// `drag_out`), and under a mouse text inputs and selectable text, keep their press. The
-    /// innermost live, non-inert, non-modal-occluded claiming ancestor for the axis wins.
+    /// `drag_out`), and under a mouse text inputs and selectable text, keep their press — except
+    /// an `on_drag` descendant that declares its own axis with `claims_drag_axis` (or
+    /// [`El::touch_drag_axis`] on touch), which hands off to an orthogonal claiming ancestor with
+    /// one cancelled `Phase::Up` when travel leads along the ancestor's axis. The innermost live,
+    /// non-inert, non-modal-occluded claiming ancestor for the axis wins.
     ///
     /// On touchscreens, the decision happens when the finger leaves the 8-point touch slop: along
     /// the axis this element claims unless an inner scroll viewport pans along that same axis

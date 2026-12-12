@@ -66,6 +66,7 @@ impl RuntimeCore {
             respect_user_font_smoothing,
             emoji_family,
             script_fallbacks,
+            family_features,
             lazy_pua_fonts,
             max_native_materials,
             wheel_glide,
@@ -76,9 +77,11 @@ impl RuntimeCore {
             dev_stats,
             scene_setup,
             recover_panics,
+            capture_panic_location,
             strict_keys,
         } = core;
         self.commit.panic.set_enabled(recover_panics);
+        self.commit.panic.set_capture_location(capture_panic_location);
         self.commit.set_strict_keys(strict_keys);
         self.set_in_window_popup_menus(in_window_popup_menus);
         self.set_modifier_keys(modifier_keys);
@@ -93,6 +96,9 @@ impl RuntimeCore {
         }
         if !script_fallbacks.is_empty() {
             self.set_script_fallback_map(script_fallbacks);
+        }
+        if !family_features.is_empty() {
+            self.set_family_features_map(family_features);
         }
         for batch in lazy_pua_fonts {
             crate::text::register_lazy_pua_fonts(batch);

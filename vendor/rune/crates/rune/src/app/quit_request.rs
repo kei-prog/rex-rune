@@ -97,7 +97,10 @@ impl<S: 'static> App<S> {
     /// requests (the close button, Alt+F4) use [`App::on_close_request`]; Windows session
     /// shutdown (`WM_QUERYENDSESSION` / `ShutdownBlockReasonCreate`), Linux portal inhibition
     /// (`org.freedesktop.portal.Inhibit`), and the web's `beforeunload` are not interactive
-    /// quit-dialog hooks. Headless scripts deliver it with `{"quit_request": true}` or
+    /// quit-dialog hooks. On web, opt in to the browser's "Leave site?" prompt while dirty with
+    /// [`Tx::set_confirm_leave`](crate::Tx::set_confirm_leave) or
+    /// [`App::confirm_leave`](crate::App::confirm_leave), and flush synchronously on `pagehide`
+    /// with [`App::on_quit`](crate::App::on_quit). Headless scripts deliver it with `{"quit_request": true}` or
     /// `{"quit_request": "user" | "session_end" | "unknown"}`.
     ///
     /// ```no_run
@@ -174,7 +177,10 @@ impl<S: 'static> App<S> {
     /// hook once and advance its timeout on the virtual runtime clock across
     /// [`Runtime::frame`](crate::Runtime::frame) steps (inspect with
     /// [`Runtime::quit_cleanup_status`](crate::Runtime::quit_cleanup_status)). Replaces any
-    /// earlier `on_quit_cleanup` on this app. Compiles as a no-op on the web.
+    /// earlier `on_quit_cleanup` on this app. Skipped on Android final Activity destruction
+    /// (`Activity.onDestroy()` runs synchronous [`App::on_quit`] only so it never blocks the UI
+    /// thread; persist state earlier in `on_focus(false)`, `on_visibility(false)`,
+    /// `on_save_state`, or synchronously inside `on_quit`). Compiles as a no-op on the web.
     ///
     /// ```no_run
     /// use std::time::Duration;

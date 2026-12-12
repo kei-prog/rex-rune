@@ -63,6 +63,7 @@ impl Measurement<'_> {
             }
         }
 
+        let capture_loc = self.panic.enabled() && self.panic.capture_location();
         let emptied = self.panic.enabled().then(|| self.memo.emptied());
         let memo = crate::memo::enter_partial(
             std::mem::take(self.memo),
@@ -84,8 +85,10 @@ impl Measurement<'_> {
         let state = self.app.states_ref();
         let mut nested_virtual = false;
         let mut retained_blocker: Option<String> = None;
+        let active_plan_idx = std::cell::Cell::new(None::<usize>);
         let mut build_rows = || {
-            for plan in &mut plans {
+            for (plan_idx, plan) in plans.iter_mut().enumerate() {
+                active_plan_idx.set(Some(plan_idx));
                 match plan {
                     Plan::List(plan) => {
                         let v = self.virtuals.get_mut(&plan.path).unwrap();
@@ -143,6 +146,7 @@ impl Measurement<'_> {
                                     break;
                                 }
                                 if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                    || row.flags.has(crate::el::ElFlags::HAS_PORTAL)
                                     || ((crate::el::portal::portal_gen() != p_before
                                         || crate::el::portal::overlay_target_gen() != t_before)
                                         && crate::el::portal::scan_portal_flags(&row) != (false, false))
@@ -152,8 +156,13 @@ impl Measurement<'_> {
                                 }
                                 if plan.pinned_header == Some(row_i) {
                                     crate::el::virtual_rows::prepare_sticky_row(&mut row, Some((plan.pinned_top, v.pad_left, v.pad_right)));
-                                } else if v.is_sticky_header(row_i) {
-                                    crate::el::virtual_rows::prepare_sticky_row(&mut row, None);
+                                } else {
+                                    if v.is_grid_full_row(row_i) {
+                                        crate::el::virtual_rows::prepare_grid_full_row(&mut row, v.grid_full_row_width());
+                                    }
+                                    if v.is_sticky_header(row_i) {
+                                        crate::el::virtual_rows::prepare_sticky_row(&mut row, None);
+                                    }
                                 }
                                 plan.built_rows.push((pos, row_i, row));
                             }
@@ -170,6 +179,7 @@ impl Measurement<'_> {
                                     break;
                                 }
                                 if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                    || item.flags.has(crate::el::ElFlags::HAS_PORTAL)
                                     || ((crate::el::portal::portal_gen() != p_before
                                         || crate::el::portal::overlay_target_gen() != t_before)
                                         && crate::el::portal::scan_portal_flags(&item) != (false, false))
@@ -188,9 +198,11 @@ impl Measurement<'_> {
             }
         };
         if let Some(emptied) = emptied {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_rows)) {
                 drop((memo, view_time));
-                self.note_remount_panic(emptied, payload);
+                let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path().to_owned());
+                self.note_remount_panic(emptied, el_ctx.as_deref(), payload);
                 return RemountOutcome::Fallback;
             }
         } else { build_rows(); }
@@ -213,6 +225,16 @@ impl Measurement<'_> {
         self.caret_read |= replayed.caret;
         self.window_size_read |= replayed.window_size;
         self.edr_headroom_read |= replayed.edr_headroom;
+        for hash in replayed.shader_statuses {
+            cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
+        }
+        self.network_status_read |= replayed.network_status;
+        if let Some(replayed_wake) = replayed.wall_wake {
+            self.view_wall_wake = Some(match self.view_wall_wake {
+                Some(cur) => cur.min(replayed_wake),
+                None => replayed_wake,
+            });
+        }
         for read in replayed.layout {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
@@ -250,12 +272,10 @@ impl Measurement<'_> {
         let start_text_epoch = text.text_epoch();
         let (emit_boundary, mut pre_blocker) = match self.admit_pre_emit(
             &plans,
-            &skipped.lists,
-            &skipped.items,
             &skipped.indices,
             &on_spine,
             start_text_epoch,
-            boundary_env,
+            &boundary_env,
         ) {
             Ok(candidate) => (Some(boundary::EmitBoundary::new(candidate)), None),
             Err(blocker) => (None, blocker),
@@ -329,7 +349,7 @@ impl Measurement<'_> {
                 &mut nodes,
                 &reused,
                 eb,
-                boundary_env,
+                &boundary_env,
             ) {
                 Ok(b_idx) => {
                     solved_boundary_idx = Some(b_idx);
@@ -388,6 +408,7 @@ impl Measurement<'_> {
         RemountOutcome::Measured(Measured {
             kind: relayout::CommitKind::Remount,
             layout,
+            owns_layout: true,
             nodes,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
@@ -399,6 +420,9 @@ impl Measurement<'_> {
             wm_state_read: None,
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
+            shader_status_reads: Some(self.shader_status_reads),
+            network_status_read: Some(self.network_status_read),
+            view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),

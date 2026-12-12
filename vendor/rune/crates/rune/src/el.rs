@@ -73,7 +73,7 @@ pub(crate) mod virtual_rows;
 mod visual;
 mod visuals;
 
-pub use a11y::{AutoComplete, Current, HasPopup, LiveRegion, Orientation};
+pub use a11y::{AutoComplete, Current, HasPopup, LargeContentSpec, LiveRegion, Orientation};
 pub(crate) use a11y::{A11y, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
 pub(crate) use crate::clipboard::tx::{
@@ -86,30 +86,31 @@ pub use direction::Direction;
 pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
-pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
+pub(crate) use focus::{FocusFollows, FocusSpec, ModalSpec, PressFocus};
 pub(crate) use handlers::ActionFn;
-pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers, HandlersRare, IntersectionObserver};
+pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers, HandlersRare, IntersectionObserver, ModifiedPress};
 pub use grid::{GridRow, grid};
 pub use handlers::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AnyPressHandler, BoolHandler,
     ButtonHandler, Drag, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
     DropFileHandlesHandler, DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler,
     FieldMenuPickHandler, GestureArenaHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler, KeyHandler,
-    LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
+    LayoutHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
     PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
     PointerEvent, PointerHandler, PointerKind, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler,
     SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
-    TouchHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
+    SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TouchHandler, TxHandler, ValueHandler,
+    VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
 };
-pub(crate) use handlers::{A11yActionFn, AnimCompleteFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag, merge_chain_flags, take_chain_flags};
+pub(crate) use handlers::{A11yActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
 #[cfg(any(test, target_os = "ios"))]
 pub(crate) use handlers::altitude_azimuth_to_tilt;
 #[cfg(any(test, target_os = "android"))]
 pub(crate) use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
-pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
+pub use input::{Autofill, EnterKeyHint, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
 pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_static};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
@@ -122,14 +123,14 @@ pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
 pub use rare::{ImePurpose, OptionAsAlt};
 pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;
-pub use scroll::{DragAutoScroll, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
-pub(crate) use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsFn};
+pub use scroll::{DragAutoScroll, KeyboardDismissMode, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
+pub(crate) use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsDetailFn, VisibleRowsFn};
 pub(crate) use selection_scope::{apply_selection_off, freeze_selected, selection_off};
 pub use selection_style::{CaretStyle, SelectionStyle};
-pub use shader::{ElementShader, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderUniforms};
+pub use shader::{ElementShader, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms};
 pub(crate) use sticky::{Sticky, StickyEdge};
 pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
-pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextShadow, TextSpec, TextStr, TextStroke};
+pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextAnchor, TextPath, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
 pub(crate) use tx::{Commit, FocusAsk, GpuResourcesRead, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
@@ -137,7 +138,8 @@ pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::ScrollAnchor;
-pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualColdSlot, VisualFlags};
+pub use virtual_rows::{GridSection, GridSectionItem};
+pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
 pub use visual::{Visual, VisualCold, VisualRare};
 pub(crate) use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
 pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
@@ -217,6 +219,8 @@ link_fn_newtype! {
     LinkSecondaryFn(LinkSecondaryHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx)>;
     /// [`El::on_link_hover`]'s handler.
     LinkHoverFn(LinkHoverHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
+    /// [`El::on_link_focus`]'s handler.
+    LinkFocusFn(LinkFocusHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
 }
 
 /// Default `truncate_fade` edge, in ems.
@@ -415,10 +419,8 @@ pub(crate) enum PickRead {
         f: Rc<std::cell::Cell<Option<PresentedReadFn>>>,
     },
     RevealCaret { key: String, f: Rc<std::cell::Cell<Option<LayoutReadFn>>> },
-    Anchor {
-        key: String,
-        f: Rc<std::cell::Cell<Option<AnchorReadFn>>>,
-    },
+    Anchor { key: String, f: Rc<std::cell::Cell<Option<AnchorReadFn>>> },
+    StaticHtml { opts: crate::StaticHtmlOptions, f: Rc<std::cell::Cell<Option<crate::runtime::web_export::StaticHtmlReadFn>>> },
 }
 impl std::fmt::Debug for PickRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -433,6 +435,7 @@ impl std::fmt::Debug for PickRead {
             Self::Presented { .. } => f.write_str("PickRead::Presented"),
             Self::RevealCaret { .. } => f.write_str("PickRead::RevealCaret"),
             Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
+            Self::StaticHtml { .. } => f.write_str("PickRead::StaticHtml"),
         }
     }
 }
@@ -700,6 +703,11 @@ impl El {
         /// smoothed [`Live::smooth`](crate::Live::smooth) binding, or a [`Tween<f32>`](crate::Tween).
         /// Non-finite values normalize to `0.0`.
         live_rotate_y(f32 => RotateY);
+        /// Bind perspective rotation about the horizontal axis (`rotateX`) in radians about
+        /// [`origin`](Self::origin), without rebuilding or laying out the view. Positive angles
+        /// tip the top edge away and the bottom edge nearer using [`El::perspective`]; faces at or
+        /// past ±90° are culled. Non-finite values normalize to `0.0`.
+        live_rotate_x(f32 => RotateX);
         /// Bind the [start, end] span of a shape's strokes that draws, as fractions (0 to 1) of
         /// their combined length, as [`Shape::trimmed`](crate::Shape::trimmed) cuts them. A
         /// [`Tween`](crate::Tween) runs a countdown ring or a travelling dash without rebuilding.
@@ -758,9 +766,7 @@ impl El {
     #[inline]
     pub fn push_child(&mut self, child: El) -> &mut Self {
         self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
-        if child.flags.has(ElFlags::HAS_VIRTUAL) {
-            self.flags.set(ElFlags::HAS_VIRTUAL, true);
-        }
+        self.flags.propagate_from(child.flags);
         self.children.push(child);
         self
     }
@@ -775,8 +781,8 @@ impl El {
         self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         let start = self.children.len();
         self.children.extend(children);
-        if self.children[start..].iter().any(|c| c.flags.has(ElFlags::HAS_VIRTUAL)) {
-            self.flags.set(ElFlags::HAS_VIRTUAL, true);
+        for child in &self.children[start..] {
+            self.flags.propagate_from(child.flags);
         }
         self
     }

@@ -172,15 +172,19 @@ impl RuntimeCore {
         }
         // A `Tx::focus_when_shown` still owed stands until the user's own input or another ask,
         // whatever focus did meanwhile (a closing palette leaves it nowhere, then on the prompt).
-        let owed = self.kbd.focus_owed.take().map(|(key, ring)| (key, ring, crate::el::FocusAsk::WhenShown));
+        let owed = self.kbd.focus_owed.take().map(|(scope, key, ring)| (scope, key, ring, crate::el::FocusAsk::WhenShown));
         let request = self.kbd.focus_request.take();
+        if request.is_some() { self.kbd.pending_virtual_focus = None; }
         let blurred = matches!(request, Some(focus_machine::FocusRequest::Blur));
         let asked = match request {
-            Some(focus_machine::FocusRequest::Focus(key, ring, ask)) => Some((key, ring, ask)),
+            Some(focus_machine::FocusRequest::Focus(scope, key, ring, ask)) => Some((scope, key, ring, ask)),
             Some(focus_machine::FocusRequest::Blur) | None => owed,
         };
         if blurred { self.kbd.focus_before_commit = None; }
-        let waits = asked.as_ref().filter(|(.., ask)| *ask == crate::el::FocusAsk::WhenShown).map(|(key, ring, _)| (key.clone(), *ring));
+        let waits = asked
+            .as_ref()
+            .filter(|(.., ask)| *ask == crate::el::FocusAsk::WhenShown)
+            .map(|(scope, key, ring, _)| (scope.clone(), key.clone(), *ring));
         self.kbd.record_unmounted_focused(
             &self.tree.nodes,
             summary_ready.then(|| (self.commit.prev_summary_inputs(), old_present_len)),
@@ -197,9 +201,19 @@ impl RuntimeCore {
         let first_link = |j: usize| {
             (nodes[j].input.is_none() && links::link_count(&nodes[j]) > 0).then_some(0)
         };
-        let link_target = |key: &str| {
+        let in_focus_scope = |j: usize, scope: Option<&str>| match scope {
+            None => true,
+            Some(s) if s.is_empty() => false,
+            Some(s) => nodes[j]
+                .parent()
+                .is_some_and(|p| crate::runtime::element_path::in_scope(&nodes[p].path, Some(s))),
+        };
+        let link_target = |scope: Option<&str>, key: &str| {
             (0..nodes.len()).find_map(|j| {
                 if nodes[j].input.is_some() { return None; }
+                if !scope.is_none_or(|s| !s.is_empty() && crate::runtime::element_path::in_scope(&nodes[j].path, Some(s))) {
+                    return None;
+                }
                 let k = nodes[j].text()?.cold.links.iter().position(|l| l.id == key)?;
                 if !self.locally_focusable(&nodes[j]) || !shown(j) || ancestor_disabled(nodes, j) { return None; }
                 Some((j, k))
@@ -240,7 +254,7 @@ impl RuntimeCore {
                         .or_else(|| candidates.into_iter().next())
                         .map(|j| (j, first_link(j)))
                 });
-                let (j, link) = by_key.or_else(|| link_target(key).map(|(j, k)| (j, Some(k))))?;
+                let (j, link) = by_key.or_else(|| link_target(None, key).map(|(j, k)| (j, Some(k))))?;
                 if pointer_return_blocked(j) {
                     restore_suppressed = true;
                     return None;
@@ -279,20 +293,48 @@ impl RuntimeCore {
         // `Tx::focus`: the first shown element with the key, or its first focusable child,
         // else a shown text's `Link` with that id.
         let mut return_suppressed = false;
-        let asked = asked.and_then(|(key, ring, ask)| {
-            let by_key = (0..nodes.len()).find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j))
+        let asked = asked.and_then(|(scope, key, ring, ask)| {
+            let scope_ref = scope.as_deref();
+            let by_key = (0..nodes.len())
+                .find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j) && in_focus_scope(j, scope_ref))
                 .and_then(|anchor| {
                     (anchor..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, anchor))
                         .find(|&j| within(&nodes[j].path, &nodes[anchor].path) && self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
                         .map(|j| (j, first_link(j)))
                 });
-            let (j, link) = by_key.or_else(|| link_target(key.as_str()).map(|(j, k)| (j, Some(k))))?;
+            let (j, link) = by_key.or_else(|| link_target(scope_ref, key.as_str()).map(|(j, k)| (j, Some(k))))?;
             if ask == crate::el::FocusAsk::Return && !ring && pointer_return_blocked(j) {
                 return_suppressed = true;
                 return None;
             }
             Some((nodes[j].path.to_string(), link, ring, ask))
         });
+        let virtual_picked: Option<(String, Option<usize>, bool)> =
+            self.kbd.pending_virtual_focus.as_ref().and_then(|pending| {
+                let row_path = crate::runtime::commit::path::node_path(&pending.list_path, Some(&pending.row_key), 0);
+                let group_idx = nodes.iter().position(|n| n.path == pending.group_path && n.focus.group)?;
+                let anchor = nodes.iter().position(|n| n.path == row_path)?;
+                let mut picked = None;
+                for j in anchor..nodes.len() {
+                    if j != anchor && !node_in_subtree(nodes, j, anchor) {
+                        break;
+                    }
+                    if self.locally_focusable(&nodes[j])
+                        && shown(j)
+                        && !ancestor_disabled(nodes, j)
+                        && self.group_in(nodes, j) == Some(group_idx)
+                    {
+                        picked = Some(j);
+                        if !pending.prefer_last {
+                            break;
+                        }
+                    }
+                }
+                picked.map(|j| (nodes[j].path.to_string(), first_link(j), pending.ring))
+            });
+        if virtual_picked.is_some() {
+            self.kbd.pending_virtual_focus = None;
+        }
         let input_focused = self.kbd.focus.path().is_some_and(|p| {
             any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
                 n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.edit.focused)
@@ -359,6 +401,7 @@ impl RuntimeCore {
                 };
                 (p.clone(), sel)
             }))
+            .or_else(|| virtual_picked.as_ref().map(|(p, _, _)| (p.clone(), true)))
             .or_else(|| restore.as_ref().map(|(p, _)| (p.clone(), kbd_active)))
             .or_else(|| entered.clone().map(|p| (p, true)))
             .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| {
@@ -370,7 +413,7 @@ impl RuntimeCore {
                 }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
             })).flatten().map(|p| (p, false)))
             .or_else(|| keep_focus.then(|| first_requested.or_else(|| virtual_req().min_by_key(|&(p, _)| p).map(|(p, _)| p)).map(|p| (p.to_owned(), false))).flatten())
-            .or_else(|| (keep_focus && !no_focus_rescue).then(|| self.focus_fallback(nodes).map(|p| (p, kbd_active))).flatten());
+            .or_else(|| (keep_focus && !no_focus_rescue && self.kbd.pending_virtual_focus.is_none()).then(|| self.focus_fallback(nodes).map(|p| (p, kbd_active))).flatten());
         let (next, select_all) = match next_with_select {
             Some((p, sel)) => (Some(p), sel),
             None => (None, false),
@@ -379,10 +422,17 @@ impl RuntimeCore {
         // Use the same focus path as input events, then restore the old presentation
         // tree so apply can retain its exit visuals.
         let explicit = asked.as_ref().filter(|(p, ..)| next.as_deref() == Some(p.as_str()));
-        let restored = explicit.is_none().then(|| restore.as_ref().filter(|(p, _)| next.as_deref() == Some(p.as_str()))).flatten();
-        let target_link = explicit.map(|(_, link, ..)| *link).or_else(|| restored.map(|(_, link)| *link));
-        let keep_entry = explicit.is_none() && next.as_deref() == self.kbd.focus.path();
-        let keyboard = explicit.map_or_else(|| self.kbd.focus.keyboard(), |(_, _, ring, _)| *ring);
+        let virtual_hit = explicit.is_none().then(|| virtual_picked.as_ref().filter(|(p, ..)| next.as_deref() == Some(p.as_str()))).flatten();
+        let restored = (explicit.is_none() && virtual_hit.is_none()).then(|| restore.as_ref().filter(|(p, _)| next.as_deref() == Some(p.as_str()))).flatten();
+        let target_link = explicit
+            .map(|(_, link, ..)| *link)
+            .or_else(|| virtual_hit.map(|(_, link, _)| *link))
+            .or_else(|| restored.map(|(_, link)| *link));
+        let keep_entry = explicit.is_none() && virtual_hit.is_none() && next.as_deref() == self.kbd.focus.path();
+        let keyboard = explicit.map_or_else(
+            || virtual_hit.map_or_else(|| self.kbd.focus.keyboard(), |(_, _, ring)| *ring),
+            |(_, _, ring, _)| *ring,
+        );
         self.kbd.set_focus_returned(matches!(explicit, Some((_, _, _, crate::el::FocusAsk::Return))));
         if drop_return && next.is_none() { self.kbd.focus_before_commit = None; }
         if asked.is_none() && let Some(owed) = waits { self.kbd.focus_owed = Some(owed); }
@@ -407,6 +457,7 @@ impl RuntimeCore {
             self.edit.enter_links(&self.tree.nodes[i], false);
         }
         let cb = if moved { self.notify_focus_change(app, old_path.as_deref(), Some(nodes)) } else { None };
+        let link_cb = self.notify_link_focus_change(app, Some(nodes));
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.kbd.modal_scope = saved_modal_scope;
         self.tree.built = was_built;
@@ -415,6 +466,11 @@ impl RuntimeCore {
             self.commit.advance_summary_gen(self.tree.nodes_gen(), true);
         }
         if let Some((dirty, cb_shared, mut cb_tx)) = cb {
+            changed |= dirty;
+            if cb_shared { app.notify_state_changed(); }
+            self.finish_focus_tx(app, &mut cb_tx);
+        }
+        if let Some((dirty, cb_shared, mut cb_tx)) = link_cb {
             changed |= dirty;
             if cb_shared { app.notify_state_changed(); }
             self.finish_focus_tx(app, &mut cb_tx);
@@ -445,10 +501,26 @@ impl RuntimeCore {
     /// selects another item (a shortcut, say), focus in that group moves to it.
     pub(in crate::runtime) fn sync_follows(&mut self, app: &mut dyn AppDriver) -> bool {
         let Some(i) = self.focused_index() else { return false };
-        if self.tree.nodes[i].input.is_some() || self.tree.nodes[i].focus.selected { return false; }
-        let Some(g) = self.focus_group(i).filter(|&g| self.tree.nodes[g].focus.follows) else { return false };
-        let Some(j) = (0..self.tree.nodes.len())
-            .find(|&j| self.tree.nodes[j].focus.selected && self.focus_group(j) == Some(g) && self.can_focus(j)) else { return false };
+        if self.tree.nodes[i].input.is_some()
+            || self.tree.nodes[i].focus.selected
+            || self.tree.nodes[i].focus.follows == crate::el::FocusFollows::Never
+        {
+            return false;
+        }
+        let Some(g) = self
+            .focus_group(i)
+            .filter(|&g| self.tree.nodes[g].focus.follows == crate::el::FocusFollows::Always)
+        else {
+            return false;
+        };
+        let Some(j) = (0..self.tree.nodes.len()).find(|&j| {
+            self.tree.nodes[j].focus.selected
+                && self.tree.nodes[j].focus.follows != crate::el::FocusFollows::Never
+                && self.focus_group(j) == Some(g)
+                && self.can_focus(j)
+        }) else {
+            return false;
+        };
         let path = self.tree.nodes[j].path.clone();
         self.set_focus_notifying(app, Some(path.to_string()), self.kbd.focus.keyboard()).1
     }

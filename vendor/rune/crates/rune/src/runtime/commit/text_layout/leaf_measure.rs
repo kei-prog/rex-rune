@@ -143,6 +143,15 @@ fn compute_layout_inner(
                 });
                 return Size { width: known.width.unwrap_or(iw), height: known.height.unwrap_or(ih) };
             }
+            if let Some(tp) = spec.text_path() {
+                let [iw, ih] = tp.view_box_size().unwrap_or_else(|| {
+                    tp.path().bounds().map_or([0.0, 0.0], |[bx, by, bw, bh]| {
+                        let min_h = spec.style.line_px().max(spec.style.size).max(0.0);
+                        [(bx + bw).max(0.0), (by + bh).max(min_h).max(0.0)]
+                    })
+                });
+                return Size { width: known.width.unwrap_or(iw), height: known.height.unwrap_or(ih) };
+            }
             // `known` is the border box; `avail` is already the content box (known or styled
             // size, clamped, less padding and border), which is what `lay_out_text` wraps at.
             let w = if spec.wrap {
@@ -198,6 +207,7 @@ fn compute_layout_inner(
                 };
             }
             let is_input = nodes[i].input.is_some();
+            let clamped_wrap = !is_input && spec.max_lines > 0 && spec.wrap && !spec.truncate && !spec.truncate_fade;
             let laid = if is_masked_secure {
                 TextLayout::Single(layout_masked_secure_snapshot(text, spec, scale))
             } else if let Some(ph) = live_ph {
@@ -216,7 +226,11 @@ fn compute_layout_inner(
             } else if spec.cold.live.is_some()
                 && nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some())
             {
-                TextLayout::Single(text.layout_live_spec(&spec.as_text_input(scale, false), scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start))
+                if clamped_wrap {
+                    TextLayout::Single(layout_clamped_for_measure(text, spec, spec.content_str(), scale, w, true))
+                } else {
+                    TextLayout::Single(text.layout_live_spec(&spec.as_text_input(scale, false), scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start))
+                }
             } else if !is_input && spec.wrap && !spec.truncate && !spec.truncate_fade && spec.cold.text_columns.is_active() {
                 let cols = spec.cold.text_columns;
                 let break_w = w.map(|w| if w == 0.0 { 0.0 } else { w * scale + FIT_SLACK * cols.count() as f32 });
@@ -233,18 +247,21 @@ fn compute_layout_inner(
                         _ => { let ins = tables.node_inset(&nodes[i]); known.height.map(|h| (h - ins[1] - ins[3]).max(0.0) * scale) }
                     }
                 }).flatten();
-                TextLayout::Columns(text.layout_text_columns(
-                    &spec.as_text_input(scale, false),
-                    cols,
-                    scale,
-                    break_w,
-                    track_w,
-                    col_h,
-                    spec.max_lines as usize,
-                    parley::Alignment::Start,
-                ))
+                if spec.max_lines > 0 {
+                    TextLayout::Columns(layout_clamped_columns_for_measure(text, spec, cols, scale, break_w, track_w, col_h))
+                } else {
+                    TextLayout::Columns(text.layout_text_columns(
+                        &spec.as_text_input(scale, false),
+                        cols,
+                        scale,
+                        break_w,
+                        track_w,
+                        col_h,
+                        0,
+                        parley::Alignment::Start,
+                    ))
+                }
             } else if text.has_measurer() && spec.spans.is_empty() && !nodes[i].has_unmasked_secret() {
-                let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
                 let tw = if spec.wrap {
                     match avail.width {
                         AvailableSpace::Definite(a) => crate::text::TextWidth::AtMost(a.max(0.0)),
@@ -254,8 +271,17 @@ fn compute_layout_inner(
                 } else {
                     crate::text::TextWidth::MaxContent
                 };
-                text.try_layout_custom(&input, tw, plain_wrap(spec), parley::Alignment::Start, spec.exact_lines, scale)
-                    .unwrap_or_else(|| text.layout_text(&input, is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout()))
+                if clamped_wrap {
+                    try_layout_custom_clamped_probe(text, spec, spec.content_str(), tw, plain_wrap(spec), parley::Alignment::Start, scale)
+                        .map(|(c, _)| TextLayout::Custom(c))
+                        .unwrap_or_else(|| TextLayout::Single(layout_clamped_for_measure(text, spec, spec.content_str(), scale, w, false)))
+                } else {
+                    let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
+                    text.try_layout_custom(&input, tw, plain_wrap(spec), parley::Alignment::Start, spec.exact_lines, scale)
+                        .unwrap_or_else(|| text.layout_text(&input, is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout()))
+                }
+            } else if clamped_wrap {
+                TextLayout::Single(layout_clamped_for_measure(text, spec, spec.content_str(), scale, w, false))
             } else {
                 text.layout_text(&spec.as_text_input_with(nodes[i].input.as_deref(), scale), is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout())
             };

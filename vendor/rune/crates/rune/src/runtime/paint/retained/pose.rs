@@ -42,6 +42,7 @@ impl RuntimeCore {
     ///
     /// Returns `true` when the delta was admitted into the presenter for a pose-only GPU frame, or
     /// `false` when declined (with exact [`PoseRejectReason`] recorded in [`PoseTelemetry`]).
+    #[inline]
     pub(in crate::runtime) fn route_wheel_to_retained_pose(
         &mut self,
         viewport_id: NodeId,
@@ -49,11 +50,22 @@ impl RuntimeCore {
         residual_delta: Vec2,
         moved: bool,
     ) -> bool {
+        self.route_wheel_to_retained_pose_checked(viewport_id, new_offset, residual_delta, moved)
+            .is_ok()
+    }
+
+    pub(super) fn route_wheel_to_retained_pose_checked(
+        &mut self,
+        viewport_id: NodeId,
+        new_offset: Vec2,
+        residual_delta: Vec2,
+        moved: bool,
+    ) -> Result<(Vec2, Vec2), PoseRejectReason> {
         let Some(bridge) = self.paint.present.as_deref() else {
-            return false;
+            return Err(PoseRejectReason::NoArmedLayer);
         };
         if !bridge.has_active_layers() {
-            return false;
+            return Err(PoseRejectReason::NoArmedLayer);
         }
         let scroll_f64 = self
             .scroll
@@ -73,7 +85,7 @@ impl RuntimeCore {
                 }
                 bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
             }
-            return false;
+            return Err(PoseRejectReason::NoArmedLayer);
         };
 
         let now_s = self.present_clock_s();
@@ -87,22 +99,7 @@ impl RuntimeCore {
                     residual_delta,
                 );
             }
-            return false;
-        }
-
-        // Preserve scrollbar, stick-bottom, virtual-list, scroll-snap, and scroll notification
-        // semantics: if the viewport needs UI/chrome updates on scroll, take the full path cleanly.
-        if !self.viewport_allows_pose_only_scroll(viewport_id) {
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                bridge.record_pose_wheel_frame();
-                bridge.clear_lazy_pose_arm();
-                let _ = bridge.invalidate_pose(
-                    PoseRejectReason::UnsupportedSubtree,
-                    Some(new_offset),
-                    residual_delta,
-                );
-            }
-            return false;
+            return Err(PoseRejectReason::ScrollChainHandoff);
         }
 
         if let Err(reason) = self.verify_armed_virtual_window_live(&armed, Some(scroll_f64)) {
@@ -117,7 +114,22 @@ impl RuntimeCore {
                     (reason == PoseRejectReason::OutsidePaintedCoverage).then_some(new_offset);
                 let _ = bridge.invalidate_pose(reason, auth, residual_delta);
             }
-            return false;
+            return Err(reason);
+        }
+
+        // Preserve scrollbar, stick-bottom, virtual-list, scroll-snap, and scroll notification
+        // semantics: if the viewport needs UI/chrome updates on scroll, take the full path cleanly.
+        if !self.viewport_allows_pose_only_scroll(viewport_id) {
+            if let Some(bridge) = self.paint.present.as_deref_mut() {
+                bridge.record_pose_wheel_frame();
+                bridge.clear_lazy_pose_arm();
+                let _ = bridge.invalidate_pose(
+                    PoseRejectReason::UnsupportedSubtree,
+                    Some(new_offset),
+                    residual_delta,
+                );
+            }
+            return Err(PoseRejectReason::UnsupportedSubtree);
         }
 
         // Verify the target scroll offset stays wholly inside painted coverage.
@@ -134,38 +146,27 @@ impl RuntimeCore {
                     residual_delta,
                 );
             }
-            return false;
+            return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
 
         // Keep the scroll hover-hold wake in sync with `st.hand_moved(now)` so active `PoseOnly`
         // wheel bursts slide the trailing hover-resolve deadline forward instead of expiring the
         // stale deadline from the arming frame 100 ms into a continuous scroll gesture.
         if moved {
-            let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
-                .then(|| self.scroll.wheel_phased_hover_hold_due(self.now_clock()))
-                .flatten();
-            let earliest_hold_due = self
-                .scroll
-                .scrolls
-                .values()
-                .flat_map(|st| [st.nudge.due(), st.hand.due()])
-                .flatten()
-                .chain(phased_hold_due)
-                .min_by(f64::total_cmp);
-            self.wake_for_scroll_hold(earliest_hold_due);
+            self.sync_retained_scroll_hold_wake();
         }
         let Some(bridge) = self.paint.present.as_deref_mut() else {
-            return false;
+            return Err(PoseRejectReason::NoArmedLayer);
         };
         bridge.record_pose_wheel_frame();
-        if !moved {
-            bridge.set_pending_pose_wheel(true);
-            return true;
-        }
         let prev_offset = bridge
             .latest_frame()
             .and_then(|f| f.layer(armed.layer_id).map(|l| l.scroll_offset))
             .unwrap_or(armed.last_scroll_offset);
+        if !moved {
+            bridge.set_pending_pose_wheel(true);
+            return Ok((prev_offset, Vec2::ZERO));
+        }
         let delta = Vec2::new(new_offset.x - prev_offset.x, new_offset.y - prev_offset.y);
         let _ = bridge.send_property(
             PropertyUpdate::ScrollDelta {
@@ -175,7 +176,7 @@ impl RuntimeCore {
             now_s,
         );
         bridge.set_pending_pose_wheel(true);
-        true
+        Ok((prev_offset, delta))
     }
 
     /// Records a wheel-handler, modifier, cancellation, or notched-glide rejection when an armed
@@ -208,7 +209,7 @@ impl RuntimeCore {
     /// Returns `true` when an unarmed wheel event on `viewport_id` should request lazy pose arming
     /// on the ensuing commit (including when a structurally eligible single vertical `virtual_rows`
     /// list is about to remount/refill around `new_offset`).
-    fn viewport_allows_lazy_pose_arm(
+    pub(super) fn viewport_allows_lazy_pose_arm(
         &self,
         viewport_id: NodeId,
         new_offset: Vec2,
@@ -222,10 +223,7 @@ impl RuntimeCore {
         }
         match self.structural_virtual_list_for_viewport(i) {
             Ok(None) => {
-                content
-                    .painted_coverage
-                    .validate_direct_pose(content.instances.len())
-                    .is_ok()
+                coverage_allows_refill_arm(&content.painted_coverage, content.instances.len())
                     && content
                         .painted_coverage
                         .covers_scroll_offset(new_offset, content.base_bounds.size())
@@ -242,22 +240,22 @@ impl RuntimeCore {
         if n.virtual_list() || n.virtual_items() || n.scroll_snap.is_some() {
             return false;
         }
-        if let Some(sc) = n.scroll
-            && sc.stick_bottom
-        {
-            return false;
+        if let Some(sc) = n.scroll {
+            let Some(st) = self.scroll.scrolls.get(&n.id) else {
+                return false;
+            };
+            if st.laid().is_some()
+                || (sc.stick_bottom
+                    && (st.pinned()
+                        || st.slack.height() != 0.0
+                        || st.slack.moving()
+                        || st.offset >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+            {
+                return false;
+            }
         }
         if let Some(h) = n.handlers.get()
-            && (h.on_scroll_offset.is_some()
-                || h.on_at_bottom.is_some()
-                || h.on_far_from_bottom.is_some()
-                || h.on_visible_rows.is_some()
-                || h.on_scroll_snap.is_some()
-                || h.on_intersection.is_some()
-                || h.on_visible.is_some()
-                || h.on_drawn_layout.is_some()
-                || h.drawn_rect.is_some()
-                || h.reveal_caret.is_some())
+            && super::virtual_window::has_blocking_viewport_root_observer(h)
         {
             return false;
         }
@@ -266,7 +264,8 @@ impl RuntimeCore {
             .get()
             .and_then(|c| c.rare.get())
             .and_then(|r| r.scroll_chrome.as_ref())
-            && chrome.snapshot_vertical_native(self.clock).is_none()
+            && (chrome.snapshot_vertical_native(self.now_clock()).is_none()
+                || self.scroll_chrome_animating(viewport_idx))
         {
             return false;
         }
@@ -275,7 +274,7 @@ impl RuntimeCore {
 
     /// Returns `true` when viewport `viewport_id` has no unsupported virtual list, stick-bottom,
     /// scroll-snap, or scroll-observer callbacks requiring a full UI pass.
-    fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
+    pub(super) fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
         let Some(&i) = self.tree.node_index.get(&viewport_id) else {
             return false;
         };
@@ -286,16 +285,65 @@ impl RuntimeCore {
     /// without swallowing commits, input, live updates, effects, native surfaces, or overlays.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn can_pose_only_frame(&self) -> Result<(), PoseRejectReason> {
+        self.can_pose_only_frame_inner(false)
+    }
+
+    /// Like [`Self::can_pose_only_frame`], also admitting a single armed touch-coasting fling
+    /// (`TouchScroll::Coasting` with `AnimSource::SCROLL` only) for hosts stepping coast via
+    /// [`Self::step_retained_pose_only_with_coast`].
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn can_pose_only_frame_with_touch_coast(&self) -> Result<(), PoseRejectReason> {
+        self.can_pose_only_frame_inner(true)
+    }
+
+    fn can_pose_only_frame_inner(&self, allow_touch_coast: bool) -> Result<(), PoseRejectReason> {
         let Some(bridge) = self.paint.present.as_deref() else {
             return Err(PoseRejectReason::NoArmedLayer);
         };
-        if !bridge.can_take_pose_only_frame() {
+        if !self.captured_drawn_rects_unsubscribed() {
+            return Err(PoseRejectReason::UnsupportedSubtree);
+        }
+        let touch_coasting = self.touch_coast_animating();
+        let wheel_easing = !bridge.has_pending_pose_wheel() && self.any_wheel_ease_active();
+        let wheel_pose = if wheel_easing {
+            if !bridge.has_base_stream() || bridge.contents.len() != 1 {
+                return Err(PoseRejectReason::NoArmedLayer);
+            }
+            let Some(armed) = bridge.armed_pose_layer() else {
+                return Err(PoseRejectReason::NoArmedLayer);
+            };
+            self.can_pose_only_wheel_ease(armed)?
+        } else {
+            false
+        };
+        let bridge_ready = bridge.can_take_pose_only_frame();
+        let coast_pose = if allow_touch_coast && touch_coasting && !wheel_pose && !bridge_ready {
+            if !bridge.has_base_stream() || bridge.contents.len() != 1 {
+                return Err(PoseRejectReason::NoArmedLayer);
+            }
+            let Some(armed) = bridge.armed_pose_layer() else {
+                return Err(PoseRejectReason::NoArmedLayer);
+            };
+            self.can_pose_only_touch_coast(armed)?;
+            true
+        } else {
+            false
+        };
+        if touch_coasting && !coast_pose {
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+        }
+        if !bridge_ready && !coast_pose && !wheel_pose {
             return Err(PoseRejectReason::NoArmedLayer);
         }
         if let Some(armed) = bridge.armed_pose_layer() {
             self.verify_armed_virtual_window_live(armed, None)?;
         }
-        if self.pointer.captured()
+        let capture_blocks = if self.touch_pan_active() {
+            self.pointer.has_non_pan_capture()
+        } else {
+            self.pointer.captured()
+        };
+        if capture_blocks
             || self.pointer.drags_open > 0
             || self.has_active_drag_out()
             || self.text_selection().is_some_and(|(_, r)| !r.is_empty())
@@ -338,7 +386,7 @@ impl RuntimeCore {
         {
             return Err(PoseRejectReason::CompositorOrEffectPass);
         }
-        if self.animating && !bridge.is_animating() {
+        if self.animating && !bridge.is_animating() && !coast_pose && !wheel_pose {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         Ok(())
@@ -353,6 +401,35 @@ impl RuntimeCore {
         atlas_epoch: u64,
         binding_epoch: u64,
     ) -> Result<PosePlan, PoseRejectReason> {
+        self.step_retained_pose_only_with_dt(None, target_size_px, atlas_epoch, binding_epoch)
+    }
+
+    pub(super) fn step_retained_pose_only_with_dt(
+        &mut self,
+        explicit_dt_s: Option<f64>,
+        target_size_px: [u32; 2],
+        atlas_epoch: u64,
+        binding_epoch: u64,
+    ) -> Result<PosePlan, PoseRejectReason> {
+        if !self.captured_drawn_rects_unsubscribed() {
+            if let Some(bridge) = self.paint.present.as_deref_mut() {
+                bridge.clear_lazy_pose_arm();
+                let _ =
+                    bridge.invalidate_pose(PoseRejectReason::UnsupportedSubtree, None, Vec2::ZERO);
+            }
+            return Err(PoseRejectReason::UnsupportedSubtree);
+        }
+        let step_wheel = self
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| !b.has_pending_pose_wheel())
+            && self.any_wheel_ease_active();
+        let wheel_step = if step_wheel {
+            self.advance_wheel_ease_for_pose(explicit_dt_s)?
+        } else {
+            None
+        };
         if let Some(armed) = self
             .paint
             .present
@@ -361,6 +438,10 @@ impl RuntimeCore {
             .copied()
             && let Err(reason) = self.verify_armed_virtual_window_live(&armed, None)
         {
+            if let Some(ws) = wheel_step {
+                self.rollback_wheel_ease_pose(ws.rollback, reason, true, true);
+                return Err(reason);
+            }
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 if reason == PoseRejectReason::OutsidePaintedCoverage {
                     bridge.request_same_gesture_rearm();
@@ -386,77 +467,37 @@ impl RuntimeCore {
             binding_epoch,
             &mut self.hit.overlay_hits,
         );
-        let applied_chrome = match &res {
-            Ok(plan) => bridge.apply_pose_chrome_for_frame(plan.encoded_frame_id),
-            Err(_) => None,
+        let (applied_chrome, latched_frame) = match &res {
+            Ok(plan) => (
+                bridge.apply_pose_chrome_for_frame(plan.encoded_frame_id),
+                bridge.latest_frame(),
+            ),
+            Err(_) => (None, None),
         };
         self.paint.present = Some(bridge);
-        if res.is_ok() {
-            if let Some((root_node, chrome, eval, changed)) = applied_chrome {
-                self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, true, changed);
-            }
-            self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
-            self.pointer.hover_dirty = true;
-        }
-        res
-    }
-
-    /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
-    /// wheel or presenter frame fell back to `FrameDecision::Full` at `WindowFrame::gate`.
-    pub(crate) fn record_pose_gate_rejection(
-        &mut self,
-        wheel_only: bool,
-        other_input: bool,
-        runtime_pose: Result<(), PoseRejectReason>,
-        resize_or_moving: bool,
-        comp_or_srgb: bool,
-    ) {
-        let Some(bridge) = self.paint.present.as_deref_mut() else {
-            return;
-        };
-        if !bridge.can_take_pose_only_frame() && !wheel_only {
-            return;
-        }
-        let reason = match runtime_pose {
-            Err(r) if r != PoseRejectReason::NoArmedLayer => r,
-            _ if resize_or_moving => PoseRejectReason::DragOrResizeActive,
-            _ if comp_or_srgb => PoseRejectReason::CompositorOrEffectPass,
-            _ if other_input => PoseRejectReason::UnrelatedDirtyOrCommit,
-            Err(r) => r,
-            Ok(()) => PoseRejectReason::UnrelatedDirtyOrCommit,
-        };
-        bridge.record_pose_rejection(reason);
-    }
-
-    /// Synchronizes presenter scroll tracks for retained layers rooted on real scroll viewports
-    /// whenever a full commit re-captured at a newer `ScrollState` offset (for example right after
-    /// scrolling past painted coverage), avoiding any double-shift on the commit frame.
-    pub(super) fn sync_viewport_scroll_offsets_after_commit(
-        &self,
-        bridge: &mut crate::present::PresentBridge,
-        frame: &mut std::sync::Arc<crate::present::PresentedFrame>,
-        now_s: f64,
-    ) {
-        let mut updates: Vec<(crate::present::RetainedLayerId, Vec2)> = Vec::new();
-        for content in &bridge.contents {
-            if !self.scroll.scrolls.contains_key(&content.root_node) {
-                continue;
-            }
-            if let Some(sample) = frame.layer(content.layer_id) {
-                let delta = Vec2::new(
-                    content.base_scroll_offset.x - sample.scroll_offset.x,
-                    content.base_scroll_offset.y - sample.scroll_offset.y,
-                );
-                if delta.x.abs() > 1e-4 || delta.y.abs() > 1e-4 {
-                    updates.push((content.layer_id, delta));
+        match res {
+            Ok(plan) => {
+                if let Some(ws) = wheel_step
+                    && let Some((id, next_clock)) = ws.deferred_hand
+                {
+                    self.note_hand_scroll_frame(id, next_clock);
                 }
+                if let Some(frame) = latched_frame.as_deref() {
+                    self.sync_captured_drawn_rects_for_frame(frame, Some(&plan));
+                }
+                if let Some((root_node, chrome, eval, changed)) = applied_chrome {
+                    self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, true, changed);
+                }
+                self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
+                self.pointer.hover_dirty = true;
+                Ok(plan)
             }
-        }
-        for (id, delta) in updates {
-            if let Some(updated) =
-                bridge.send_property(PropertyUpdate::ScrollDelta { id, delta }, now_s)
-            {
-                *frame = updated;
+            Err(reason) => {
+                if let Some(ws) = wheel_step {
+                    // `try_begin_pose_frame` already recorded `reason` and transitioned `pose_state`.
+                    self.rollback_wheel_ease_pose(ws.rollback, reason, true, false);
+                }
+                Err(reason)
             }
         }
     }
@@ -533,12 +574,14 @@ impl RuntimeCore {
                         &mut self.paint.layer_masks,
                     );
                     self.paint.keep.cycles.bump_paint();
+                    self.paint.fast.invalidate_upload_prefix();
                     if bridge.shifts.fingerprint() != prev_fp {
                         self.paint.keep.cycles.mark_retained_conflict();
                     }
                     self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
                     let pos = self.pointer.pos;
                     self.paint.present = Some(bridge);
+                    self.sync_captured_drawn_rects_for_frame(&frame, None);
                     if let Some((x, y)) = pos {
                         self.refresh_hover_for_build(x, y);
                     }
@@ -608,11 +651,13 @@ impl RuntimeCore {
                     &mut self.paint.layer_masks,
                 );
                 self.paint.keep.cycles.bump_paint();
+                self.paint.fast.invalidate_upload_prefix();
                 if bridge.shifts.fingerprint() != prev_fp {
                     self.paint.keep.cycles.mark_retained_conflict();
                 }
                 self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
                 self.paint.present = Some(bridge);
+                self.sync_captured_drawn_rects_for_frame(&frame, None);
                 return true;
             }
             if self.tree.built && self.tree.built_matches() {
@@ -628,8 +673,12 @@ impl RuntimeCore {
 
     /// Whether the window has live retained layers and therefore requests platform scanout
     /// confirmation (`false` with zero cost on ordinary windows).
+    #[cfg(any(
+        test,
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
+    ))]
     #[inline]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn wants_present_feedback(&self) -> bool {
         self.paint.has_active_retained_layers()
     }
@@ -655,7 +704,7 @@ impl RuntimeCore {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_busy_retained_layers(&self) -> bool {
-        self.paint.has_busy_retained_layers()
+        self.paint.has_busy_retained_layers() || self.wheel_ease_pose_active()
     }
 
     /// Whether a newer `PresentedFrame` has not yet been composited into `self.instances`.
@@ -668,7 +717,8 @@ impl RuntimeCore {
             .is_some_and(PresentBridge::has_uncomposited_frame)
     }
 
-    /// Whether the lazy presenter still has active spring motion or scroll momentum.
+    /// Whether the lazy presenter still has active spring motion, scroll momentum, or an active
+    /// `PoseOnly` `WheelEase` glide.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn retained_present_animating(&self) -> bool {
@@ -676,6 +726,7 @@ impl RuntimeCore {
             .present
             .as_deref()
             .is_some_and(PresentBridge::is_animating)
+            || self.wheel_ease_pose_active()
     }
 
     /// Next host wake deadline requested by `InlinePresenter`, or `None` when unused/idle.

@@ -108,6 +108,8 @@ pub enum FocusKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FocusRequest<'a> {
+    /// Ancestor key scoping the target, if requested via [`Tx::focus_in`] or [`Tx::focus_when_shown_in`].
+    pub scope: Option<&'a str>,
     /// The element focus moves to.
     pub key: &'a str,
     /// Whether its focus ring shows.
@@ -124,6 +126,8 @@ pub enum KeyedWakeKind {
     At(f64),
     /// [`Tx::wake_after_key`] with the duration relative to [`Tx::clock`].
     After(Duration),
+    /// [`Tx::wake_at_wall_time_key`] / [`Tx::wake_at_unix_key`] with the target wall-clock time.
+    AtWall(crate::time::SystemTime),
     /// [`Tx::cancel_wake`] (or [`Tx::wake_at_key`] with a non-finite deadline).
     Cancel,
 }
@@ -154,6 +158,9 @@ impl<'a> Requested<'a> {
             kind: match w.op {
                 KeyedWakeOp::At(due) => KeyedWakeKind::At(due),
                 KeyedWakeOp::After(duration) => KeyedWakeKind::After(duration),
+                KeyedWakeOp::AtWall(due_ns) => {
+                    KeyedWakeKind::AtWall(crate::clock::unix_ns_to_system_time(due_ns))
+                }
                 KeyedWakeOp::Cancel => KeyedWakeKind::Cancel,
             },
         })
@@ -163,12 +170,27 @@ impl<'a> Requested<'a> {
     /// Cancelled keyed wakes are excluded.
     pub fn next_wake(&self) -> Option<Duration> {
         let clock = self.0.clock;
+        let now_wall_ns = self.0.wall_time_ns.unwrap_or_else(|| {
+            crate::clock::system_time_to_unix_ns(crate::time::system_now())
+        });
+        let wall_delay = |due_ns: i128| {
+            let rem = due_ns.saturating_sub(now_wall_ns);
+            if rem <= 0 {
+                Duration::ZERO
+            } else {
+                let secs = u64::try_from(rem / 1_000_000_000).unwrap_or(31_536_000);
+                let sub_ns = (rem % 1_000_000_000) as u32;
+                Duration::new(secs.min(31_536_000), if secs >= 31_536_000 { 0 } else { sub_ns })
+            }
+        };
+        let wall_unkeyed = cold_slice(self.0, |c| &c.wall_wakes).iter().map(move |&due_ns| wall_delay(due_ns));
         let keyed = cold_slice(self.0, |c| &c.keyed_wakes).iter().filter_map(move |w| match w.op {
             KeyedWakeOp::After(duration) => Some(duration),
             KeyedWakeOp::At(due) => Tx::wake_delay(due, clock),
+            KeyedWakeOp::AtWall(due_ns) => Some(wall_delay(due_ns)),
             KeyedWakeOp::Cancel => None,
         });
-        self.wakes().chain(keyed).min()
+        self.wakes().chain(wall_unkeyed).chain(keyed).min()
     }
 
     /// [`Tx::request_poll`] was called.
@@ -206,7 +228,8 @@ impl<'a> Requested<'a> {
     /// Where focus moves: the last [`Tx::focus`] or [`Tx::focus_when_shown`], else the last
     /// [`Tx::return_focus`] (unless [`Tx::blur`] was called first).
     pub fn focus(&self) -> Option<FocusRequest<'a>> {
-        self.0.cold().and_then(|c| c.focus_to.as_ref()).map(|(key, ring, ask)| FocusRequest {
+        self.0.cold().and_then(|c| c.focus_to.as_ref()).map(|(scope, key, ring, ask)| FocusRequest {
+            scope: scope.as_deref(),
             key: key.as_str(),
             ring: *ring,
             kind: match ask {

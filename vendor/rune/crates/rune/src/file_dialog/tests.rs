@@ -196,15 +196,15 @@ fn a_host_shows_the_dialog_once_and_answers_it_by_id() {
 }
 
 #[test]
-fn an_overlay_refuses_file_dialogs() {
+fn an_overlay_queues_and_resolves_file_dialogs() {
     let mut rt = Runtime::new(Import::default(), import, (200.0, 100.0), Env::new(true, 1.0));
     rt.host.native_overlay = true;
     rt.frame(0.0);
     press(&mut rt);
-    assert!(rt.file_dialog().is_none(), "overlays never leave a dialog pending");
-    assert!(rt.keys_queued(), "hidden_input delivers the refusal without waiting for a show");
+    assert!(rt.file_dialog().is_some(), "overlays leave a requested file dialog pending for their host");
+    rt.resolve_file_dialog(Some(PathBuf::from("/overlay/picked.txt"))).unwrap();
     rt.frame(2.0 / 60.0);
-    assert_eq!(rt.state.answers, [Err("overlays cannot open file dialogs".to_owned())]);
+    assert_eq!(rt.state.answers, [Ok(Some(PathBuf::from("/overlay/picked.txt")))]);
 }
 
 #[test]
@@ -362,9 +362,14 @@ fn concurrent_host_overlay_and_cancel_paths_work_for_open_files() {
     ov.host.native_overlay = true;
     ov.frame(0.0);
     press_multi(&mut ov);
-    assert!(ov.file_dialog().is_none());
+    assert!(ov.file_dialog().is_some());
+    assert!(ov.file_dialog_multiple());
+    ov.resolve_file_dialog_files(Some(vec![PathBuf::from("/overlay/a.csv"), PathBuf::from("/overlay/b.csv")])).unwrap();
     ov.frame(2.0 / 60.0);
-    assert_eq!(ov.state.answers, [Err("overlays cannot open file dialogs".to_owned())]);
+    assert_eq!(
+        ov.state.answers,
+        [Ok(Some(vec![PathBuf::from("/overlay/a.csv"), PathBuf::from("/overlay/b.csv")]))]
+    );
 }
 
 #[test]
@@ -436,6 +441,51 @@ fn filter_label_option_defaults_none_and_serializes_when_set() {
                 { "name": "DXF", "extensions": ["dxf"] }
             ],
             "filterLabel": "Output format:"
+        })
+    );
+}
+
+#[test]
+fn custom_label_and_message_options_default_none_and_serialize_when_set() {
+    let default_opts = FileDialogOptions::default();
+    assert_eq!(default_opts.confirm_label, None);
+    assert_eq!(default_opts.name_field_label, None);
+    assert_eq!(default_opts.message, None);
+
+    let spread_opts = FileDialogOptions { title: "Export".into(), ..Default::default() };
+    assert_eq!(spread_opts.confirm_label, None);
+    assert_eq!(spread_opts.name_field_label, None);
+    assert_eq!(spread_opts.message, None);
+
+    let built = FileDialogOptions::new()
+        .confirm_label("Exporter")
+        .name_field_label("Nom du fichier :")
+        .message("Choisissez un emplacement.");
+    assert_eq!(built.confirm_label.as_deref(), Some("Exporter"));
+    assert_eq!(built.name_field_label.as_deref(), Some("Nom du fichier :"));
+    assert_eq!(built.message.as_deref(), Some("Choisissez un emplacement."));
+
+    fn view(_: &Import, _: &mut Cx<Import>) -> El {
+        el().key("save").size(80.0, 20.0).on_press(|_: &mut Import, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Exporter".into(), ..Default::default() }
+                .confirm_label("Enregistrer")
+                .name_field_label("Nom :")
+                .message("Sélectionnez le dossier de destination.");
+            tx.save_file(options, |_: &mut Import, _, _| {});
+        })
+    }
+    let mut rt = Runtime::new(Import::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press(&mut rt);
+    assert_eq!(
+        rt.file_dialog_json().unwrap(),
+        serde_json::json!({
+            "kind": "save",
+            "title": "Exporter",
+            "filters": [],
+            "confirmLabel": "Enregistrer",
+            "nameFieldLabel": "Nom :",
+            "message": "Sélectionnez le dossier de destination."
         })
     );
 }

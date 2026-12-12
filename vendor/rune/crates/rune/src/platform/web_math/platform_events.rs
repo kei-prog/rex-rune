@@ -97,6 +97,39 @@ pub(crate) fn apply_languages(rt: &mut RuntimeCore, event: &serde_json::Value) -
     rt.set_languages(parse_languages(&event["languages"]))
 }
 
+pub(crate) fn parse_clock_change(event: &serde_json::Value) -> Option<crate::ClockChangeKind> {
+    match event["change"].as_str()? {
+        "time_zone" => Some(crate::ClockChangeKind::TimeZoneChanged),
+        "system_clock" => Some(crate::ClockChangeKind::SystemClockAdjusted),
+        "significant_time" => Some(crate::ClockChangeKind::SignificantTimeChange),
+        _ => None,
+    }
+}
+
+pub(crate) fn apply_clock_change(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    event: &serde_json::Value,
+) -> bool {
+    let Some(kind) = parse_clock_change(event) else {
+        return false;
+    };
+    rt.notify_clock_change_with_driver(app, kind);
+    true
+}
+
+pub(crate) fn parse_hour_cycle(value: &serde_json::Value) -> Option<crate::HourCycle> {
+    value.as_str().and_then(rune_core::hour_cycle::from_intl_hour_cycle)
+}
+
+pub(crate) fn apply_hour_cycle(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+    let Some(cycle) = parse_hour_cycle(&event["hourCycle"]) else { return false };
+    let changed = rt.apply_os_hour_cycle_event(cycle);
+    #[cfg(target_arch = "wasm32")]
+    crate::platform::hour_cycle::store_web_cached(cycle);
+    changed
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FocusChange {
     pub focused: bool,
@@ -196,6 +229,10 @@ pub(crate) fn apply_init(
         VisibilityAction::Hide => (InitAction::CommitHidden, true),
         VisibilityAction::Show => (InitAction::CommitFrame, true),
         VisibilityAction::Redraw => (InitAction::CommitFrame, false),
+        VisibilityAction::NoOp if !shared.is_visible() => {
+            rt.set_live_visible(app, false);
+            (InitAction::CommitHidden, true)
+        }
         VisibilityAction::NoOp => (
             if needs_frame { InitAction::CommitFrame } else { InitAction::NoOp },
             false,

@@ -23,6 +23,8 @@ mod handle_tests;
 mod photos;
 #[cfg(test)]
 mod photos_tests;
+#[cfg(any(target_os = "android", target_os = "ios", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use handle::read_file_range;
 pub use handle::{FileHandle, FileHandleProvider};
 pub use photos::{PhotoFilter, PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation};
 #[cfg(target_arch = "wasm32")]
@@ -39,7 +41,7 @@ pub(crate) use portal::{window_focus, window_hidden};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 use portal::{
     show as native, show_files as native_files, show_outcome as portal_show_outcome,
-    show_save as native_save,
+    show_save as native_save, show_standalone_outcome as portal_show_standalone_outcome,
 };
 
 #[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "macos"), test)))]
@@ -47,7 +49,7 @@ mod macos;
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 use macos::{
     show as native, show_files as native_files, show_outcome as macos_show_outcome,
-    show_save as native_save,
+    show_save as native_save, show_standalone_outcome as macos_show_standalone_outcome,
 };
 
 #[cfg(any(all(feature = "native-file-dialog", target_os = "windows"), all(test, target_os = "windows")))]
@@ -91,6 +93,32 @@ pub struct FileDialogOptions {
     /// empty). Ignored on Windows, Linux (XDG desktop portal), iOS, Android, and web, whose
     /// native pickers supply their own label.
     pub filter_label: Option<String>,
+    /// Optional label for the dialog's primary confirm button (for example `"Open"`, `"Save"`,
+    /// `"Export"`, or `"Choose"`). When `None`, empty, or whitespace-only, the OS keeps its
+    /// localized default button text.
+    ///
+    /// Honored on macOS (`NSSavePanel::setPrompt:` on Open, Save, and Folder dialogs), Windows
+    /// (`IFileDialog::SetOkButtonLabel` on Open, Save, and Folder dialogs), and Linux's XDG
+    /// desktop portal (`accept_label` on `OpenFile` and `SaveFile`). Ignored on iOS, Android,
+    /// and web.
+    ///
+    /// Native dialogs still render OS-owned chrome without a cross-platform setter (such as the
+    /// Cancel button, sidebar locations, and file-list column headers) in the OS language.
+    pub confirm_label: Option<String>,
+    /// Optional label displayed beside the file-name input field (for example `"Save As:"` or
+    /// `"File name:"`). When `None`, empty, or whitespace-only, the OS keeps its localized
+    /// default label.
+    ///
+    /// Honored on macOS Save dialogs (`NSSavePanel::setNameFieldLabel:`; ignored on Open and
+    /// Folder dialogs, where AppKit does not display a name field) and Windows
+    /// (`IFileDialog::SetFileNameLabel`). Ignored on Linux (XDG desktop portal), iOS, Android,
+    /// and web.
+    pub name_field_label: Option<String>,
+    /// Optional message line shown inside macOS `NSSavePanel` / `NSOpenPanel` dialogs
+    /// (`setMessage:`). When `None`, empty, or whitespace-only, no message line is set. Ignored
+    /// on Windows, Linux (XDG desktop portal), iOS, Android, and web, whose native pickers do not
+    /// expose a separate message slot.
+    pub message: Option<String>,
 }
 impl Default for FileDialogOptions {
     fn default() -> Self {
@@ -102,6 +130,9 @@ impl Default for FileDialogOptions {
             add_to_recent: true,
             allow_directories: false,
             filter_label: None,
+            confirm_label: None,
+            name_field_label: None,
+            message: None,
         }
     }
 }
@@ -140,6 +171,34 @@ impl FileDialogOptions {
     /// its own format label.
     pub fn filter_label(mut self, label: impl Into<String>) -> Self {
         self.filter_label = Some(label.into());
+        self
+    }
+    /// Sets the label for the dialog's primary confirm button (for example `"Export"` or
+    /// `"Choose"`). When unset, empty, or whitespace-only, the OS keeps its localized default.
+    ///
+    /// Honored on macOS (`NSSavePanel::setPrompt:`), Windows (`IFileDialog::SetOkButtonLabel`),
+    /// and Linux's XDG desktop portal (`accept_label`). Ignored on iOS, Android, and web.
+    /// OS-owned chrome without a platform setter (such as the Cancel button and sidebar locations)
+    /// remains in the OS language.
+    pub fn confirm_label(mut self, label: impl Into<String>) -> Self {
+        self.confirm_label = Some(label.into());
+        self
+    }
+    /// Sets the label displayed beside the file-name input field (for example `"Export as:"`).
+    /// When unset, empty, or whitespace-only, the OS keeps its localized default.
+    ///
+    /// Honored on macOS Save dialogs (`NSSavePanel::setNameFieldLabel:`) and Windows
+    /// (`IFileDialog::SetFileNameLabel`). Ignored on macOS Open / Folder dialogs and on Linux
+    /// (XDG desktop portal), iOS, Android, and web.
+    pub fn name_field_label(mut self, label: impl Into<String>) -> Self {
+        self.name_field_label = Some(label.into());
+        self
+    }
+    /// Sets an optional message line shown inside macOS file dialogs (`NSSavePanel::setMessage:`).
+    /// When unset, empty, or whitespace-only, no message is set. Ignored on Windows, Linux
+    /// (XDG desktop portal), iOS, Android, and web.
+    pub fn message(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into());
         self
     }
 }
@@ -610,6 +669,9 @@ impl Pending {
         if !o.add_to_recent { v["addToRecent"] = false.into(); }
         if o.allow_directories { v["allowDirectories"] = true.into(); }
         if let Some(label) = &o.filter_label { v["filterLabel"] = label.clone().into(); }
+        if let Some(label) = &o.confirm_label { v["confirmLabel"] = label.clone().into(); }
+        if let Some(label) = &o.name_field_label { v["nameFieldLabel"] = label.clone().into(); }
+        if let Some(msg) = &o.message { v["message"] = msg.clone().into(); }
         v
     }
 }

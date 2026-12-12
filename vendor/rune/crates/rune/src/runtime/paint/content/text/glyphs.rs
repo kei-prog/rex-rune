@@ -93,8 +93,15 @@ impl RuntimeCore {
                 _ => None,
             };
             let shared = piece.shared.or(laid.single());
-            let still = scale_motion == ScaleMotion::Still
-                && glide == [0.0; 2]
+            let glide_key = if glide[0].to_bits() == 0 && glide[1].to_bits() == 0 {
+                Some(quads::GlideKey::REST)
+            } else if !direct {
+                quads::quantize_glide(glide)
+            } else {
+                None
+            };
+            let cache_eligible = scale_motion == ScaleMotion::Still
+                && glide_key.is_some()
                 && !bytes
                 && !place_masks
                 && !has_fx
@@ -103,7 +110,7 @@ impl RuntimeCore {
             let max_em_px = if self.text.atlas.lcd { 128.0 } else { 384.0 };
             let layout_id = if run_advance.is_none() {
                 shared
-                    .filter(|_| still && !direct && !secret)
+                    .filter(|_| cache_eligible && !direct && !secret)
                     .and_then(|l| self.text.layout_id(l))
             } else {
                 None
@@ -125,14 +132,15 @@ impl RuntimeCore {
                 && piece_bytes <= WHOLE_PIECE_MAX_BYTES;
             let emit_lines = if whole_piece { piece_lines } else { vis_lines };
             let mut quads = None;
-            if let Some(layout_id) = layout_id {
+            if let (Some(layout_id), Some(glide_key)) = (layout_id, glide_key) {
                 use std::hash::{Hash, Hasher};
-                // Relies on every `set_glide` caller resetting glide to `[0.0; 2]` on exit (`still` requires zero glide).
+                // Relies on every `set_glide` caller resetting glide to `[0.0; 2]` on exit;
+                // quantized atlas glides key by `glide_key.phase` and track `glide_key.carry`.
                 let emit_key = self.text.emit_key();
                 let missed_before = self.text.atlas.missed();
                 let band_key = (emit_lines.start, emit_lines.end);
                 let mut h = rune_motion::Fx::default();
-                (band_key, [tk, raster, s].map(f32::to_bits)).hash(&mut h);
+                (band_key, glide_key.phase, [tk, raster, s].map(f32::to_bits)).hash(&mut h);
                 (premul(color, o, srgb).map(f32::to_bits), color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), srgb, emit_key).hash(&mut h);
                 tabular.map_or(0u64, crate::text::TabularGlyphs::value_id).hash(&mut h);
                 let map_elide = |start: u32, end: u32| match n.elided {
@@ -164,7 +172,7 @@ impl RuntimeCore {
                 let instances = &mut self.instances;
                 let paint = &mut self.paint;
                 let (text_quads, keep, pages_scratch) = (&mut paint.text_quads, &mut paint.keep, &mut paint.pages_scratch);
-                match text_quads.get(n.id, piece.index, layout_id, key, origin, clip, tk, raster) {
+                match text_quads.get_glided(n.id, piece.index, glide_key, layout_id, key, origin, clip, tk, raster) {
                     Some(d) => {
                         *glyph_count += d.emit_into(instances, &mut keep.cycles, clip, packed_fade);
                         d.pages.iter().for_each(|&(page, texels)| text_sys.touch_quad(page, texels));
@@ -175,7 +183,7 @@ impl RuntimeCore {
                         continue;
                     }
                     None => {
-                        let margin = (2.0 * em * s + 4.0).max(16.0);
+                        let margin = (2.0 * em * s + 5.0).max(16.0);
                         let ltr_unindented = spec.cold.text_indent >= 0.0
                             && !spec.cold.has_negative_line_layout()
                             && !layout.is_rtl()
@@ -183,7 +191,7 @@ impl RuntimeCore {
                         let quarter_pens = quads::quarter_pens_mode(text_sys);
                         let (lead, min_half_dist, dyadic_pens) =
                             quads::band_pen_metrics(layout, band_key, origin, tk, raster, quarter_pens);
-                        quads = Some(((n.id, piece.index), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, missed_before), instances.len()));
+                        quads = Some(((n.id, piece.index, glide_key), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, missed_before), instances.len()));
                         pages_scratch.clear();
                     }
                 }
@@ -305,7 +313,9 @@ impl RuntimeCore {
                 gradient::LinearSampler::new(grad, grad_box, srgb)
             });
             let base = premul(color, o, srgb);
-            let cacheable = quads.is_some() && !has_grad && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
+            let all_alpha_atlas = !has_grad
+                && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
+            let cacheable = quads.is_some() && all_alpha_atlas;
             let mut any_culled = false;
             let mut cull = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
@@ -328,9 +338,7 @@ impl RuntimeCore {
                     spans.get(idx).and_then(|sp| sp.color)
                 }
             };
-            let plain_alpha_glyphs = !lands
-                && !has_grad
-                && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
+            let plain_alpha_glyphs = !lands && all_alpha_atlas;
             let counter_cull = if plain_alpha_glyphs {
                 self.paint
                     .keep
@@ -342,6 +350,8 @@ impl RuntimeCore {
             };
             let cull_clip = counter_cull.unwrap_or(clip);
             let outer_culled = counter_cull.is_some();
+            let base_exp = if cacheable { self.text.coverage_exponent(base) } else { 1.0 };
+            let mut cached_ink: (u32, [f32; 4], f32) = (0, base, base_exp);
             for q in if lands { &[][..] } else { &self.paint.glyph_scratch[..] } {
                 let [x0, y0] = if zoom == 1.0 && origin == r_origin { [q.rect[0], q.rect[1]] } else {
                     std::array::from_fn(|k| origin[k] + (q.rect[k] - r_origin[k]) * zoom)
@@ -350,12 +360,22 @@ impl RuntimeCore {
                 let out = y0 > cull_clip[3] || y1 < cull_clip[1] || x0 > cull_clip[2] || x1 < cull_clip[0];
                 self.paint.keep.cycles.glyph_with([x0, y0, x1, y1], !out, outer_culled);
                 if cacheable {
-                    let mut f = base;
-                    if let Some(c) = span_color(q.ink) {
-                        f = premul(c, o, srgb);
-                    }
+                    let (f, exp) = if q.ink == cached_ink.0 {
+                        (cached_ink.1, cached_ink.2)
+                    } else if q.ink == 0 {
+                        cached_ink = (0, base, base_exp);
+                        (base, base_exp)
+                    } else if let Some(c) = span_color(q.ink) {
+                        let f = premul(c, o, srgb);
+                        let exp = self.text.coverage_exponent(f);
+                        cached_ink = (q.ink, f, exp);
+                        (f, exp)
+                    } else {
+                        cached_ink = (q.ink, base, base_exp);
+                        (base, base_exp)
+                    };
                     let mut g = blend::glyph(q, f, clip, fade);
-                    g.params[3] = self.text.coverage_exponent(f);
+                    g.params[3] = exp;
                     let g = zoom_glyph(g, origin, r_origin, zoom);
                     cull = [cull[0].min(x1), cull[1].min(y1), cull[2].max(x0), cull[3].max(y0)];
                     bounds = [bounds[0].min(x0), bounds[1].min(y0), bounds[2].max(x1), bounds[3].max(y1)];
@@ -436,7 +456,7 @@ impl RuntimeCore {
                     .map(|g| zoom_glyph(g, origin, r_origin, zoom)));
                 *glyph_count += 1;
             }
-            if let Some(((node, piece_index), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, missed_before), start)) = quads {
+            if let Some(((node, piece_index, glide_key), layout_id, (key, margin, lead, min_half_dist, dyadic_pens, ltr_unindented, em, emit_key, missed_before), start)) = quads {
                 if cacheable {
                     let complete = self.text.atlas.page_count() < 8
                         && self.text.atlas.missed() == missed_before
@@ -447,7 +467,7 @@ impl RuntimeCore {
                     }
                     let meta = quads::QuadMeta { key, origin, cull, bounds, margin, lead, min_half_dist, dyadic_pens, ltr_unindented };
                     let src = if any_culled { &self.paint.quad_inst_scratch[..] } else { &self.instances[start..] };
-                    self.paint.text_quads.insert(node, piece_index, layout_id, meta, complete, src, &self.paint.pages_scratch);
+                    self.paint.text_quads.insert_glided(node, piece_index, glide_key, layout_id, meta, complete, src, &self.paint.pages_scratch);
                 } else {
                     if whole_piece {
                         self.paint.text_quads.mark_whole_uncacheable(layout_id);

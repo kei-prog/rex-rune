@@ -288,6 +288,11 @@ impl timer_wake::FrameState {
                         |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
                         |_, _| false,
                     ),
+                    Property::RotateX => apply(
+                        scene, node.id, P_ROTATE_X, enter, leave,
+                        |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
+                        |_, _| false,
+                    ),
                     Property::Offset => apply(
                         scene, node.id, prop::OFFSET, enter, leave,
                         |b| { let [x, y] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(x, y) }, op,
@@ -302,6 +307,16 @@ impl timer_wake::FrameState {
                         scene, node.id, P_ICON_PROGRESS, enter, leave,
                         |b| f32::decode(b).clamp(0.0, 1.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
+                    ),
+                    Property::ConicAngle => apply(
+                        scene, node.id, P_CONIC_ANGLE, enter, leave,
+                        |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
+                        |_, _| false,
+                    ),
+                    Property::DashPhase => apply(
+                        scene, node.id, P_DASH_PHASE, enter, leave,
+                        |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
+                        |_, _| false,
                     ),
                     Property::Fill | Property::TextColor | Property::Border | Property::Shadow | Property::GradientTop | Property::GradientBottom => {
                         let bits = match op {

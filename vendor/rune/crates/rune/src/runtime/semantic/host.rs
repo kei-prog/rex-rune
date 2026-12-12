@@ -98,6 +98,13 @@ impl<'a> SemanticHost<'a> {
             .set_system_text_scale(crate::platform::text_scale::current());
         self.core
             .set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+        self.core
+            .sync_os_hour_cycle(crate::platform::hour_cycle::current());
+        self.core.set_bold_text(crate::platform::preferences::bold_text());
+        self.core.set_button_shapes(crate::platform::preferences::button_shapes());
+        self.core
+            .set_differentiate_without_color(crate::platform::preferences::differentiate_without_color());
+        self.core.set_invert_colors(crate::platform::preferences::invert_colors());
         !was_dirty && self.core.commit.dirty
     }
 
@@ -164,8 +171,13 @@ impl<'a> SemanticHost<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn set_link_focus(&mut self, link: usize) {
-        self.core.set_link_focus(link);
+    pub(crate) fn set_focus_link(
+        &mut self,
+        app: &mut dyn AppDriver,
+        path: String,
+        link: usize,
+    ) {
+        self.core.set_focus_link(app, path, link);
     }
 
     #[inline(always)]

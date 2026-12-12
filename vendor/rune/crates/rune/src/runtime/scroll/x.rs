@@ -366,18 +366,33 @@ impl RuntimeCore {
             }
         }
         let across = self.wheel_x_target(ev.x, ev.y, dx, dy, start);
-        if precise
-            && dx.abs() > dy.abs()
-            && across.is_none()
-            && let Some(edge) = self.scroll_at_axis_from(ev.x, ev.y, true, start)
-        {
-            if rubber_band && self.scroll_at_axis_from(ev.x, ev.y, false, start).is_none() {
-                return Some((self.scroll.wheel_lock.repick(gesture, Some(edge)), dx, dy));
+        if dx.abs() > dy.abs() && across.is_none() {
+            if let Some(edge) = self.scroll_at_axis_from(ev.x, ev.y, true, start) {
+                let behavior = self.viewport_overscroll(edge, true);
+                if precise {
+                    if rubber_band
+                        && behavior.allows_rubber_band()
+                        && (self.scroll_at_axis_from(ev.x, ev.y, false, start).is_none()
+                            || behavior.stops_chaining())
+                    {
+                        return Some((self.scroll.wheel_lock.repick(gesture, Some(edge)), dx, dy));
+                    }
+                    self.scroll
+                        .wheel_lock
+                        .set_owner(gesture, WheelOwner::default());
+                    return None;
+                }
+                if behavior.stops_chaining() {
+                    return None;
+                }
+            } else if self.scroll_chain_contained(ev.x, ev.y, true, start) {
+                if precise {
+                    self.scroll
+                        .wheel_lock
+                        .set_owner(gesture, WheelOwner::default());
+                }
+                return None;
             }
-            self.scroll
-                .wheel_lock
-                .set_owner(gesture, WheelOwner::default());
-            return None;
         }
         Some((self.scroll.wheel_lock.repick(gesture, across), dx, dy))
     }
@@ -503,24 +518,35 @@ impl RuntimeCore {
                 log_event!(self, "wheel-x-notch {dx:.1}");
                 self.scroll_cancels_press(id);
             }
+            if self.paint.has_active_retained_layers() {
+                self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::UnsupportedSubtree);
+            }
             return;
         }
         let delta = st.x.toward(f64::from(dx));
         st.x.offset = (st.x.offset + delta).clamp(0.0, st.x.max);
-        st.x.motion = XMotion::Rest;
-        st.moved();
         let moved = st.x.offset != before;
+        let interrupted_motion = !matches!(st.x.motion, XMotion::Rest);
+        if moved || interrupted_motion {
+            st.x.motion = XMotion::Rest;
+        }
         if moved {
+            st.moved();
             st.note_source(if momentum {
                 crate::ScrollSource::Momentum
             } else {
                 crate::ScrollSource::Direct
             });
+            if track_hand {
+                self.note_hand_scroll_step(id, now);
+            }
         }
-        if moved && track_hand {
-            self.note_hand_scroll_step(id, now);
+        if moved || interrupted_motion {
+            self.note_wheel_direct_snap(id, true, before, delta, phased);
         }
-        self.note_wheel_direct_snap(id, true, before, delta, phased);
+        if moved && notch {
+            self.paint.pixel_snap.snap_rigid_x(id);
+        }
         self.wheel_input_begins();
         let new_offset = self
             .scroll

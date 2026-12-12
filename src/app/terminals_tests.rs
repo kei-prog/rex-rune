@@ -445,10 +445,22 @@ fn by_state_draw() {
             }))
             .unwrap(),
         );
-        m.programs.insert(id.into(), program.into());
+        let unopened = scene.contains("unopened") && host != 0;
+        if unopened {
+            m.selected = None;
+            m.background_views.insert("s".into());
+            let window = &mut m.views.get_mut("s").unwrap().windows[0];
+            window.label = Some("Shell".into());
+            if id == "tests" {
+                window.layers[0].blocks[0].label = Some("DB checks".into());
+            }
+        } else {
+            m.programs.insert(id.into(), program.into());
+        }
         if state != Idle {
             let record = StatusRecord {
                 state,
+                app: (unopened && id != "backup").then(|| program.into()),
                 msg: Some(message.into()),
                 age: Some(Age {
                     observed: now,
@@ -587,27 +599,145 @@ fn muted_is_silent_only_on_its_own_machine_and_offline_rows_leave() {
     assert_eq!(ws.terminals_by_state(now).len(), 6);
 }
 
+fn build_name(ws: &Workspace) -> String {
+    ws.terminals_by_state(Instant::now())
+        .into_iter()
+        .find(|t| t.tab.host == 0 && t.tab.id == "build")
+        .unwrap()
+        .name
+}
+
 #[test]
-fn cached_titles_and_explicit_labels_win_over_the_session_fallback() {
+fn cached_names_keep_the_location_until_a_title_or_tab_label_wins() {
     let (mut ws, rx) = fixture();
     let model = &mut ws.hosts[0].model;
     model.background_views.insert("other".into());
-    model.views.get_mut("other").unwrap().windows[0].label = Some("Shell".into());
-    let name = |ws: &Workspace| {
-        ws.terminals_by_state(Instant::now())
-            .into_iter()
-            .find(|t| t.tab.host == 0 && t.tab.id == "build")
-            .unwrap()
-            .name
-    };
-    assert_eq!(name(&ws), "other-label tab 1");
+    let window = &mut model.views.get_mut("other").unwrap().windows[0];
+    window.label = Some("Shell".into());
+    let pane = &mut window.layers[0].blocks[0];
+    pane.creator_name = Some(rex_rune::connection::activity::TERMINAL.into());
+    pane.flavor = Some("com.superlogical.terminal.shell".into());
+    pane.label = Some("shell".into());
+    assert_eq!(build_name(&ws), "cargo · other-label tab 1");
+    assert_eq!(ws.terminal_entries("cargo")[0].label, build_name(&ws));
+    assert_eq!(
+        ws.terminal_entries("other-label tab 1")[0].label,
+        build_name(&ws)
+    );
+    ws.settings.notifications.show_in_tabs = false;
+    assert_eq!(build_name(&ws), "other-label tab 1");
+    assert!(ws.terminal_entries("cargo").is_empty());
+    ws.settings.notifications.show_in_tabs = true;
+    ws.hosts[0].model.views.get_mut("other").unwrap().windows[0].layers[0].blocks[0].label =
+        Some("DB checks".into());
+    assert_eq!(build_name(&ws), "DB checks · other-label tab 1");
     ws.hosts[0]
         .model
         .titles
         .insert("build".into(), ("Compiler".into(), None));
-    assert_eq!(name(&ws), "Compiler");
+    assert_eq!(build_name(&ws), "Compiler");
     ws.hosts[0].model.views.get_mut("other").unwrap().windows[0].label = Some("Release".into());
-    assert_eq!(name(&ws), "Release");
+    assert_eq!(build_name(&ws), "Release");
+    assert!(rx.iter().all(|r| r.is_empty()));
+}
+
+#[test]
+fn pane_hints_share_focus_fallback_and_skip_empty_sanitized_names() {
+    let (mut ws, _rx) = fixture();
+    for label in ["", " \t ", "\u{202e}\u{7}"] {
+        let w = &mut ws.hosts[0].model.views.get_mut("other").unwrap().windows[0];
+        w.label = None;
+        w.layers[0].blocks[0].label = Some(label.into());
+        assert_eq!(build_name(&ws), "cargo · other-label tab 1");
+    }
+    for focus in [None, Some("vanished".into())] {
+        let w = &mut ws.hosts[0].model.views.get_mut("other").unwrap().windows[0];
+        w.focused_block_id = focus;
+        w.layers[0].blocks[0].label = Some(format!(" \u{202e}{}\u{7} ", "界".repeat(49)));
+        assert_eq!(
+            build_name(&ws),
+            format!("{} · other-label tab 1", "界".repeat(48))
+        );
+    }
+}
+
+#[test]
+fn a_split_does_not_credit_a_working_app_for_another_panes_progress_or_bell() {
+    let (mut ws, rx) = fixture();
+    let w = &mut ws.hosts[0].model.views.get_mut("other").unwrap().windows[0];
+    w.label = None;
+    w.layers[0].blocks.push(
+        serde_json::from_value(serde_json::json!({
+            "block_id":"review"
+        }))
+        .unwrap(),
+    );
+    assert_eq!(build_name(&ws), "cargo · other-label tab 1");
+    for (progress, expected) in [
+        (TerminalProgress::Error(None), Section::NeedsYou),
+        (TerminalProgress::Paused(Some(32)), Section::Paused),
+    ] {
+        ws.hosts[0].model.progress.insert("review".into(), progress);
+        assert_eq!(section(&ws, Instant::now()), expected);
+        assert_eq!(build_name(&ws), "other-label tab 1");
+    }
+    ws.hosts[0].model.progress.clear();
+    ws.unseen_bells.insert((ws.hosts[0].id, "build".into()));
+    assert_eq!(section(&ws, Instant::now()), Section::NeedsYou);
+    assert_eq!(build_name(&ws), "other-label tab 1");
+    // A blocked report takes priority even over the bell.
+    ws.hosts[0]
+        .model
+        .activity
+        .get_mut("build")
+        .unwrap()
+        .get_mut("")
+        .unwrap()
+        .state = ProgramState::Blocked;
+    assert_eq!(build_name(&ws), "cargo · other-label tab 1");
+    assert!(rx.iter().all(|r| r.is_empty()));
+}
+
+#[test]
+fn a_split_names_the_reporter_without_promoting_messages_or_muted_activity() {
+    let (mut ws, rx) = fixture();
+    let m = &mut ws.hosts[0].model;
+    let w = &mut m.views.get_mut("other").unwrap().windows[0];
+    w.label = None;
+    w.layers[0].blocks.push(
+        serde_json::from_value(serde_json::json!({
+            "block_id":"review", "label":"Unfocused"
+        }))
+        .unwrap(),
+    );
+    let done = ws.unseen_done.clone();
+    for (app, expected) in [
+        (None, "other-label tab 1"),
+        (Some("/private/path"), "other-label tab 1"),
+        (Some("private\\path"), "other-label tab 1"),
+        (Some("Shell"), "other-label tab 1"),
+        (Some("  sH\u{202e}eLl\t"), "other-label tab 1"),
+        (Some("\u{7}\u{202e}"), "other-label tab 1"),
+        (Some("  co\u{202e}de\u{7}x "), "codex · other-label tab 1"),
+        (Some("codex"), "codex · other-label tab 1"),
+    ] {
+        let status = StatusRecord {
+            state: ProgramState::Blocked,
+            app: app.map(str::to_owned),
+            msg: Some("Private details".into()),
+            ..Default::default()
+        };
+        ws.hosts[0]
+            .model
+            .activity
+            .insert("review".into(), [(String::new(), status)].into());
+        assert_eq!(build_name(&ws), expected);
+    }
+    assert_eq!(ws.unseen_done, done);
+    let target = ws.tab_target(0, "other", "build").unwrap();
+    ws.set_tab_muted(&target, true);
+    assert_eq!(build_name(&ws), "other-label tab 1");
+    assert!(ws.terminal_entries("codex").is_empty());
     assert!(rx.iter().all(|r| r.is_empty()));
 }
 

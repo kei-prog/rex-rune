@@ -78,11 +78,15 @@ mod abi_tests;
 #[cfg(test)]
 mod backdrop_tests;
 #[cfg(test)]
+mod draw_rect_fast_tests;
+#[cfg(test)]
 mod draw_tests;
 #[cfg(test)]
 mod draw_triangle_pinned_tests;
 #[cfg(test)]
 mod external_gpu_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod block_image_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_p3_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -91,6 +95,10 @@ mod image_plain_view_tests;
 mod image_scaled_tests;
 #[cfg(test)]
 mod image_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
+mod image_residency_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_upload_offthread_tests;
 #[cfg(all(test, feature = "media"))]
 #[path = "render/native_surface_tests.rs"]
 mod native_surface;
@@ -148,6 +156,8 @@ pub use rune_render::CLIP_WGSL;
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
 pub use rune_render::DXBC_PINNED_KINDS;
+#[doc(hidden)]
+pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
 pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use rune_render::EffectBackdropHook;
 pub use rune_render::EffectHook;
@@ -171,7 +181,7 @@ pub(crate) use rune_render::backdrop_blur_visible;
 pub use rune_render::builtin_wgsl_hash;
 pub(crate) use rune_render::corner_extent;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use rune_render::damage_restore_via_copy;
+pub(crate) use rune_render::{CopyRingTarget, ScrollBlit, damage_restore_via_copy, scroll_blit_fits};
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
 pub(crate) use rune_render::PaintSurfaceDraw;
@@ -193,9 +203,13 @@ pub use rune_render::precompiled_misses;
 pub(crate) use rune_render::report_pinned;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
+pub use rune_render::draw::compact_glyph::glyph_compact_abi_hash;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::blur_atlas::blur_atlas_abi_hash;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
 pub use rune_render::uber_shader_identity;
-#[cfg(target_os = "android")]
-pub(crate) use rune_render::validate_vulkan_cache_dir;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 #[allow(unused_imports)]
 pub(crate) use rune_render::vulkan_shader_fingerprint;

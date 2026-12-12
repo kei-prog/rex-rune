@@ -18,8 +18,20 @@
 
 #[cfg(all(target_os = "ios", feature = "accessibility"))]
 mod accessibility;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) mod chrome;
+#[cfg(test)]
+mod chrome_tests;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) mod context_menu;
+#[cfg(test)]
+mod context_menu_tests;
 #[cfg(target_os = "ios")]
 mod display_link;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod drag_drop;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod drag_drop_tests;
 #[cfg(target_os = "ios")]
 mod driver;
 pub(crate) mod edit_actions;
@@ -42,6 +54,9 @@ mod files;
 mod host;
 #[cfg(test)]
 mod host_tests;
+pub(crate) mod hover;
+#[cfg(test)]
+mod hover_tests;
 pub(crate) mod insets;
 #[cfg(test)]
 mod insets_tests;
@@ -51,6 +66,9 @@ mod keyboard_tests;
 pub(crate) mod keys;
 #[cfg(test)]
 mod keys_tests;
+pub(crate) mod large_content;
+#[cfg(test)]
+mod large_content_tests;
 pub(crate) mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
@@ -60,7 +78,7 @@ mod links_tests;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
-pub(crate) mod pacing;
+pub mod pacing;
 #[cfg(test)]
 mod pacing_tests;
 #[cfg(target_os = "ios")]

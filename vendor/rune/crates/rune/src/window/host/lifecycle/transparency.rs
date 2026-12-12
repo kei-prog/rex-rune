@@ -507,10 +507,12 @@ impl Host {
             self.rest_step(RestEvent::Unseen);
             self.recover_wake.disconnect();
             self.life.hide(crate::platform::reopen::stamp);
+            self.shared.set_visible(false);
             self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
             self.land_frame();
             self.land_opacity();
         }
+        self.native_handle.clear_minimized_state();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             if let Some(w) = &self.win {
@@ -562,7 +564,10 @@ impl Host {
         }
         self.reset_frame_presented();
         #[cfg(target_os = "windows")]
-        self.menus.detach_window();
+        {
+            self.menus.detach_window();
+            self.app.rt_mut().set_has_native_menubar(false);
+        }
         self.win = None;
         #[cfg(target_os = "macos")]
         self.app.rt_mut().paint.set_native_materials(false);

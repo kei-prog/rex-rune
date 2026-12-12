@@ -254,6 +254,11 @@ impl<S: 'static> SharedRuntime<S> {
         &self.core
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn has_on_back_gesture(&self) -> bool {
+        self.hooks.as_ref().is_some_and(|h| h.on_back_gesture.is_some())
+    }
+
     /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
     #[inline(always)]
     pub(crate) fn core_mut(&mut self) -> &mut RuntimeCore {
@@ -328,6 +333,7 @@ impl<S: 'static> SharedRuntime<S> {
     fn run_turn_scope_hook(&mut self, scope: crate::app::TurnScope<S>, key: Option<&str>, enter: bool) {
         let invoke = |state: &mut S| if enter { scope.enter(state, key) } else { scope.leave(state, key) };
         if self.core.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.core.panic_location_capture_enabled());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke(&mut self.shared.borrow_mut())));
             if let Err(payload) = res {
                 let mut payload = Some(payload);
@@ -405,6 +411,7 @@ impl<S: 'static> SharedRuntime<S> {
             };
             let (mut one, stall) = core.begin_update(&app);
             if core.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
                     Ok(changed) => core.finish_update(&mut app, stall, one, changed, ordered),
                     Err(payload) => {
@@ -508,6 +515,7 @@ pub(crate) fn shared_window_parts<S: 'static>(
     core.set_max_native_materials(defaults.max_native_materials);
     core.set_reveal_fps(defaults.reveal_fps);
     core.commit.panic.set_enabled(defaults.recover_panics);
+    core.commit.panic.set_capture_location(defaults.capture_panic_location);
 
     let mut hooks = RuntimeHooks::new(spec.view);
     hooks.on_key_capture = spec.on_key_capture;
@@ -516,12 +524,16 @@ pub(crate) fn shared_window_parts<S: 'static>(
     hooks.on_focus = spec.on_focus;
     hooks.on_mods = spec.on_mods;
     hooks.on_visibility = spec.on_visibility;
+    hooks.on_network_change = spec.on_network_change;
+    core.host.has_on_network_change = spec.on_network_change.is_some();
+    hooks.on_clock_change = spec.on_clock_change;
     hooks.on_frame_landed = spec.on_frame_landed.as_ref().map(|f| {
         let f = std::sync::Arc::clone(f);
         std::rc::Rc::new(move |s: &mut S, landed: crate::FrameLanded, tx: &mut Tx| f(s, landed, tx)) as crate::app::OnFrameLanded<S>
     });
     core.host.has_on_frame_landed = hooks.on_frame_landed.is_some();
     hooks.on_ime = spec.on_ime;
+    hooks.on_back_gesture = spec.on_back_gesture;
     hooks.turn_scope = turn_scope;
 
     (core, hooks)

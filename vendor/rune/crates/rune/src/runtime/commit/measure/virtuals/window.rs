@@ -94,7 +94,8 @@ impl Measurement<'_> {
             v.pad_left = padding_opt(el_pad.left);
             v.pad_right = padding_opt(el_pad.right);
         }
-        let target_grid_cols = if let Some(gs) = grid_spec {
+        let prev_full_row_w = v.grid_full_row_width();
+        let (target_grid_cols, target_full_rows) = if let Some(gs) = grid_spec {
             let (col_gap, row_gap) = crate::el::virtual_list::grid_gaps(&el.style);
             v.set_gap(row_gap);
             v.grid_cell_w = gs.cell_w;
@@ -111,11 +112,14 @@ impl Measurement<'_> {
             } else {
                 self.viewport.0
             };
+            v.grid_avail_w = avail_w;
             let cols = gs.cols_for_width(avail_w, v.pad_left, v.pad_right, col_gap);
+            let full_rows = el.cold.virtual_grid_full_rows.clone();
             if v.keys.is_empty() {
                 v.grid_cols = cols;
+                v.grid_full_rows = full_rows.clone();
             }
-            cols
+            (cols, full_rows)
         } else {
             v.set_gap(if horizontal {
                 crate::el::virtual_list::gap_x(&el.style)
@@ -126,10 +130,12 @@ impl Measurement<'_> {
             v.grid_col_gap = 0.0;
             v.grid_fixed_cols = None;
             v.grid_measured_width = None;
+            v.grid_avail_w = 0.0;
             if v.keys.is_empty() {
                 v.grid_cols = 0;
+                v.grid_full_rows = None;
             }
-            0
+            (0, None)
         };
         v.nested = nested;
         let next_sole = has_scroll && scroll_ctx.sole_child && el.cold.scroll.is_none();
@@ -139,6 +145,7 @@ impl Measurement<'_> {
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
         let sticky_changed = v.set_sticky_headers(el.cold.virtual_sticky_headers.clone());
+        v.set_visible_inset(el.cold.virtual_visible_inset);
         // The viewport's own pin moves its offset; the list windows where that leaves it.
         let held = pinned;
         let (list_offset, pinned) = v.locate(offset, held);
@@ -150,6 +157,7 @@ impl Measurement<'_> {
         }
         v.indexed = source.is_some();
         v.set_pos = el.cold.virtual_row_set_pos.clone();
+        v.row_labels = el.cold.virtual_row_labels.clone();
         v.eager_set_items = (source.is_none() && v.set_pos.is_none())
             .then(|| crate::el::virtual_rows::EagerSetItems::from_children(&el.children));
         #[cfg(debug_assertions)]
@@ -227,7 +235,9 @@ impl Measurement<'_> {
         };
         // Apply the new estimate, known heights and grid column count after finding the anchor
         // against the previous layout, so `anchor_delta` compensates the scroll offset for reflow.
-        let grid_cols_changed = v.set_grid_cols(target_grid_cols);
+        let grid_cols_changed = v.set_grid_layout(target_grid_cols, target_full_rows)
+            || crate::el::virtual_list::norm_f32_bits(v.grid_full_row_width())
+                != crate::el::virtual_list::norm_f32_bits(prev_full_row_w);
         v.set_estimate(estimate);
         let committed_cross = list.map(|li| if horizontal { self.nodes[li].local.h } else { self.nodes[li].local.w });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
@@ -273,7 +283,7 @@ impl Measurement<'_> {
             offset = (offset + delta).max(0.0);
             if !held && !anchor_owned && let Some(&scroll_id) = self.path_ids.get(scroll_path) {
                 let before = self.scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
-                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
+                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, scroll_ctx.overscroll(horizontal));
                 if !horizontal && let Some(st) = self.scrolls.get(&scroll_id) {
                     self.resize_proportions.note_anchor_shift(scroll_id, st.offset - before);
                 }
@@ -281,7 +291,7 @@ impl Measurement<'_> {
             false
         };
         let shown = std::mem::take(&mut v.shown);
-        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), rescaled, pinned, tx.commit.lands(), self.committing, force_all, shown.is_empty() || restored || v.replaced_view(), v.has_deferred_pinned_fill(), &shown);
+        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), rescaled, pinned, v.no_anchor, tx.commit.lands(), self.committing, force_all, shown.is_empty() || restored || v.replaced_view(), v.has_deferred_overscan_fill(), &shown);
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.

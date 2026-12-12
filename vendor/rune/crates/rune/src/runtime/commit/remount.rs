@@ -39,6 +39,70 @@ struct SkippedVirtuals {
     indices: Vec<usize>,
 }
 
+/// Whether the direct child rows currently mounted under `old_list_idx` in `nodes` match
+/// `v.mounted_indices()` in exact key order, flow/pinned state, and pinned inset, with no extra
+/// out-of-range focused or selection-pinned rows mounted.
+fn list_children_match_mounted(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    old_list_idx: usize,
+    v: &crate::el::virtual_list::VirtualList,
+) -> bool {
+    let pinned_top = v
+        .pinned_header
+        .map_or(0.0, |h| v.pad_top + (v.prefix(h) - v.layout_origin) as f32);
+    let mut expected = v.mounted_indices();
+    let mut cur = old_list_idx + 1;
+    while cur < nodes.len() && nodes[cur].parent().is_some_and(|p| p >= old_list_idx) {
+        debug_assert_eq!(nodes[cur].parent(), Some(old_list_idx));
+        let Some(row_i) = expected.next() else {
+            return false;
+        };
+        if nodes[cur].key.as_deref() != Some(v.keys[row_i].as_str()) {
+            return false;
+        }
+        if v.pinned_header == Some(row_i) {
+            if nodes[cur].in_flow()
+                || taffy.style(nodes[cur].taffy).inset().top
+                    != taffy::style::LengthPercentageAuto::length(pinned_top)
+            {
+                return false;
+            }
+        } else if !nodes[cur].in_flow() {
+            return false;
+        }
+        let mut row_end = cur + 1;
+        while row_end < nodes.len() && nodes[row_end].parent().is_some_and(|p| p >= cur) {
+            row_end += 1;
+        }
+        cur = row_end;
+    }
+    expected.next().is_none()
+}
+
+/// Whether a staged `virtual_items` container already has the exact same mounted direct children
+/// in the exact same order, so its entire subtree can move intact as a single `ReusedSpan`.
+fn items_plan_unchanged(nodes: &[Node], plan: &virtual_items::ItemsPlan) -> bool {
+    let mut cur = plan.old_idx + 1;
+    let mut idx = 0usize;
+    while cur < plan.subtree_end {
+        debug_assert_eq!(nodes[cur].parent(), Some(plan.old_idx));
+        let Some(expected) = plan.next_mounted.get(idx) else {
+            return false;
+        };
+        if nodes[cur].key.as_deref() != Some(expected.as_str()) {
+            return false;
+        }
+        idx += 1;
+        let mut item_end = cur + 1;
+        while item_end < plan.subtree_end && nodes[item_end].parent().is_some_and(|p| p >= cur) {
+            item_end += 1;
+        }
+        cur = item_end;
+    }
+    idx == plan.next_mounted.len()
+}
+
 impl Measurement<'_> {
     pub(in crate::runtime) fn remount_virtuals(
         self,
@@ -70,23 +134,75 @@ impl Measurement<'_> {
                 skipped.lists.push(path.clone());
             }
         }
-        if skipped.lists.is_empty() {
-            self.virtual_inputs.clear();
-        } else {
-            // Untouched ineligible lists stay moved intact, so preserve their offscreen focused inputs.
-            self.virtual_inputs.retain(|p, _| {
-                skipped.lists
-                    .iter()
-                    .any(|sp| p.strip_prefix(sp.as_str()).is_some_and(|r| r.starts_with('/')))
-            });
-        }
         // Plan outer lists before nested ones, matching `window_tree` pre-order.
         ordered_virtuals.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut had_eligible = !ordered_virtuals.is_empty();
         let mut plans: Vec<Plan> = Vec::with_capacity(ordered_virtuals.len() + self.virtual_items.keys().count());
         for (old_list_idx, path) in ordered_virtuals {
             let Some(v) = self.virtuals.get_mut(&path) else { continue };
             let scroll_id = self.path_ids[v.scroll_path.as_str()];
             let scroll_idx = self.node_index[&scroll_id];
+
+            let horizontal = v.horizontal;
+            let sticky = self.nodes[scroll_idx].scroll.unwrap().stick_bottom;
+            let overscroll = self.nodes[scroll_idx].scroll_edges.overscroll(horizontal);
+            let old_scroll = self.scrolls.get(&scroll_id);
+            let held = !horizontal && sticky && old_scroll.is_none_or(|s| s.pinned());
+            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
+            v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
+            let (mut offset, pinned) = v.locate(offset, held);
+            v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
+            let owned = self.scroll_requests.owns_anchor(&v.scroll_path);
+            let delta = if held || owned { 0.0 } else { v.anchor_delta() };
+            offset = (offset + delta).max(0.0);
+            if !held && !owned {
+                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, overscroll);
+            }
+            let shown = std::mem::take(&mut v.shown);
+            let budget = if pinned {
+                if v.has_deferred_overscan_fill() {
+                    crate::el::virtual_list::SelectBudget::PinnedFill(&shown)
+                } else {
+                    crate::el::virtual_list::SelectBudget::None
+                }
+            } else {
+                crate::el::virtual_list::SelectBudget::Scroll(&shown)
+            };
+            v.select_with(offset, pinned, budget, true);
+            for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
+                self.virtual_culled.insert(node_path(&path, Some(key), 0));
+            }
+            v.shown = shown;
+
+            let under = |f: &str| f.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            let focused = v
+                .focused_row
+                .as_deref()
+                .filter(|_| self.focused.is_some_and(under))
+                .and_then(|key| v.index_of(key))
+                .filter(|&i| !v.is_mounted(i));
+            let pinned_rows: Vec<usize> = v
+                .selection
+                .pins
+                .rows()
+                .iter()
+                .filter_map(|key| v.index_of(key))
+                .filter(|&i| !v.is_mounted(i))
+                .collect();
+
+            let window_unchanged = v.mounted == Some(crate::el::virtual_list::Mounted::of(v));
+            let unchanged = window_unchanged
+                && focused.is_none()
+                && pinned_rows.is_empty()
+                && v.selection.pins.texts().is_empty()
+                && list_children_match_mounted(self.nodes, self.layout, old_list_idx, v);
+            if unchanged {
+                // Skip dirtying untouched sibling virtual lists so their entire subtree moves
+                // intact as a single `ReusedSpan` and keeps its `flattened_lists` & row memos.
+                skipped.indices.push(old_list_idx);
+                skipped.lists.push(path);
+                continue;
+            }
 
             let mut list_subtree_end = old_list_idx + 1;
             while list_subtree_end < self.nodes.len()
@@ -110,36 +226,6 @@ impl Measurement<'_> {
                 cur = row_end;
             }
 
-            let horizontal = v.horizontal;
-            let sticky = self.nodes[scroll_idx].scroll.unwrap().stick_bottom;
-            let old_scroll = self.scrolls.get(&scroll_id);
-            let held = !horizontal && sticky && old_scroll.is_none_or(|s| s.pinned());
-            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
-            v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
-            let (mut offset, pinned) = v.locate(offset, held);
-            v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
-            let owned = self.scroll_requests.owns_anchor(&v.scroll_path);
-            let delta = if held || owned { 0.0 } else { v.anchor_delta() };
-            offset = (offset + delta).max(0.0);
-            if !held && !owned {
-                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
-            }
-            let shown = std::mem::take(&mut v.shown);
-            let budget = if pinned {
-                if v.has_deferred_pinned_fill() {
-                    crate::el::virtual_list::SelectBudget::PinnedFill(&shown)
-                } else {
-                    crate::el::virtual_list::SelectBudget::None
-                }
-            } else {
-                crate::el::virtual_list::SelectBudget::Scroll(&shown)
-            };
-            v.select_with(offset, pinned, budget, true);
-            for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
-                self.virtual_culled.insert(node_path(&path, Some(key), 0));
-            }
-            v.shown = shown;
-
             let list_group = v.selection.scope.group_path.clone();
             let inert = v.selection.scope.inert;
             let selection_off = v.selection.scope.selection_off;
@@ -150,32 +236,13 @@ impl Measurement<'_> {
             let rows = v.selection.pins.source().and_then(|s| s.rebuild())
                 .expect("an index-built list keeps its row builder").clone();
 
-            let under = |f: &str| f.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/'));
-            let focused = v
-                .focused_row
-                .as_deref()
-                .filter(|_| self.focused.is_some_and(under))
-                .and_then(|key| v.index_of(key))
-                .filter(|&i| !v.is_mounted(i));
-            let pinned_rows: Vec<usize> = v
-                .selection
-                .pins
-                .rows()
-                .iter()
-                .filter_map(|key| v.index_of(key))
-                .filter(|&i| !v.is_mounted(i))
-                .collect();
-
             rows.retain_rows(|i| v.is_mounted(i) || focused == Some(i) || pinned_rows.contains(&i));
 
-            let unchanged = v.mounted == Some(crate::el::virtual_list::Mounted::of(v))
-                && focused.is_none()
-                && pinned_rows.is_empty();
-            let keep_flat = unchanged
+            let keep_flat = window_unchanged
                 .then(|| self.memo.flattened_lists.get(&rows.id.get()))
                 .flatten()
                 .map(|f| (rows.id.get(), f.inherited, f.hover_within));
-            let pinned_top = v.pinned_header.map_or(0.0, |h| v.pad_top + (v.prefix(h) - v.layout_origin) as f32);
+            let pinned_top = v.pinned_header.map_or(0.0, |h| v.pad_top + (v.item_offset(h) - v.layout_origin) as f32);
             plans.push(Plan::List(ListPlan {
                 path: path.clone(),
                 old_list_idx,
@@ -223,6 +290,7 @@ impl Measurement<'_> {
                 }
             }
             if !eligible_items.is_empty() {
+                had_eligible = true;
                 let item_plans = self.virtual_items.plan_remounts(
                     self.nodes,
                     self.path_ids,
@@ -232,10 +300,17 @@ impl Measurement<'_> {
                     self.virtual_culled,
                     |path| eligible_items.contains(path),
                 );
-                plans.extend(item_plans.into_iter().map(Plan::Items));
+                for item_plan in item_plans {
+                    if items_plan_unchanged(self.nodes, &item_plan) {
+                        skipped.indices.push(item_plan.old_idx);
+                        skipped.items.push(item_plan.path);
+                    } else {
+                        plans.push(Plan::Items(item_plan));
+                    }
+                }
             }
         }
-        if plans.is_empty() {
+        if plans.is_empty() && !had_eligible {
             self.virtual_items.clear_staged();
             return RemountOutcome::Fallback;
         }
@@ -379,6 +454,21 @@ impl Measurement<'_> {
             }
         }
 
+        // Filter `virtual_inputs` after all untouched (ineligible or unchanged) lists and
+        // `virtual_items` containers have been classified so their offscreen focused inputs stay
+        // preserved while dirty lists rebuild theirs below.
+        if skipped.lists.is_empty() && skipped.items.is_empty() {
+            self.virtual_inputs.clear();
+        } else {
+            self.virtual_inputs.retain(|p, _| {
+                skipped
+                    .lists
+                    .iter()
+                    .chain(skipped.items.iter())
+                    .any(|sp| p.strip_prefix(sp.as_str()).is_some_and(|r| r.starts_with('/')))
+            });
+        }
+
         self.apply_remount_plan(text, boundary_env, plans, &skipped)
     }
 }
@@ -396,3 +486,7 @@ impl<S: 'static> Runtime<S> {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "settle_unpinned_tests.rs"]
+mod settle_unpinned_tests;

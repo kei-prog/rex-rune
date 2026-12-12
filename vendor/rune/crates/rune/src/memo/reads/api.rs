@@ -35,6 +35,38 @@ pub(crate) fn read_edr_headroom(cell: &Rc<Cell<crate::EdrHeadroom>>, value: crat
     record(|| Read::EdrHeadroom(Rc::clone(cell), value));
 }
 
+/// Records a `Cx::shader_status` / `Cx::is_shader_ready` read for the memo building, if any.
+pub(crate) fn read_shader_status(
+    cell: &crate::runtime::ShaderStatusCell,
+    hash: u64,
+    status: crate::ShaderStatus,
+) {
+    record(|| Read::ShaderStatus(cell.clone(), hash, status));
+}
+
+/// Records a `Cx::network_status` read for the memo building, if any.
+pub(crate) fn read_network_status(cell: &Rc<Cell<crate::NetworkStatus>>, value: crate::NetworkStatus) {
+    record(|| Read::NetworkStatus(Rc::clone(cell), value));
+}
+
+/// Records a `Cx::clock_generation` read for the memo building, if any.
+pub(crate) fn read_clock_generation(cell: &Rc<Cell<u64>>, generation: u64) {
+    record(|| Read::ClockGeneration(Rc::clone(cell), generation));
+}
+
+/// Records a `Cx::wake_at_wall_time` / `Cx::wake_at_unix` request for the memo building, if any.
+pub(crate) fn read_wall_wake(cell: &Rc<Cell<i128>>, deadline_ns: i128) {
+    record(|| Read::WallWake(Rc::clone(cell), deadline_ns));
+}
+
+/// Records a `Cx::system_chrome` read for the memo building, if any.
+pub(crate) fn read_system_chrome(
+    cell: &Rc<Cell<crate::SystemChrome>>,
+    value: crate::SystemChrome,
+) {
+    record(|| Read::SystemChrome(Rc::clone(cell), value));
+}
+
 /// Records a `Cx::caret` read for the memo building, if any.
 pub(crate) fn read_caret(key: &str, rect: Option<[f32; 4]>) {
     record(|| Read::Caret(key.to_owned(), rect));

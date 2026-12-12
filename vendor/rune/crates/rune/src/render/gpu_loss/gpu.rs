@@ -21,27 +21,46 @@ impl Gpu {
         let info = adapter.get_info();
         let backend = info.backend;
         #[cfg(not(target_arch = "wasm32"))]
+        let vendor = info.vendor;
+        #[cfg(not(target_arch = "wasm32"))]
         let whole_frames_reason = rune_gpu::present_policy::whole_frames_reason(&info);
+        let outline_gliding = rune_gpu::present_policy::outline_gliding_for_adapter(&info);
         crate::render::gpu_events::record_ready(draws_surfaces, backend);
         crate::render::ensure_host_services();
+        let device_key = crate::compose::DeviceKey::next();
         let pipelines = crate::render::pipelines::cache::DevicePipelineGuard::register(&adapter, &device);
-        let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines);
+        let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines, device_key);
+        #[cfg(not(target_arch = "wasm32"))]
+        let image_uploader = rune_render::ImageUploadGuard::register(
+            &device,
+            &queue,
+            device_key,
+            callbacks.lost_flag(),
+        );
+        #[cfg(target_arch = "wasm32")]
+        let image_uploader = rune_render::ImageUploadGuard::noop();
         let removal = rune_gpu::health::Removal::watch(&device);
         let lease = crate::compose::Lease::new(&device, &queue);
         Gpu {
             instance,
             adapter,
             pipelines,
+            image_uploader,
             device,
             queue,
             #[cfg(not(target_arch = "wasm32"))]
             backend,
             #[cfg(not(target_arch = "wasm32"))]
+            vendor,
+            #[cfg(not(target_arch = "wasm32"))]
             whole_frames_reason,
+            outline_gliding,
             callbacks,
             removal,
             lease,
-            device_key: crate::compose::DeviceKey::next(),
+            device_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            encoder_poll_counter: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -50,6 +69,20 @@ impl Gpu {
     #[inline]
     pub(crate) fn backend(&self) -> wgpu::Backend {
         self.backend
+    }
+
+    /// Cached adapter PCI vendor ID for this device (avoids `adapter.get_info()` allocations).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn vendor(&self) -> u32 {
+        self.vendor
+    }
+
+    /// Per-device monotonic frame counter for periodic encoder polling (`EncoderPoll::Periodic`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn encoder_poll_counter(&self) -> &std::sync::atomic::AtomicU32 {
+        &self.encoder_poll_counter
     }
 
     /// Installs Rune's uncaptured-error logger on a device that draws surfaces, at most once.
@@ -78,6 +111,8 @@ impl Gpu {
         }
         if self.removal.removed() {
             self.pipelines.evict();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.image_uploader.evict();
             return true;
         }
         false
@@ -158,6 +193,7 @@ impl Gpu {
         GpuHost {
             instance: self.instance.clone(),
             adapter: self.adapter.clone(),
+            outline_gliding: self.outline_gliding,
             callbacks: self.callbacks.clone(),
             lease: Arc::downgrade(&self.lease),
         }

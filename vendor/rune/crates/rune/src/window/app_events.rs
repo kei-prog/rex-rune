@@ -8,6 +8,8 @@ mod exit;
 use cleanup::{
     CleanupStep, abort_quit_cleanup_hosts, begin_quit_cleanup_hosts, poll_quit_cleanup_hosts,
 };
+#[cfg(test)]
+use cleanup::{begin_quit_cleanup_hosts_with_hide, hide_early_for_quit_cleanup};
 pub(super) use cleanup::collect_quit_cleanup_hooks;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use exit::prepare_fast_exit_wayland;
@@ -195,8 +197,13 @@ impl Windows {
         event_loop: &ActiveEventLoop,
         terminate_open: bool,
     ) {
-        for host in self.hosts.iter_mut().flatten() {
-            host.vanish();
+        if exit::hide_before_quit_hooks(
+            crate::quit::fast_exit_hook().is_some(),
+            crate::quit::fast_exit_hides_after_last(),
+        ) {
+            for host in self.hosts.iter_mut().flatten() {
+                host.vanish();
+            }
         }
         if terminate_open {
             for host in self.hosts.iter_mut().flatten() {
@@ -282,6 +289,39 @@ impl Windows {
         for host in self.hosts.iter_mut().flatten() {
             if !host.finished() {
                 host.clipboard_change_hook(event_loop);
+            }
+        }
+    }
+
+    /// Delivers a desktop OS memory-pressure warning to every live host (trimming Rune's own
+    /// caches first, then running `App::on_rest` and `App::on_memory_warning` if registered).
+    pub(super) fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.memory_warning(event_loop);
+            }
+        }
+    }
+
+    /// Delivers an OS network reachability update to every live host (`Cx::network_status` and
+    /// `App::on_network_change`).
+    pub(super) fn network_status(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) {
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.network_status_changed(event_loop, status);
+            }
+        }
+    }
+
+    /// Delivers a system wall-clock, time-zone, or sleep/wake notification to every live host.
+    pub(super) fn clock_change(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        kind: crate::ClockChangeKind,
+    ) {
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.clock_change(event_loop, kind);
             }
         }
     }

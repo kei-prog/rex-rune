@@ -80,6 +80,8 @@ enum SlideKind {
         painted_snap: f32,
         /// Whole-pixel snap currently reflected in `RuntimeCore::instances`.
         applied_snap: f32,
+        /// Horizontal offset (points) currently reflected in `Scene::exact_x_f64`.
+        scene_x: f32,
         /// Packed fade of boxes under the stationary viewport (`pack_fade(fade, origin, clip)`).
         fade_exact: [u32; 4],
         /// Packed fade used by cached text quads (`pack_fade(fade, clip, clip)`).
@@ -104,6 +106,12 @@ impl Slide {
             SlideKind::Counter { counter, .. } => self.window == i || counter == i,
             SlideKind::Marquee { .. } => self.window == i,
         }
+    }
+
+    /// Whether `id` is any node in this slide's subtree (`window..end`).
+    #[inline]
+    pub(super) fn owns_subtree_id(&self, nodes: &[Node], id: NodeId) -> bool {
+        nodes.get(self.window..self.end).is_some_and(|s| s.iter().any(|n| n.id == id))
     }
 
     /// Stationary outer clip `[x0, y0, x1, y1]` when this slide is a `SlideKind::Counter`.
@@ -278,7 +286,10 @@ impl paint_state::PaintState {
     /// only the clip and soft edges) and an ordinary frame draw the same picture. Only for what a
     /// step can move, on desktop targets (where `loop_step` runs): a window sliding sideways over
     /// content that slides back inside it, and that content. What the content holds still snaps.
-    /// Any other slide, and every slide on the web, snaps as before.
+    /// Any other slide, and every slide on the web, snaps as before. So does a pair reduced
+    /// motion holds either half of (`LoopTrack::held`): both halves run, or neither glides, asked
+    /// of the window and of its content alike, so a pair with one essential half is drawn by
+    /// ordinary frames.
     #[inline]
     pub(in crate::runtime::paint) fn slide_glides(
         nodes: &[Node],
@@ -286,16 +297,18 @@ impl paint_state::PaintState {
         reduced_motion: bool,
         i: usize,
     ) -> bool {
-        if cfg!(target_arch = "wasm32") || reduced_motion || motion.loops_is_empty() { return false; }
+        if cfg!(target_arch = "wasm32") || motion.loops_is_empty() { return false; }
         let n = &nodes[i];
         if !slides(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
-        Self::slide_pair(nodes, motion, i) || n.parent().is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
+        let window = if Self::slide_pair(nodes, motion, i) { Some(i) } else { n.parent().filter(|&p| p + 1 == i && Self::slide_pair(nodes, motion, p)) };
+        window.is_some_and(|w| !motion.loop_held(nodes[w].id, reduced_motion) && !motion.loop_held(nodes[w + 1].id, reduced_motion))
     }
 
     /// Node `i` is a window a step could move, by its shape alone: it clips and slides sideways,
-    /// and its only child holds everything under it and slides back, sideways. Shape only, decided
-    /// before paint: a pair `slide_fits` then refuses (in a layer, over input, out of sight) still
-    /// glides, drawn by ordinary frames, so its picture doesn't change with whether a step ran.
+    /// and its only child holds everything under it and slides back, sideways. Shape only (never
+    /// whether reduced motion holds a half, which `slide_glides` asks), decided before paint: a
+    /// pair `slide_fits` then refuses (in a layer, over input, out of sight) still glides, drawn
+    /// by ordinary frames, so its picture doesn't change with whether a step ran.
     #[inline]
     pub(in crate::runtime::paint) fn slide_pair(
         nodes: &[Node],
@@ -513,7 +526,7 @@ impl paint_state::PaintState {
         if !plain { return Err("a slide over input"); }
         let still = (i..end).all(|j| {
             let m = &nodes[j];
-            scene.presented(m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine() && presented_rotate_y(scene, m) == 0.0
+            scene.presented(m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine() && !has_presented_3d(scene, m)
                 && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
                 && (j == i || (m.vis.clip.is_none() && m.scroll.is_none() && (j == counter || m.looping.is_none())))
         });
@@ -684,6 +697,7 @@ impl paint_state::PaintState {
         scene: &Scene,
         instances: &mut [Instance],
         patched: &mut Vec<u32>,
+        scene_offset_current: bool,
     ) {
         let keep = &mut self.keep;
         let drawn = &mut self.drawn;
@@ -733,51 +747,25 @@ impl paint_state::PaintState {
                         drawn[sl.window][2] = dw;
                     }
                 }
-                (SlidePose::Marquee { target_snap, ow_x }, SlideKind::Marquee { applied_snap, .. }) => {
-                    let step_dx = target_snap - *applied_snap;
-                    if step_dx != 0.0 {
-                        for at in sl.instances.clone() {
-                            instances[at].translate_geometry(step_dx, 0.0);
-                            patched.push(at as u32);
-                        }
-                        *applied_snap = target_snap;
-                        // Prevent the next ordinary frame's `PaintKeep` from copying instances that
-                        // `loop_step` shifted in place if the marquee wraps back to the painted pose.
-                        if let Some(recs) = keep.recs.get_mut(sl.window..sl.end) {
-                            for rec in recs {
-                                rec.keep = false;
-                            }
-                        }
-                    }
-                    if has_drawn && has_inh {
-                        for j in sl.window..sl.end {
-                            if nodes[j].hidden() || !seen.get(j).copied().unwrap_or(false) {
-                                continue;
-                            }
-                            let (Some(ex_x64), Some(ex)) =
-                                (scene.exact_x_f64(nodes[j].id), scene.exact_rect(nodes[j].id))
-                            else {
-                                continue;
-                            };
-                            let base_x64 = ex_x64 - f64::from(sl.painted[0]);
-                            let parent_dx = nodes[j].parent().map_or(0.0, |p| inh_scratch[p].dx);
-                            let [dx0, dw] = slide_drawn_x(
-                                base_x64,
-                                ex.w,
-                                ow_x,
-                                parent_dx,
-                                1.0,
-                                0.0,
-                                0.0,
-                                true,
-                                false,
-                                nodes[j].local.w,
-                                sl.s,
-                            );
-                            drawn[j][0] = dx0;
-                            drawn[j][2] = dw;
-                        }
-                    }
+                (SlidePose::Marquee { target_snap, ow_x }, SlideKind::Marquee { applied_snap, scene_x, .. }) => {
+                    marquee::apply(
+                        sl.window..sl.end,
+                        sl.instances.clone(),
+                        sl.s,
+                        (target_snap, ow_x, scene_offset_current),
+                        applied_snap,
+                        scene_x,
+                        nodes,
+                        scene,
+                        instances,
+                        &mut keep.recs,
+                        (has_drawn && has_inh).then(|| marquee::MarqueeDrawn {
+                            drawn: drawn.as_mut_slice(),
+                            inh_scratch: inh_scratch.as_slice(),
+                            seen,
+                        }),
+                        patched,
+                    );
                 }
                 _ => {}
             }

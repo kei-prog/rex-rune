@@ -37,7 +37,11 @@ use super::presence::PresenceStep;
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+pub(crate) mod inspect;
 mod lifecycle;
+mod saved_state;
+mod shutdown;
 
 /// Outcome of handling an Android system Back press on the top page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +67,7 @@ pub(crate) struct PageStack {
     env: StackEnv,
     host_visible: bool,
     host_focused: bool,
+    pending_saved_states: std::collections::HashMap<String, Vec<u8>>,
     #[cfg(target_os = "android")]
     pending_pick_owner: Option<(u64, usize)>,
     #[cfg(target_os = "android")]
@@ -79,6 +84,7 @@ impl PageStack {
             env: StackEnv::default(),
             host_visible: false,
             host_focused: false,
+            pending_saved_states: std::collections::HashMap::new(),
             #[cfg(target_os = "android")]
             pending_pick_owner: None,
             #[cfg(target_os = "android")]
@@ -114,11 +120,7 @@ impl PageStack {
     /// The first window becomes the root page (slot `0`); any additional windows from
     /// `App::window` or the factory are registered behind or above it according to visibility.
     pub(crate) fn set_initial(&mut self, specs: Vec<AnyWindowSpec>) {
-        self.shutdown();
-        let flat = crate::windows::flatten(specs);
-        for (index, spec) in flat.into_iter().enumerate() {
-            self.add_spec(spec, index == 0);
-        }
+        self.set_initial_with_saved_state(specs, None);
     }
 
     fn sync_top_env(&mut self) {
@@ -164,8 +166,33 @@ impl PageStack {
         self.sync_top_env();
     }
 
+    pub(crate) fn set_reduced_motion(&mut self, reduced: bool) {
+        self.env.reduced_motion = reduced;
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_increased_contrast(&mut self, increased: bool) {
+        self.env.increased_contrast = increased;
+        self.sync_top_env();
+    }
+
     pub(crate) fn set_text_scale(&mut self, scale: f32) {
         self.env.text_scale = super::machine::sanitize_text_scale(scale);
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_languages(&mut self, languages: Vec<String>) {
+        self.env.languages = Some(std::rc::Rc::from(languages));
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_network_status(&mut self, status: crate::NetworkStatus) {
+        self.env.network_status = Some(status.sanitized());
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_hour_cycle(&mut self, cycle: crate::HourCycle) {
+        self.env.hour_cycle = Some(cycle);
         self.sync_top_env();
     }
 
@@ -213,8 +240,40 @@ impl PageStack {
         if let Some(top) = self.top_page_mut() { top.pointer_hover(x, y, telemetry, env, &wake); }
     }
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn pointer_move(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.pointer_move(x, y, telemetry, env, &wake); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn mouse_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: crate::PointerButton,
+        pressed: bool,
+        telemetry: crate::el::PointerTelemetry,
+    ) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() {
+            top.mouse_button(x, y, button, pressed, telemetry, env, &wake);
+        }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn cancel_pointer(&mut self) {
+        if let Some(top) = self.top_page_mut() { top.cancel_pointer(); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn pointer_leave(&mut self) {
         if let Some(top) = self.top_page_mut() { top.pointer_leave(); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn wheel(&mut self, wheel: super::touch::AndroidWheel) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.wheel(wheel, env, &wake); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn top_cursor(&self) -> crate::el::Cursor {
+        self.top_page().map_or(crate::el::Cursor::Default, AndroidPage::cursor)
     }
 
     #[cfg(target_os = "android")]
@@ -242,6 +301,24 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
+    pub(crate) fn commit_content(
+        &mut self,
+        mime: &str,
+        bytes: Vec<u8>,
+        link_uri: Option<&str>,
+    ) -> bool {
+        let env = self.env.clone();
+        let wake = self.waker.clone();
+        let accepted = self
+            .top_page_mut()
+            .is_some_and(|p| p.commit_content(mime, bytes, link_uri, env, &wake));
+        if accepted {
+            self.pump();
+        }
+        accepted
+    }
+
+    #[cfg(target_os = "android")]
     pub(crate) fn ime_window(&self) -> Option<&ImeWindow> {
         self.top_page().map(AndroidPage::ime_window)
     }
@@ -253,7 +330,7 @@ impl PageStack {
         self.top_page_mut().is_some_and(|p| p.key_up(mapped, env, &wake))
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn finish_composition(&mut self) {
         if let Some(top) = self.top_page_mut() {
             top.finish_composition();
@@ -301,6 +378,31 @@ impl PageStack {
         self.top_page().is_some_and(AndroidPage::transparent)
     }
 
+    /// Whether Rune currently wants Android 13+ / 14+ to intercept system Back / predictive back
+    /// gestures instead of letting Android run its native predictive back-to-home animation.
+    ///
+    /// Returns `true` when there is a poppable stacked page (`visible_stack.len() > 1`) or when
+    /// the top visible page has an active `on_back_gesture` handler, poppable overlay (active
+    /// modal or live `El::on_escape` surface), or focused text input.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn has_back_gesture_handler(&self) -> bool {
+        self.visible_stack.len() > 1
+            || self.top_page().is_some_and(AndroidPage::has_back_gesture_handler)
+    }
+
+    /// Whether any currently visible page in the activity requests capture exclusion
+    /// (`App::exclude_from_capture`, `WindowSpec::exclude_from_capture`, or
+    /// `WindowHandle::set_exclude_from_capture`).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn exclude_from_capture(&self) -> bool {
+        self.visible_stack.iter().any(|&slot| {
+            self.slots
+                .get(slot)
+                .and_then(Option::as_deref)
+                .is_some_and(AndroidPage::exclude_from_capture)
+        })
+    }
+
     #[cfg(any(target_os = "android", test))]
     fn top_page(&self) -> Option<&dyn AndroidPage> {
         let slot = *self.visible_stack.last()?;
@@ -312,20 +414,64 @@ impl PageStack {
         self.slots.get_mut(slot)?.as_mut()
     }
 
-    /// Handles Android system Back on the top page:
-    /// 1. Deliver `Key::Escape` to the top page and step its input.
-    /// 2. Stay if `Key::Escape` was consumed (or if its handler closed the page).
-    /// 3. Otherwise, on a stacked page (`depth > 1`), consult `on_close_request`: stay on
-    ///    `CloseResponse::Defer`, or pop and run `on_close` on `CloseResponse::Close` / none.
-    /// 4. On the root window (`depth == 1`), return [`BackOutcome::Unhandled`] so the activity
-    ///    goes back.
+    /// Handles Android system Back on the top page (API < 34 `onBackPressed` / API 33
+    /// `OnBackInvokedCallback`) by routing [`BackGestureEvent::Committed`](crate::BackGestureEvent::Committed)
+    /// first, then falling back to `Key::Escape`, stacked page pop, or [`BackOutcome::Unhandled`].
     pub(crate) fn handle_back(&mut self) -> BackOutcome {
-        let _ = self.pump();
+        self.handle_back_gesture(crate::BackGestureEvent::Committed)
+    }
+
+    /// Handles an Android predictive back gesture event (`Started`, `Progressed`, `Cancelled`, or
+    /// `Committed`) on the top page.
+    ///
+    /// Non-commit phases route to `El::on_back_gesture` / `App::on_back_gesture` and return
+    /// [`BackOutcome::Consumed`] if a handler handled the update (requesting a redraw).
+    /// On [`BackGestureEvent::Committed`](crate::BackGestureEvent::Committed):
+    /// 1. Deliver `Committed` to `El::on_back_gesture` / `App::on_back_gesture`; stay if consumed.
+    /// 2. Otherwise deliver `Key::Escape` to the top page and step its input.
+    /// 3. Stay if `Key::Escape` was consumed (or if its handler closed the page).
+    /// 4. Otherwise, on a stacked page (`depth > 1`), consult `on_close_request`: stay on
+    ///    `CloseResponse::Defer`, or pop and run `on_close` on `CloseResponse::Close` / none.
+    /// 5. On the root window (`depth == 1`), return [`BackOutcome::Unhandled`] so the activity
+    ///    goes back.
+    pub(crate) fn handle_back_gesture(&mut self, event: crate::BackGestureEvent) -> BackOutcome {
+        let Some(event) = event.sanitized() else {
+            return BackOutcome::Unhandled;
+        };
+        self.pump();
         let Some(&top_slot) = self.visible_stack.last() else {
             return BackOutcome::Unhandled;
         };
         let env = self.env.clone();
         let wake = self.waker.clone();
+        let gesture_consumed = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
+            Some(page) => page.dispatch_back_gesture(event, env.clone(), &wake),
+            None => return BackOutcome::Unhandled,
+        };
+        let gesture_shell = self
+            .slots
+            .get_mut(top_slot)
+            .and_then(Option::as_mut)
+            .map_or(PageShellAction::None, |p| p.take_shell_action());
+
+        if !event.is_commit() || gesture_consumed {
+            match gesture_shell {
+                PageShellAction::Close if top_slot != 0 => {
+                    self.close_slot(top_slot);
+                }
+                PageShellAction::UserCloseRequest if top_slot != 0 => {
+                    self.request_close_slot(top_slot);
+                }
+                _ => {}
+            }
+            self.pump();
+            return if gesture_consumed {
+                BackOutcome::Consumed
+            } else {
+                BackOutcome::Unhandled
+            };
+        }
+
         let escape_consumed = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
             Some(page) => page.dispatch_escape(env, &wake),
             None => return BackOutcome::Unhandled,
@@ -339,7 +485,7 @@ impl PageStack {
         let outcome = match shell_action {
             PageShellAction::Close => {
                 if top_slot != 0 {
-                    let _ = self.close_slot(top_slot);
+                    self.close_slot(top_slot);
                     BackOutcome::Consumed
                 } else if escape_consumed {
                     BackOutcome::Consumed
@@ -348,18 +494,18 @@ impl PageStack {
                 }
             }
             PageShellAction::UserCloseRequest if top_slot != 0 => {
-                let _ = self.request_close_slot(top_slot);
+                self.request_close_slot(top_slot);
                 BackOutcome::Consumed
             }
             _ if escape_consumed => BackOutcome::Consumed,
             _ if self.visible_stack.len() > 1 => {
-                let _ = self.request_close_slot(top_slot);
+                self.request_close_slot(top_slot);
                 BackOutcome::Consumed
             }
             _ => BackOutcome::Unhandled,
         };
 
-        let _ = self.pump();
+        self.pump();
         outcome
     }
 
@@ -403,13 +549,26 @@ impl PageStack {
         for page in self.slots.iter_mut().flatten() { page.drop_renderer(); }
     }
 
+    /// Delivers completed asynchronous GPU frame captures to their owning pages.
+    #[cfg(target_os = "android")]
+    pub(crate) fn receive_frame_captures(&mut self) -> bool {
+        let mut received = false;
+        for page in self.slots.iter_mut().flatten() {
+            received |= page.receive_frame_captures();
+        }
+        received
+    }
+
+    /// Draws the current top visible page onto the shared `AndroidSurface`, then pumps any
+    /// windows or close requests queued during the frame. Callers must pump pending opens and
+    /// sync `exclude_from_capture` before calling so a newly visible secure page is never drawn
+    /// onto an unprotected surface.
     #[cfg(target_os = "android")]
     pub(crate) fn draw_top(
         &mut self,
         surface: &mut AndroidSurface,
         target: Option<crate::time::Instant>,
     ) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
-        let _ = self.pump();
         let top_slot = *self.visible_stack.last()?;
         let env = self.env.clone();
         let wake = self.waker.clone();
@@ -458,7 +617,7 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn take_text_menu(&mut self, can_select_all: bool) -> Option<super::selection::ToolbarActions> {
+    pub(crate) fn take_text_menu(&mut self, can_select_all: bool) -> Option<super::selection::ToolbarMenu> {
         self.top_page_mut()?.take_text_menu(can_select_all)
     }
 
@@ -491,26 +650,58 @@ impl PageStack {
         }
     }
 
-    /// Runs `on_close` on all visible pages (top-to-bottom) and drops every page.
-    pub(crate) fn shutdown(&mut self) {
-        let visible = std::mem::take(&mut self.visible_stack);
-        let env = self.env.clone();
-        let wake = self.waker.clone();
-        for slot in visible.into_iter().rev() {
-            if let Some(Some(page)) = self.slots.get_mut(slot) {
-                page.cancel_file_dialogs();
-                page.cancel_user_presence();
-                page.run_on_close(env.clone(), &wake);
-                page.mark_closed();
+    /// Delivers a system wall-clock or time-zone change notification to every initialized page.
+    pub(crate) fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
+        for page in self.slots.iter_mut().flatten() {
+            page.notify_clock_change(kind);
+        }
+        _ = self.pump();
+    }
+
+    /// Releases runtime and GPU caches across every initialized page in the stack according to
+    /// `action`, invokes `on_rest` / `on_memory_warning` hooks as appropriate, and returns
+    /// whether the top visible page became stale (needs a redraw when foregrounded).
+    #[cfg(target_os = "android")]
+    pub(crate) fn trim_memory_on_surface(
+        &mut self,
+        surface: Option<&AndroidSurface>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool {
+        self.trim_memory_inner(surface.map(AndroidSurface::gpu), action)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trim_memory(&mut self, action: super::memory::TrimMemoryAction) -> bool {
+        self.trim_memory_inner(
+            #[cfg(target_os = "android")]
+            None,
+            action,
+        )
+    }
+
+    fn trim_memory_inner(
+        &mut self,
+        #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool {
+        let top_slot = self.visible_stack.last().copied();
+        let mut stale = false;
+        for (slot, page_opt) in self.slots.iter_mut().enumerate() {
+            if let Some(page) = page_opt.as_mut() {
+                let page_stale = page.trim_memory(
+                    #[cfg(target_os = "android")]
+                    gpu,
+                    action,
+                );
+                if Some(slot) == top_slot {
+                    stale |= page_stale;
+                }
             }
         }
-        #[cfg(target_os = "android")]
-        {
-            self.pending_pick_owner = None;
-            self.pending_presence_owner = None;
+        if self.pump() {
+            stale = true;
         }
-        self.slots.clear();
-        self.handle_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        stale
     }
 
     #[cfg(test)]

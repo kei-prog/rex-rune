@@ -171,6 +171,14 @@ impl RuntimeCore {
         let any_in_clip = caret.is_some_and(|r| Self::caret_rect_in_clip(r, clip))
             || self.paint.extra_carets_scratch.iter().copied().any(|r| Self::caret_rect_in_clip(r, clip));
         if !any_in_clip { self.paint.extra_carets_scratch.clear(); return None; }
+        if self.edit.text_drag.drop_caret_for(&self.tree.nodes[i].path).is_some() {
+            let Some(inp) = &self.tree.nodes[i].input else {
+                self.paint.extra_carets_scratch.clear();
+                return None;
+            };
+            let c = if inp.caret_inked { inp.caret } else { color };
+            return Some((c, 1.0, inp.caret_style));
+        }
         let (c, target, allow_blink, style) = {
             let n = &self.tree.nodes[i];
             let Some(spec) = &n.text() else { self.paint.extra_carets_scratch.clear(); return None; };
@@ -301,6 +309,14 @@ impl RuntimeCore {
                 }
             }
         }
+        if !departing
+            && let Some((byte, side)) = self.edit.text_drag.drop_caret_for(&n.path)
+        {
+            let display_byte = e.display_index(byte).min(spec.display_str(Some(inp)).len());
+            leaf.caret = Some(Self::caret_rect_for_flow(
+                flow, spec, display_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
+            ));
+        }
         // Misspelled words (`El::spellcheck`), but the one the caret is typing.
         if let Some((found, caret, shown_a, shown_b)) = self.field_misspelled_ranges(i, read_only, departing, shown_bytes) {
             let n = &self.tree.nodes[i];
@@ -391,7 +407,54 @@ impl RuntimeCore {
         }
     }
 
+    fn paint_highlight_carets(&mut self, leaf: &TextLeaf) {
+        let &TextLeaf { i, s, tk, o, srgb, r, origin, gliding, clip, fade, .. } = leaf;
+        if o <= 0.0 {
+            return;
+        }
+        let n = &self.tree.nodes[i];
+        let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
+            return;
+        };
+        if !spec.cold.highlights.iter().any(crate::text::TextHighlight::is_caret) {
+            return;
+        }
+        let flow = laid.view();
+        let content = spec.display_str(n.input.as_deref());
+        let content_len = content.len();
+        for h in &spec.cold.highlights {
+            if !h.is_caret() || h.bg.a <= 0.0 {
+                continue;
+            }
+            let clamped = content.floor_char_boundary((h.start as usize).min(content_len));
+            let Some(drawn_byte) = n.elided.map_or(Some(clamped), |e| e.caret_byte(clamped, content_len)) else {
+                continue;
+            };
+            let style = helpers::highlight_caret_style(h);
+            let rect = Self::caret_rect_for_flow(
+                flow,
+                spec,
+                drawn_byte,
+                h.caret_affinity(),
+                Some(style),
+                origin,
+                r[0],
+                tk,
+                s,
+                gliding,
+            );
+            if Self::caret_rect_in_clip(rect, clip) {
+                let cc = premul(h.bg, o, srgb);
+                if cc[3] > 0.0 {
+                    let radius = helpers::caret_radius_px(rect, tk, s, Some(style));
+                    self.instances.push(rect_inst(rect, cc, radius, clip, fade));
+                }
+            }
+        }
+    }
+
     pub(super) fn paint_text_carets(&mut self, leaf: &TextLeaf) {
+        self.paint_highlight_carets(leaf);
         let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, loop_vis, caret, .. } = leaf;
         let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
             return;
@@ -443,6 +506,7 @@ impl RuntimeCore {
     ) {
         if self.paint.is_snapshot()
             || self.paint.is_capturing_retained()
+            || self.edit.text_drag.drop_caret().is_some()
             || self.paint.keep.cycles.open.is_some()
             || self.paint.keep.cycles.has_open_cycle()
             || !opacity.is_finite()

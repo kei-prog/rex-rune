@@ -124,11 +124,11 @@ def stop_listener(work):
         while time.monotonic() < deadline:
             try:
                 os.kill(pid, 0)
-            except ProcessLookupError:
+                # Its parent was the fixture sshd's session, not this process.
+                stat = Path(f"/proc/{pid}/stat").read_text()
+            except (FileNotFoundError, ProcessLookupError):
                 break
-            # Its parent was the fixture sshd's session, not this process.
-            stat = Path(f"/proc/{pid}/stat")
-            if stat.exists() and stat.read_text().rsplit(") ", 1)[1][0] == "Z":
+            if stat.rsplit(") ", 1)[1][0] == "Z":
                 break
             time.sleep(.05)
         path.unlink()

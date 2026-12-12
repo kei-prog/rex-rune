@@ -161,6 +161,13 @@ pub(super) struct Windows {
     pub(super) power_watch: crate::power::PowerWatch,
     /// Opt-in platform clipboard change watcher for `App::on_clipboard_change`.
     pub(super) clipboard_watch: crate::clipboard::watch::ClipboardWatch,
+    /// Desktop OS memory-pressure monitor driving `rest::low_memory()` and `App::on_memory_warning`.
+    pub(super) memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch,
+    /// Lazy desktop OS network reachability monitor driving `Cx::network_status` and `App::on_network_change`.
+    pub(super) network_watch: crate::platform::network::NetworkWatch,
+    /// Zero-polling OS wall-clock and time-zone watcher driving `App::on_clock_change` and
+    /// wall-clock deadline re-evaluation.
+    pub(super) clock_watch: crate::clock::ClockWatch,
     /// Wayland `ext_session_lock_v1` lifecycle controller (reports `Unsupported` off Wayland).
     pub(super) session_lock: session_lock::SessionLockController,
     /// Front-to-back host focus/open order for cross-window in-app drag z-order fallback.
@@ -252,6 +259,10 @@ impl Windows {
             app_events::sync_quit_request_hooks(&self.hosts);
             self.power_watch.sync(&self.hosts, &self.proxy);
             self.clipboard_watch.sync(&self.hosts, &self.proxy);
+            self.network_watch.sync(&self.hosts, &self.proxy);
+            if let Some(status) = self.network_watch.latest() {
+                self.network_status(event_loop, status);
+            }
         }
     }
 
@@ -292,6 +303,14 @@ impl Windows {
             let ticket_proxy = proxy.clone();
             let app_woken = WakeGate::new();
             let wake = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            let inspect_active = self.inspect.is_some() || self.args.inspect_socket.is_some();
+            #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+            let inspect_active = false;
+            overlay.set_virtual_file_dialogs(crate::file_dialog::Presenter::virtual_dialogs_for(
+                crate::tooling::dev_tooling_enabled(),
+                inspect_active,
+            ));
             overlay.set_app_wake_gate(app_woken);
             #[cfg(target_os = "windows")]
             overlay.set_slot_wake_ticketed(Arc::new(move |ticket| {
@@ -300,6 +319,9 @@ impl Windows {
             overlay.connect(wake,
                 Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
                 Arc::new(|| {}), self.gpu.clone());
+            if self.hosts.iter().flatten().any(|host| host.has_active_file_dialog()) {
+                overlay.sync_file_dialog_suspension(event_loop, true);
+            }
             if overlay.prepare_session_lock_app_wake() {
                 self.session_lock.poll(event_loop);
             }

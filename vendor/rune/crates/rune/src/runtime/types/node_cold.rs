@@ -128,6 +128,8 @@ pub(crate) struct NodeRare {
     pub(in crate::runtime) help_delay: Option<f64>,
     /// `El::help_anchor`.
     pub(in crate::runtime) help_anchor: Option<String>,
+    /// `El::large_content`.
+    pub(crate) large_content: Option<Box<crate::el::LargeContentSpec>>,
     /// `El::data`.
     pub(in crate::runtime) data: Vec<crate::el::data::ElData>,
     /// Opt-in Phase 1 independently presented retained 2D layer spec (`El::retained_layer`).
@@ -206,6 +208,9 @@ impl crate::cold::Empty for NodeRare {
             resize_proportion: false,
             x_wheel: false,
             drag_auto_scroll: None,
+            overscroll_x: crate::el::OverscrollBehavior::Auto,
+            overscroll_y: crate::el::OverscrollBehavior::Auto,
+            keyboard_dismiss: crate::el::KeyboardDismissMode::None,
         },
         wheel_scrolls: None,
         stick_bottom_stop: None,
@@ -222,6 +227,7 @@ impl crate::cold::Empty for NodeRare {
         help_cut_rest: 0,
         help_delay: None,
         help_anchor: None,
+        large_content: None,
         data: Vec::new(),
         retained_layer: None,
         window_drag: crate::el::WindowDrag::None,
@@ -324,6 +330,7 @@ impl NodeRare {
             .saturating_add(vec_cap_bytes(&self.help_icons))
             .saturating_add(self.help_cut_target.as_ref().map_or(0, String::capacity))
             .saturating_add(self.help_anchor.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.large_content.as_deref().map_or(0, crate::el::LargeContentSpec::heap_bytes))
             .saturating_add(vec_cap_bytes(&self.data))
             .saturating_add(opt_box_bytes(&self.retained_layer))
             .saturating_add(opt_box_bytes(&self.hover_within_overflow));
@@ -344,10 +351,13 @@ impl NodeRare {
                 .saturating_add(vec_cap_bytes(&inp.decoration_double_underlines))
                 .saturating_add(vec_cap_bytes(&inp.decoration_overlines))
                 .saturating_add(vec_cap_bytes(&inp.decoration_lines))
+                .saturating_add(vec_cap_bytes(&inp.highlights))
                 .saturating_add(vec_cap_bytes(&inp.line_fills))
                 .saturating_add(vec_cap_bytes(&inp.line_widgets))
                 .saturating_add(vec_cap_bytes(&inp.line_layouts))
                 .saturating_add(vec_cap_bytes(&inp.no_wrap_ranges))
+                .saturating_add(vec_cap_bytes(&inp.span_styles))
+                .saturating_add(inp.span_styles.iter().map(crate::text::SpanStyle::heap_bytes).sum::<usize>())
                 .saturating_add(vec_cap_bytes(&inp.spellcheck_skip))
                 .saturating_add(inp.concealed_override.as_ref().map_or(0, vec_cap_bytes))
                 .saturating_add(inp.replacements_override.as_ref().map_or(0, |v| {

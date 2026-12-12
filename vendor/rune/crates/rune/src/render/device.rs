@@ -31,14 +31,24 @@ pub struct Gpu {
     /// `device` so dropping the last `Gpu` for a device evicts cached GPU handles before
     /// `device` drops, while keeping `Gpu` destructurable without `impl Drop for Gpu`.
     pub(super) pipelines: super::pipelines::cache::DevicePipelineGuard,
+    /// Per-device off-UI-thread image texture upload worker guard. Declared ahead of `device` so
+    /// dropping `Gpu` unregisters the worker, evicts resident image handles, and joins every
+    /// active upload task strictly before `wgpu::Device` drops (#6107).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) image_uploader: rune_render::ImageUploadGuard,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     /// Cached adapter backend so per-frame checks avoid `adapter.get_info()` heap allocations.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) backend: wgpu::Backend,
+    /// Cached adapter PCI vendor ID so per-frame and trim checks avoid `adapter.get_info()` heap allocations.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) vendor: u32,
     /// Static reason when this adapter forces whole frames (no partial damage / `Present1` rects).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) whole_frames_reason: Option<&'static str>,
+    /// Whether fixed-scale text glides may evaluate per-pixel Windfoil outlines on this adapter.
+    pub(super) outline_gliding: bool,
     /// Shared device-lost and uncaptured-error callback state (`gpu_loss`).
     pub(super) callbacks: super::gpu_loss::GpuCallbacks,
     /// D3D12 removes a device before wgpu hears of it (`Gpu::is_lost`).
@@ -47,6 +57,9 @@ pub struct Gpu {
     pub(super) lease: std::sync::Arc<crate::compose::Lease>,
     /// Process-unique key for this GPU's device (`Frame::device_key`), shared by attached renderers.
     pub(super) device_key: crate::compose::DeviceKey,
+    /// Monotonic frame counter for periodic non-blocking encoder polling (`EncoderPoll::Periodic`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) encoder_poll_counter: std::sync::atomic::AtomicU32,
 }
 
 /// Latched process-wide once a Linux direct-driver Vulkan instance fails to serve a device or

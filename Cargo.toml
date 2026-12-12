@@ -1,6 +1,6 @@
 [package]
 name = "rex-rune"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -65,9 +65,9 @@ rexrs = { git = "https://github.com/a10y/rexrs", rev = "780be3f9f0455c758273e571
 # Defaults are off, so `x11` (a default upstream) is named to keep X11 windows.
 # `wayland-csd-frame` (a default upstream since Rune #4144) stays off: Rex draws its own
 # borderless frame on Linux, so Rune's Adwaita client-side frame is never shown.
-rune = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", default-features = false, features = ["accessibility", "dbus", "metal-backend", "svg", "tooling", "x11"], optional = true }
-rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", optional = true }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", optional = true }
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", default-features = false, features = ["accessibility", "dbus", "metal-backend", "svg", "tooling", "x11"], optional = true }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", optional = true }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -134,10 +134,10 @@ rexrs = { path = "vendor/rexrs" }
 # Wayland frame is created hidden and never drawn. With nothing in the graph using it, that patch
 # would be a `[[patch.unused]]` entry the offline Nix vendor tree cannot resolve, so it is left
 # out. Add it back with the feature.
-winit = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
-parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
-naga = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
+winit = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
+parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
+naga = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
 # The pinned C image iterator exposed through a safe Rust render wrapper.
 ghostty-vt = { path = "vendor/ghostty-vt" }
 # Installed families must survive fontconfig substitution (vendor/fontique/REX-RUNE.md).

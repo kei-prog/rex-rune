@@ -26,3 +26,8 @@ def generate_args():
     # prints it too, so read both streams rather than assume one.
     result = subprocess.run(["minisign", "-h"], capture_output=True, text=True)
     return ["-E"] if ed25519_flag(result.stdout + result.stderr) else []
+
+
+if __name__ == "__main__":
+    # The release workflow needs the same optional flag for its throwaway key.
+    print(*generate_args())

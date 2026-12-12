@@ -95,11 +95,14 @@ pub(in crate::runtime::commit::apply) fn carry_live_bindings(
                     crate::live::Property::Opacity => scene.snap(old.id, prop::OPACITY, nodes[i].vis.opacity),
                     crate::live::Property::Rotation => scene.snap(old.id, prop::ROTATION, nodes[i].vis.rotate),
                     crate::live::Property::RotateY => scene.snap(old.id, P_ROTATE_Y, nodes[i].vis.rotate_y),
+                    crate::live::Property::RotateX => scene.snap(old.id, P_ROTATE_X, nodes[i].vis.rotate_x),
                     crate::live::Property::Blur => scene.snap(old.id, prop::BLUR, nodes[i].vis.blur),
                     crate::live::Property::Trim => { scene.store_mut().remove(old.id, P_TRIM); }
                     crate::live::Property::MotionBlur => { scene.store_mut().remove(old.id, P_MOTION_BLUR); }
                     crate::live::Property::MotionBlurAffine => { scene.store_mut().remove(old.id, P_MOTION_BLUR_AFFINE); }
                     crate::live::Property::IconProgress => { scene.store_mut().remove(old.id, P_ICON_PROGRESS); }
+                    crate::live::Property::ConicAngle => { scene.store_mut().remove(old.id, P_CONIC_ANGLE); }
+                    crate::live::Property::DashPhase => { scene.store_mut().remove(old.id, P_DASH_PHASE); }
                     crate::live::Property::WidthFrac => { scene.store_mut().remove(old.id, P_W_FRAC); }
                     crate::live::Property::HeightFrac => { scene.store_mut().remove(old.id, P_H_FRAC); }
                     crate::live::Property::Width => { scene.store_mut().remove(old.id, P_LIVE_W); }

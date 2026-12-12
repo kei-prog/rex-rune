@@ -27,7 +27,10 @@ use crate::platform::ios::picker::IosModalPick;
 use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
 
-use super::{ViewCell, ViewInner, cell_ptr, lifecycle, retain_live_view, selection, share, uiview};
+use super::{
+    ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, large_content, lifecycle,
+    pointer, retain_live_view, selection, share, uiview,
+};
 
 pub(super) enum ActiveModalPicker {
     Document(ActivePicker),
@@ -212,13 +215,17 @@ unsafe fn step_view_inner(
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
     let mut pending_selection_ui = selection::PendingSelectionUi::default();
+    let mut pending_pointer = pointer::PendingPointerUi::default();
+    let mut pending_drag_drop_teardown = false;
+    let mut pending_system_chrome: Option<crate::SystemChrome> = None;
+    let mut pending_large_content_teardown = false;
     let mut pending = PendingModal::default();
-    cell.pump.dispatch(event, |next_event| {
+    cell.pump.dispatch_handled(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
-            return;
+            return false;
         };
         let Some(inner) = guard.as_mut() else {
-            return;
+            return true;
         };
         // SAFETY: `view` is live on the main thread (either strongly retained or inside `dealloc`).
         #[cfg(feature = "accessibility")]
@@ -230,6 +237,10 @@ unsafe fn step_view_inner(
                 next_event,
                 &mut pending_text_effects,
                 &mut pending_selection_ui,
+                &mut pending_pointer,
+                &mut pending_drag_drop_teardown,
+                &mut pending_system_chrome,
+                &mut pending_large_content_teardown,
                 &mut pending_notifications,
             )
         };
@@ -242,6 +253,10 @@ unsafe fn step_view_inner(
                 next_event,
                 &mut pending_text_effects,
                 &mut pending_selection_ui,
+                &mut pending_pointer,
+                &mut pending_drag_drop_teardown,
+                &mut pending_system_chrome,
+                &mut pending_large_content_teardown,
             )
         };
         if let Some(p) = pick.pick
@@ -254,7 +269,46 @@ unsafe fn step_view_inner(
         {
             pending.share = Some(s);
         }
+        true
     });
+    let teardown_context_menu = pending_pointer.teardown;
+    if let Some(chrome) = pending_system_chrome {
+        cell.system_chrome
+            .store(chrome.to_packed_u16(), std::sync::atomic::Ordering::Release);
+        if cell.slot.is_alive() {
+            // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+            // orientation/status-bar callbacks cannot double-borrow `ViewCell`.
+            unsafe { crate::platform::ios::chrome::sync_view_controller_chrome(view, chrome) };
+        }
+    }
+    if !pending_pointer.is_empty() {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // `UIPointerInteractionDelegate` callbacks cannot double-borrow `ViewCell`.
+        unsafe {
+            pointer::flush_ui(&cell.pointer_host, view, pending_pointer, cell.slot.is_alive());
+        }
+    }
+    if teardown_context_menu {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // `UIContextMenuInteractionDelegate` callbacks cannot double-borrow `ViewCell`.
+        unsafe {
+            context_menu::teardown(&cell.context_menu_host, view);
+        }
+    }
+    if pending_drag_drop_teardown {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // `UIDragInteraction` / `UIDropInteraction` teardown cannot double-borrow `ViewCell`.
+        unsafe {
+            drag_drop::teardown(&cell.drag_drop_host, view);
+        }
+    }
+    if pending_large_content_teardown {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // `UILargeContentViewerInteractionDelegate` callbacks cannot double-borrow `ViewCell`.
+        unsafe {
+            large_content::teardown(&cell.large_content_host, view);
+        }
+    }
     if !pending_selection_ui.is_empty() {
         // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
         // `UIEditMenuInteraction` / alert callbacks cannot double-borrow `ViewCell`.
@@ -292,6 +346,7 @@ unsafe fn step_view_inner(
     pending
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn run_event(
     view: &AnyObject,
     slot: &Arc<WakeSlot>,
@@ -299,6 +354,10 @@ unsafe fn run_event(
     initial: Event,
     text_effects: &mut Vec<SessionEffect>,
     selection_ui: &mut selection::PendingSelectionUi,
+    pending_pointer: &mut pointer::PendingPointerUi,
+    pending_drag_drop_teardown: &mut bool,
+    pending_system_chrome: &mut Option<crate::SystemChrome>,
+    pending_large_content_teardown: &mut bool,
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
 ) -> PendingModal {
     let mut pending = PendingModal::default();
@@ -307,7 +366,12 @@ unsafe fn run_event(
         if matches!(ev, Event::Backgrounded) {
             #[cfg(feature = "accessibility")]
             inner.a11y.reset_throttle();
+            inner.app.drop_hover_leave();
             selection::cancel_all(inner, selection_ui, false);
+        }
+        if matches!(ev, Event::Foregrounded) {
+            // SAFETY: main-thread display-link watchdog re-arm on scene foreground.
+            unsafe { inner.display_link.on_foreground(slot) };
         }
         if matches!(ev, Event::Destroy) {
             // Clear the wake gate and detach observers and sentinel BEFORE running touch-cancel,
@@ -321,6 +385,9 @@ unsafe fn run_event(
             inner.native_views.detach_all();
         }
         let is_wake = matches!(ev, Event::Wake);
+        if is_wake && !inner.state.destroyed {
+            inspect::pump(inner, slot, &mut queue, false);
+        }
         let effects = machine::step(&mut inner.state, ev);
         for effect in effects {
             match effect {
@@ -352,9 +419,15 @@ unsafe fn run_event(
                         );
                         queue.push_back(Event::WindowDetached);
                     } else {
+                        // SAFETY: main-thread display-link watchdog re-arm on layer attach/reattach.
+                        unsafe { inner.display_link.on_foreground(slot) };
+                        inner.inspect.ensure_bound(&inner.waker);
                         #[cfg(feature = "accessibility")]
                         if accessibility::is_assistive_running() {
                             inner.a11y.activate();
+                        }
+                        if let Some(chrome) = inner.app.take_system_chrome_change() {
+                            *pending_system_chrome = Some(chrome);
                         }
                     }
                 }
@@ -364,6 +437,8 @@ unsafe fn run_event(
                     inner.app.resize(viewport, scale);
                 }
                 Effect::DetachSurface => {
+                    inner.app.drop_hover_leave();
+                    inner.inspect.detach(&mut *inner.app);
                     selection::cancel_all(inner, selection_ui, false);
                     let sync = inner.text_sessions.close_all();
                     if let Some(closed) = sync.closed_target {
@@ -382,10 +457,26 @@ unsafe fn run_event(
                 Effect::SetReduceMotion(reduced) => inner.app.set_reduced_motion(reduced),
                 Effect::SetIncreasedContrast(on) => inner.app.set_increased_contrast(on),
                 Effect::SetReducedTransparency(reduced) => inner.app.set_reduced_transparency(reduced),
+                Effect::SetBoldText(on) => inner.app.set_bold_text(on),
+                Effect::SetButtonShapes(on) => inner.app.set_button_shapes(on),
+                Effect::SetDifferentiateWithoutColor(on) => inner.app.set_differentiate_without_color(on),
+                Effect::SetInvertColors(on) => inner.app.set_invert_colors(on),
                 Effect::SetTextScale(scale) => inner.app.set_text_scale(scale),
+                Effect::SetHourCycle(cycle) => inner.app.set_hour_cycle(cycle),
+                Effect::SetLargeContentViewerEnabled(on) => {
+                    inner.app.set_large_content_viewer_enabled(on);
+                }
                 Effect::SetSafeArea(insets) => inner.app.set_safe_area(insets),
                 Effect::SetKeyboardInset(points) => inner.app.set_keyboard_inset(points),
+                Effect::AnimateKeyboardInset { target, duration_secs, curve } => {
+                    inner.app.animate_keyboard_inset(target, duration_secs, curve);
+                }
                 Effect::SetDisplayFeatures(features) => inner.app.set_display_features(features),
+                Effect::SetNetworkStatus(status) => {
+                    if inner.app.set_network_status(status) && inner.state.can_draw() {
+                        queue.push_back(Event::Wake);
+                    }
+                }
                 Effect::SetVisible(visible) => inner.app.set_visible(visible),
                 Effect::SetActive(active) => inner.app.set_active(active),
                 Effect::TrimMemory {
@@ -393,6 +484,12 @@ unsafe fn run_event(
                     memory_warning,
                 } => {
                     if inner.app.trim_memory(all, memory_warning) && inner.state.can_draw() {
+                        queue.push_back(Event::Wake);
+                    }
+                }
+                Effect::ClockChanged(kind) => {
+                    inner.app.notify_clock_change(kind);
+                    if inner.state.can_draw() {
                         queue.push_back(Event::Wake);
                     }
                 }
@@ -416,6 +513,21 @@ unsafe fn run_event(
                     crate::input::time::record_last(now);
                     let _input = crate::input::time::scope(Some(arrived));
                     inner.app.touch(id, phase, x, y, time_secs, telemetry);
+                }
+                Effect::PointerHover { x, y, telemetry } => {
+                    let now = crate::time::now();
+                    crate::input::time::record_last(now);
+                    let _input = crate::input::time::scope(Some(now));
+                    if inner.app.pointer_hover(x, y, telemetry) {
+                        queue.push_back(Event::Wake);
+                    }
+                    pending_pointer.sync_target = Some(inner.app.pointer_target_at(x, y));
+                }
+                Effect::PointerLeave => {
+                    if inner.app.pointer_leave() {
+                        queue.push_back(Event::Wake);
+                    }
+                    pending_pointer.sync_target = Some(crate::runtime::PointerTarget::default());
                 }
                 Effect::StartDisplayLink => {
                     // SAFETY: main-thread display-link control.
@@ -488,6 +600,7 @@ unsafe fn run_event(
                                 );
                             }
                         }
+                        let dismiss_kb = inner.app.take_keyboard_dismiss_request();
                         if let Some(snapshot) = inner.app.sample_text_session() {
                             let sync = inner.text_sessions.sync(snapshot);
                             if let Some(closed) = sync.closed_target {
@@ -495,7 +608,18 @@ unsafe fn run_event(
                             }
                             text_effects.extend(sync.effects);
                         }
+                        if dismiss_kb
+                            && let Some(effect) = inner.text_sessions.dismiss_active()
+                        {
+                            text_effects.push(effect);
+                        }
                         selection::sync_after_frame(inner, selection_ui);
+                        if inner.state.hovering {
+                            pending_pointer.sync_target = Some(inner.app.current_pointer_target());
+                        }
+                        if let Some(chrome) = inner.app.take_system_chrome_change() {
+                            *pending_system_chrome = Some(chrome);
+                        }
                         if inner.active_picker.is_none()
                             && pending.pick.is_none()
                             && let Some(req) = inner.app.take_file_dialog()
@@ -507,6 +631,7 @@ unsafe fn run_event(
                         {
                             pending.share = Some(shown);
                         }
+                        inspect::pump(inner, slot, &mut queue, true);
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
                             wake_after_secs: frame.wake_after_secs,
@@ -521,6 +646,10 @@ unsafe fn run_event(
                 }
                 Effect::Shutdown => {
                     slot.mark_destroying();
+                    inner.inspect.shutdown(&mut *inner.app);
+                    pending_pointer.teardown = true;
+                    *pending_drag_drop_teardown = true;
+                    *pending_large_content_teardown = true;
                     selection::cancel_all(inner, selection_ui, true);
                     let sync = inner.text_sessions.close_all();
                     if let Some(closed) = sync.closed_target {
@@ -537,6 +666,7 @@ unsafe fn run_event(
                     if let Some(active) = inner.active_picker.take() {
                         active.dismiss_and_cleanup();
                     }
+                    inner.network_monitor = None;
                     inner.security_scopes.clear();
                     // SAFETY: main-thread teardown of QuartzCore link, sentinel, and observers.
                     unsafe {
