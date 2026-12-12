@@ -773,6 +773,19 @@ impl Workspace {
                 .enabled(self.can_enter_copy_mode())
                 .keywords("vim scrollback select yank visual")
                 .section(1),
+            Command::action("pane.hints", G, "Link hints", super::hints::ACTION)
+                .enabled(self.can_enter_link_hints())
+                .keywords("url path open jump keyboard")
+                .section(1),
+            Command::new(
+                "pane.hints.copy",
+                G,
+                "Copy link or code hint",
+                Intent::ClientAction(super::hints::ACTION, json!({"action": "copy"})),
+            )
+            .enabled(self.can_enter_link_hints())
+            .keywords("url path code command snippet clipboard copy")
+            .section(1),
             Command::action("pane.search", G, "Search terminal…", actions::SEARCH)
                 .keywords("find")
                 .section(1),

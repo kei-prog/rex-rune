@@ -145,9 +145,9 @@ impl Workspace {
         self.copy_mode.as_ref().map(Session::chip_label)
     }
 
-    /// Whether either copy mode or a host key mode is showing in the mode chip.
+    /// Whether copy mode, link hints, or a host key mode is showing in the mode chip.
     pub fn has_mode_chip(&self) -> bool {
-        self.in_copy_mode() || self.key_mode().is_some()
+        self.in_copy_mode() || self.in_link_hints() || self.key_mode().is_some()
     }
 
     /// Whether the focused pane can currently enter copy mode.
@@ -223,6 +223,7 @@ impl Workspace {
         // Keep `forwarded` intact so key-up releases for keys pressed before entering copy
         // mode (such as Ctrl/Shift from Ctrl+Shift+X on kitty key-release clients) still drain.
         self.exit_copy_mode();
+        self.exit_link_hints();
         self.cancel_layer_drag();
         self.cancel_rearrange();
         self.drop_hover = None;

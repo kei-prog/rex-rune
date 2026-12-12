@@ -525,6 +525,7 @@ fn lock_key_reaches_terminal(s: &Workspace, tx: &Tx) -> bool {
         && s.bindings.sequence.depth == 0
         && !in_exclusive_mode(s)
         && !s.in_copy_mode()
+        && !s.in_link_hints()
         && tx.focused().is_none_or(|key| key == TERMINAL_FOCUS)
 }
 
@@ -670,6 +671,12 @@ pub fn on_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // The main view consumes both shortcuts (including sequence prefixes) and PTY keys.
     s.last_keypress = Some(std::time::Instant::now());
+    if s.in_link_hints()
+        && (matches!(ev.key, Key::Escape | Key::Backspace)
+            || !(ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo))
+    {
+        return s.link_hints_key(ev, tx);
+    }
     if dispatch(s, ev, tx, false) {
         return true;
     }
@@ -677,6 +684,9 @@ pub fn on_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Left untaken, the system's window menu acts on them instead of the program.
     if window_key.is_some() {
         return false;
+    }
+    if s.in_link_hints() {
+        return s.link_hints_key(ev, tx);
     }
     if s.in_copy_mode() {
         return s.copy_mode_key(ev, tx);
@@ -781,7 +791,7 @@ pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let Some(Forwarded { composed, .. }) = s.forwarded.remove(&identity) else {
-        return consumed || s.in_copy_mode() || s.panel.is_none();
+        return consumed || s.in_copy_mode() || s.in_link_hints() || s.panel.is_none();
     };
     if let Some(term) = s.active_terminal_mut()
         && term.status().live
@@ -836,7 +846,7 @@ pub fn on_ime(s: &mut Workspace, ime: &Ime, _: &mut Tx) -> bool {
         // composition cancelled by the recorder) must never become terminal paste.
         return true;
     }
-    if s.in_copy_mode() {
+    if s.in_copy_mode() || s.in_link_hints() {
         if let Some(term) = s.active_terminal_mut() {
             term.preedit.clear();
         }

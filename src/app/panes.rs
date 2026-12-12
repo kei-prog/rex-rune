@@ -486,7 +486,8 @@ fn pane_card(
                     .terminal
                     .cursor_force
                     .then(|| s.settings.terminal.cursor_style.shape()),
-                ime: (keyboard && !s.copy_mode_on(&key)).then(|| s.terminal_option_as_alt()),
+                ime: (keyboard && !s.copy_mode_on(&key) && !s.link_hints_on(&key))
+                    .then(|| s.terminal_option_as_alt()),
                 colors,
             };
             let (k1, k2, k3) = (key.clone(), key.clone(), key.clone());
@@ -556,6 +557,9 @@ fn pane_card(
                     };
                     if d.phase == Phase::Down {
                         s.clear_focus_history_walk();
+                        if s.in_link_hints() {
+                            s.exit_link_hints();
+                        }
                     }
                     if s.in_copy_mode() {
                         if button == "middle" {
@@ -784,6 +788,9 @@ fn pane_card(
                     let mut visible = in_copy && lines != 0.;
                     if lines != 0. {
                         s.clear_focus_history_walk();
+                        if s.in_link_hints() {
+                            s.exit_link_hints();
+                        }
                         if in_copy {
                             s.copy_mode_scroll(lines as i32);
                         } else if let Some(t) = s.terminals.get_mut(&k3) {
@@ -846,6 +853,19 @@ fn pane_card(
             // The grid and Find share one layout box, but the bar is not a child
             // of the grid's pointer target and cannot send mouse input to a program.
             let content = el().grow(1.).w_full().min_h(0.).child(grid);
+            let content = match s
+                .link_hints
+                .as_ref()
+                .filter(|session| cx.focused && session.key == key)
+            {
+                Some(session) => content.child(super::hints::overlay(
+                    session,
+                    m.cell,
+                    t.display_row(m.cell),
+                    t.visible_rows(m.cell),
+                )),
+                None => content,
+            };
             let content = match t.search.as_ref().filter(|_| cx.focused) {
                 Some(edit) => {
                     let above = if headed { CARD_HEADER + clear } else { 0. } + lead + top;

@@ -73,6 +73,7 @@ enum Handler {
     ReturnToTiles,
     CloseLayer,
     CopyMode,
+    LinkHints,
     Copy,
     Paste,
     Reconnect,
@@ -165,6 +166,7 @@ specs! {
     "pane.return_to_tiles" => ReturnToTiles,
     "pane.close_layer" => CloseLayer,
     super::copy_mode::ACTION => CopyMode,
+    super::hints::ACTION => LinkHints,
     "pane.copy" => Copy,
     "pane.paste" => Paste,
     "pane.reconnect" => Reconnect,
@@ -306,6 +308,7 @@ impl Spec {
                 "Use rex capture instead; remote actions cannot change this computer's clipboard.",
             ),
             CopyMode => Remote::Never("Only the person at this computer can enter copy mode."),
+            LinkHints => Remote::Never("Only the person at this computer can use link hints."),
             SendKey => Remote::Never("Use rex send-key instead."),
             NewSession => Remote::Never("Use rex new instead."),
             NewTab => Remote::Never("Use rex window new instead."),
@@ -546,6 +549,7 @@ impl Spec {
             Handler::ReturnToTiles => "Return pane to tiles",
             Handler::CloseLayer => "Close floating layer",
             Handler::CopyMode => "Copy mode",
+            Handler::LinkHints => "Link hints",
             Handler::Copy => "Copy selection",
             Handler::Paste => "Paste",
             Handler::Reconnect => "Reconnect terminal",
@@ -685,6 +689,7 @@ impl Spec {
             | Handler::ReturnToTiles
             | Handler::CloseLayer => "Panes",
             Handler::CopyMode
+            | Handler::LinkHints
             | Handler::Copy
             | Handler::Paste
             | Handler::SelectAll
@@ -706,6 +711,17 @@ impl Spec {
             return Some(
                 json!({"type":"object","properties":{"view":{"type":"string","enum":["priority","session"]}},"additionalProperties":false}),
             );
+        }
+        if matches!(self.handler, Handler::LinkHints) {
+            return Some(json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["open", "copy"]},
+                    "scope": {"type": "string", "enum": ["links", "code", "all"]},
+                    "target": {"type": "string", "enum": ["links", "code", "all"]}
+                },
+                "additionalProperties": false
+            }));
         }
         if matches!(self.handler, Handler::FocusHistoryReverse) {
             return Some(json!({
@@ -799,6 +815,7 @@ impl Spec {
                     || object.len() == 1
                         && matches!(args["view"].as_str(), Some("priority" | "session"))
             }
+            Handler::LinkHints => super::hints::parse_args(args).is_some(),
             Handler::FocusHistoryReverse => {
                 object.is_empty()
                     || object.len() == 1
@@ -993,6 +1010,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
             s.focused_layer_action(verb);
         }
         Handler::CopyMode => s.enter_copy_mode(tx),
+        Handler::LinkHints => s.enter_link_hints(args, tx),
         Handler::Copy => {
             if s.yank_copy_mode_selection() {
                 return true;
@@ -1268,6 +1286,16 @@ pub fn binding_title(binding: &rexrs::api::client::Binding) -> String {
                 args["view"].as_str().unwrap_or_default()
             )
         }
+        super::hints::ACTION => match (
+            args["action"].as_str(),
+            args.get("target")
+                .or_else(|| args.get("scope"))
+                .and_then(Value::as_str),
+        ) {
+            (_, Some("code")) => "Copy code hint".into(),
+            (Some("copy"), _) => "Copy link or code hint".into(),
+            _ => title.into(),
+        },
         FOCUS_HISTORY_REVERSE => match args["scope"].as_str() {
             Some("pane") => "Previous focused pane in tab".into(),
             Some("tab") => "Previous focused tab".into(),

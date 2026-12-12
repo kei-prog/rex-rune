@@ -117,6 +117,7 @@ pub struct Workspace {
     pub layer_drag: Option<super::floating_drag::LayerDrag>,
     pub(super) rearrange: super::drag::State,
     pub copy_mode: Option<super::copy_mode::Session>,
+    pub link_hints: Option<super::hints::Session>,
     /// Keys whose press went to a terminal, with what that press sent.
     pub forwarded: HashMap<super::bindings::Identity, super::input::Forwarded>,
     pub bindings: super::bindings::State,
@@ -413,6 +414,7 @@ impl Workspace {
             layer_drag: None,
             rearrange: Default::default(),
             copy_mode: None,
+            link_hints: None,
             forwarded: HashMap::new(),
             bindings: Default::default(),
             local_keymap,
@@ -962,6 +964,7 @@ impl Workspace {
             self.revalidate_key_modes();
         }
         self.reconcile_copy_mode();
+        self.reconcile_link_hints();
         self.reconcile_focus_history(index, tx);
         for reply in session_close_checks {
             self.finish_session_close_check(index, reply, tx);
@@ -1756,6 +1759,7 @@ impl Workspace {
         if method.starts_with("session.focus") {
             self.cancel_rearrange();
             self.exit_copy_mode();
+            self.exit_link_hints();
             self.bindings.sequence.clear();
         }
         let Some(session) = self.model().selected.clone() else {
@@ -1905,6 +1909,7 @@ impl Workspace {
         self.leave_for_server(tx);
         self.clear_focus_history_walk();
         self.exit_copy_mode();
+        self.exit_link_hints();
         self.bindings.sequence.clear();
         self.observe_navigation();
         self.navigation.cancel();
@@ -2294,6 +2299,7 @@ impl Workspace {
             }
             Intent::NewWindow => {
                 self.exit_copy_mode();
+                self.exit_link_hints();
                 if let Some(session) = self.model().selected.clone() {
                     let from = self.focused_block();
                     let layout = self.new_terminal(self.active);
@@ -2310,6 +2316,7 @@ impl Workspace {
             }
             Intent::Split(direction) => {
                 self.exit_copy_mode();
+                self.exit_link_hints();
                 if let (Some(session), Some(block)) =
                     (self.model().selected.clone(), self.focused_block())
                 {
@@ -2362,6 +2369,7 @@ impl Workspace {
             Intent::Settings => {
                 self.cancel_slot_drag();
                 self.exit_copy_mode();
+                self.exit_link_hints();
                 self.cancel_layer_drag();
                 self.cancel_rearrange();
                 self.leave_install_dialog();
@@ -2496,6 +2504,7 @@ impl Workspace {
         }
         self.clear_focus_history_walk();
         self.exit_copy_mode();
+        self.exit_link_hints();
         self.navigation.cancel();
         if self.panel.is_some() {
             self.close_panel(tx);
@@ -3005,6 +3014,7 @@ impl Workspace {
         self.cancel_slot_drag();
         self.clear_focus_history_walk();
         self.exit_copy_mode();
+        self.exit_link_hints();
         self.cancel_layer_drag();
         self.cancel_rearrange();
         let target = self.panel.as_ref().and_then(|p| p.target.clone());
@@ -3070,6 +3080,7 @@ impl Workspace {
         self.cancel_slot_drag();
         self.clear_focus_history_walk();
         self.exit_copy_mode();
+        self.exit_link_hints();
         self.cancel_layer_drag();
         self.cancel_rearrange();
         self.leave_install_dialog();

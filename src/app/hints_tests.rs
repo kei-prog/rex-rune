@@ -1,0 +1,220 @@
+//! Headless UI tests for keyboard link & code hints (`pane.hints`).
+use super::*;
+use crate::app::{actions, hints};
+use rex_rune::{
+    connection::{Command, Connection, HostCommand, TerminalSender},
+    keymap::Overrides,
+    terminal::Renderer,
+};
+use rune::{Key, KeyEvent, Mods};
+use serde_json::json;
+use std::sync::Arc;
+
+fn attach_pane(
+    ws: &mut Workspace,
+    block: &str,
+    cols: u16,
+    rows: u16,
+    output: &str,
+) -> flume::Receiver<HostCommand> {
+    let (tx, rx) = flume::unbounded();
+    let connection = Connection {
+        model: Default::default(),
+        commands: TerminalSender::new(tx, "s".into(), block.into()),
+        wake: flume::unbounded().1,
+    };
+    let mut terminal = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+        cols,
+        rows,
+        max_scrollback: 0,
+    })
+    .unwrap();
+    terminal.vt_write(output.as_bytes());
+    let frame = Renderer::new().unwrap().frame(&terminal).unwrap();
+    {
+        let mut m = connection.model.lock().unwrap();
+        m.connected = true;
+        m.control_connected = true;
+        m.frame = Some(Arc::new(frame));
+    }
+    let key = ws.term_key(block);
+    let mut term = crate::app::term::Term::new(connection.clone());
+    term.refresh();
+    ws.terminals.insert(key, term);
+    ws.hosts[0].model.visible = true;
+    ws.hosts[0].model.terminals.insert(block.into(), connection);
+    *ws.hosts[0].connection.model.lock().unwrap() = ws.hosts[0].model.clone();
+    rx
+}
+
+fn key_text(ch: &str, mods: Mods) -> KeyEvent {
+    KeyEvent {
+        key: Key::Text(ch.into()),
+        mods,
+    }
+}
+
+#[test]
+fn link_hints_open_url_via_keyboard_without_leaking_to_pty() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    ws.settings.shortcut_file.overrides = Overrides::parse(&json!([
+        {"keys": "alt+f", "action": hints::ACTION},
+        {"keys": "alt+shift+f", "action": hints::ACTION, "args": {"action": "copy"}}
+    ]));
+    ws.local_keymap = actions::resolve(&ws.settings.shortcut_file.overrides);
+    ws.keymap_generation += 1;
+    let rx = attach_pane(
+        &mut ws,
+        "block:b",
+        100,
+        10,
+        "docs https://example.com/one and https://example.com/two\r\n",
+    );
+
+    let mut rt = runtime_at(ws, (1024., 700.));
+    rt.frame(1. / 60.);
+
+    // Activate link hints with Alt+F.
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    rt.key(key_text("f", alt));
+    rt.frame(1. / 60.);
+    assert!(rt.state.in_link_hints());
+    assert_eq!(
+        rt.state.link_hints_chip_label().as_deref(),
+        Some("hints · open")
+    );
+    assert!(has(&rt, "hint-badge:a"));
+    assert!(has(&rt, "hint-badge:s"));
+
+    // Type 's' to open the second URL.
+    rt.key(key_text("s", Mods::default()));
+    rt.frame(1. / 60.);
+    assert!(!rt.state.in_link_hints());
+    assert_eq!(rt.state.opened_links, ["https://example.com/two"]);
+
+    // Verify no keystrokes leaked to the PTY.
+    let leaked_keys = rx
+        .try_iter()
+        .filter(|cmd| {
+            matches!(
+                cmd,
+                HostCommand::Terminal {
+                    command: Command::Key(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(leaked_keys, 0, "leaked PTY keys: {leaked_keys}");
+
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn copy_hints_copy_code_snippet_to_clipboard_and_escape_cancels() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    let rx = attach_pane(
+        &mut ws,
+        "block:b",
+        100,
+        10,
+        "visit https://example.com\r\n```sh\r\n$ cargo test --locked\r\n```\r\n",
+    );
+
+    let mut rt = runtime_at(ws, (1024., 700.));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(1. / 60.);
+
+    // Enter copy hints mode (`action: "copy"` includes both links and code blocks).
+    rt.update(|s, tx| s.enter_link_hints(&json!({"action": "copy"}), tx));
+    rt.frame(1. / 60.);
+    assert!(rt.state.in_link_hints());
+    assert_eq!(
+        rt.state.link_hints_chip_label().as_deref(),
+        Some("hints · copy")
+    );
+    let session = rt.state.link_hints.as_ref().expect("active hints");
+    assert_eq!(session.hints.len(), 2);
+    let code_label = session.hints[1].label.clone();
+
+    // Pressing Escape cancels cleanly without copying.
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1. / 60.);
+    assert!(!rt.state.in_link_hints());
+    assert!(clipboard.text().is_none());
+
+    // Enter again and select the code snippet label.
+    rt.update(|s, tx| s.enter_link_hints(&json!({"action": "copy"}), tx));
+    rt.frame(1. / 60.);
+    for ch in code_label.chars() {
+        rt.key(key_text(&ch.to_string(), Mods::default()));
+    }
+    rt.frame(1. / 60.);
+    assert!(!rt.state.in_link_hints());
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("cargo test --locked")
+    );
+
+    let leaked_keys = rx
+        .try_iter()
+        .filter(|cmd| {
+            matches!(
+                cmd,
+                HostCommand::Terminal {
+                    command: Command::Key(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(leaked_keys, 0, "leaked PTY keys: {leaked_keys}");
+
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn link_hints_backspace_restores_filtered_labels() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    // Emit 28 URLs so labels become 2 characters long.
+    let mut output = String::new();
+    for i in 0..28 {
+        output.push_str(&format!("https://ex.test/{i} "));
+        if (i + 1) % 4 == 0 {
+            output.push_str("\r\n");
+        }
+    }
+    let _rx = attach_pane(&mut ws, "block:b", 120, 12, &output);
+    let mut rt = runtime_at(ws, (1024., 700.));
+    rt.frame(1. / 60.);
+
+    rt.update(|s, tx| s.enter_link_hints(&json!({}), tx));
+    rt.frame(1. / 60.);
+    let first_label = rt.state.link_hints.as_ref().expect("active hints").hints[0]
+        .label
+        .clone();
+    assert_eq!(first_label.len(), 2);
+
+    let first_ch = first_label.chars().next().unwrap().to_string();
+    rt.key(key_text(&first_ch, Mods::default()));
+    rt.frame(1. / 60.);
+    assert!(rt.state.in_link_hints());
+    assert_eq!(rt.state.link_hints.as_ref().unwrap().typed, first_ch);
+
+    rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    });
+    rt.frame(1. / 60.);
+    assert!(rt.state.in_link_hints());
+    assert!(rt.state.link_hints.as_ref().unwrap().typed.is_empty());
+
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
