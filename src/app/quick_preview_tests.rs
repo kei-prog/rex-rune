@@ -84,8 +84,8 @@ fn link_hints_route_urls_and_local_files_with_line_col_to_quick_preview() {
             ..Place::default()
         },
     );
-    let output = format!("open https://example.com/a and {}:42:7\r\n", file.display());
-    let _rx = attach_pane(&mut ws, "block:b", 120, 8, &output);
+    let output = "open https://example.com/a and ./report.html:42:7\r\n";
+    let _rx = attach_pane(&mut ws, "block:b", 120, 8, output);
     let mut rt = runtime_at(ws, (1024., 700.));
     rt.frame(1. / 60.);
 
@@ -116,15 +116,21 @@ fn link_hints_route_urls_and_local_files_with_line_col_to_quick_preview() {
         mods: Mods::default(),
     });
     rt.frame(1. / 60.);
+    let file_spawn = rt
+        .state
+        .quick_preview
+        .spawned
+        .last()
+        .expect("local file quick preview spawned");
     assert_eq!(
-        rt.state.quick_preview.spawned.last(),
-        Some(&SpawnRecord {
-            command: vec!["/usr/local/bin/quick-web-preview".into()],
-            target: file.display().to_string(),
-            line: Some(42),
-            col: Some(7),
-        })
+        file_spawn.command,
+        vec!["/usr/local/bin/quick-web-preview".to_owned()]
     );
+    assert_eq!(
+        std::fs::canonicalize(&file_spawn.target).unwrap(),
+        std::fs::canonicalize(&file).unwrap()
+    );
+    assert_eq!((file_spawn.line, file_spawn.col), (Some(42), Some(7)));
 
     // 3. When quick_preview fails, fall back cleanly to desktop opener.
     rt.state.quick_preview.fail_spawn = true;
@@ -260,11 +266,8 @@ fn ctrl_click_routes_local_file_and_rejects_disallowed_osc8_scheme() {
             ..Place::default()
         },
     );
-    let output = format!(
-        "see {}:12:4 and \x1b]8;;ssh://evil.example\x1b\\bad\x1b]8;;\x1b\\\r\n",
-        file.display()
-    );
-    let _rx = attach_pane(&mut ws, "block:b", 120, 4, &output);
+    let output = "see ./notes.md:12:4 and \x1b]8;;ssh://evil.example\x1b\\bad\x1b]8;;\x1b\\\r\n";
+    let _rx = attach_pane(&mut ws, "block:b", 120, 4, output);
     let mut rt = runtime_at(ws, (1024., 700.));
     rt.frame(1. / 60.);
 
@@ -277,18 +280,20 @@ fn ctrl_click_routes_local_file_and_rejects_disallowed_osc8_scheme() {
         .expect("local file target under Ctrl+click");
     assert!(link.uri.contains("notes.md:12:4"));
     rt.update(|s, tx| s.open_clicked_target(key.clone(), target, tx));
+    assert_eq!(rt.state.quick_preview.spawned.len(), 1);
+    let clicked = &rt.state.quick_preview.spawned[0];
     assert_eq!(
-        rt.state.quick_preview.spawned,
-        [SpawnRecord {
-            command: vec!["/usr/local/bin/quick-web-preview".into()],
-            target: file.display().to_string(),
-            line: Some(12),
-            col: Some(4),
-        }]
+        clicked.command,
+        vec!["/usr/local/bin/quick-web-preview".to_owned()]
     );
+    assert_eq!(
+        std::fs::canonicalize(&clicked.target).unwrap(),
+        std::fs::canonicalize(&file).unwrap()
+    );
+    assert_eq!((clicked.line, clicked.col), (Some(12), Some(4)));
 
     // Disallowed OSC 8 scheme (`ssh://`) must not resolve as a clickable target.
-    let bad_col = (format!("see {}:12:4 and ", file.display()).chars().count() + 1) as f32;
+    let bad_col = ("see ./notes.md:12:4 and ".chars().count() + 1) as f32;
     assert!(
         rt.state
             .terminal_target_at(&key, (bad_col + 0.5) * cell.0, 0.5 * cell.1, cell)
