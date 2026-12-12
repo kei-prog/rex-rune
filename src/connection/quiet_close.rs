@@ -98,6 +98,123 @@ fn idle_shell(model: &HostModel, block: &str) -> bool {
         })
 }
 
+/// True when any pane affected by `closing` appears to be running one of `programs` (matched
+/// against foreground program, executable, script basename/stem, ancestor processes, and activity
+/// app reports). Returns `true` conservatively when `programs` is non-empty and the session's
+/// layout is unvisited/uncached or any affected pane has no observed process metadata yet.
+pub fn matches_program(model: &HostModel, closing: Closing, programs: &[String]) -> bool {
+    if programs.is_empty() {
+        return false;
+    }
+    let Some(blocks) = affected_cached(model, closing) else {
+        return true;
+    };
+    blocks.into_iter().any(|block| {
+        !has_process_metadata(model, block) || block_matches_program(model, block, programs)
+    })
+}
+
+fn has_process_metadata(model: &HostModel, block: &str) -> bool {
+    model.programs.contains_key(block)
+        || model.executables.contains_key(block)
+        || model.scripts.contains_key(block)
+        || model
+            .foreground
+            .get(block)
+            .is_some_and(|pids| !pids.is_empty())
+}
+
+/// True when `block` appears to be running any program named in `programs`.
+pub fn block_matches_program(model: &HostModel, block: &str, programs: &[String]) -> bool {
+    if programs.is_empty() {
+        return false;
+    }
+    let candidates = model
+        .programs
+        .get(block)
+        .map(String::as_str)
+        .into_iter()
+        .chain(model.executables.get(block).map(String::as_str))
+        .chain(model.scripts.get(block).map(String::as_str))
+        .chain(
+            model
+                .process_ancestors
+                .get(block)
+                .into_iter()
+                .flat_map(|list| list.iter().map(String::as_str)),
+        )
+        .chain(
+            model
+                .activity
+                .get(block)
+                .into_iter()
+                .flat_map(|records| records.values().filter_map(|r| r.app.as_deref())),
+        );
+    for candidate in candidates {
+        if programs
+            .iter()
+            .any(|pattern| matches_program_name(candidate, pattern))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn affected_cached<'a>(model: &'a HostModel, closing: Closing<'a>) -> Option<Vec<&'a str>> {
+    let session = match closing {
+        Closing::Panes { session, .. }
+        | Closing::Tabs { session, .. }
+        | Closing::Session(session) => session,
+    };
+    if model.background_views.contains(session) {
+        return None;
+    }
+    let view = model.views.get(session)?;
+    match closing {
+        Closing::Panes { blocks, .. } => Some(blocks.iter().map(String::as_str).collect()),
+        Closing::Tabs { windows, .. } => {
+            let tabs = windows
+                .iter()
+                .map(|id| {
+                    view.windows
+                        .iter()
+                        .find(|w| w.window_id.as_deref() == Some(id))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            panes_of(tabs.into_iter())
+        }
+        Closing::Session(_) => panes_of(view.windows.iter()),
+    }
+}
+
+fn matches_program_name(candidate: &str, pattern: &str) -> bool {
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    let base = candidate
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(candidate)
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    if base == pat {
+        return true;
+    }
+    const SCRIPT_EXTS: &[&str] = &[
+        ".ts", ".tsx", ".js", ".mjs", ".cjs", ".py", ".sh", ".rb", ".exe", ".cmd",
+    ];
+    SCRIPT_EXTS
+        .iter()
+        .filter_map(|ext| base.strip_suffix(ext))
+        .any(|stem| stem == pat)
+}
+
 #[cfg(test)]
 #[path = "quiet_close_tests.rs"]
 mod tests;

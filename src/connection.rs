@@ -684,6 +684,8 @@ pub struct HostModel {
     pub executables: HashMap<String, String>,
     /// The path of each block's foreground script, for its icon only.
     pub scripts: HashMap<String, String>,
+    /// Program/script names observed on ancestor/child processes of each block.
+    pub process_ancestors: HashMap<String, Vec<String>>,
     /// Each terminal block's foreground process and its ancestors, by pid.
     pub foreground: HashMap<String, Vec<u64>>,
     /// Each terminal block's title, as a program last set it, and the pid that set it.
@@ -802,6 +804,7 @@ impl HostModel {
                 name,
                 executable,
                 script,
+                ancestors,
                 pids,
                 place,
             } => {
@@ -828,6 +831,11 @@ impl HostModel {
                     Some(script) => self.scripts.insert(block.clone(), script),
                     None => self.scripts.remove(&block),
                 };
+                if ancestors.is_empty() {
+                    self.process_ancestors.remove(&block);
+                } else {
+                    self.process_ancestors.insert(block.clone(), ancestors);
+                }
                 if left || self.programs.get(&block) != was.as_ref() {
                     self.progress.remove(&block);
                 }
@@ -883,6 +891,7 @@ impl HostModel {
         self.programs.remove(block);
         self.executables.remove(block);
         self.scripts.remove(block);
+        self.process_ancestors.remove(block);
         self.foreground.remove(block);
         self.titles.remove(block);
         self.places.remove(block);

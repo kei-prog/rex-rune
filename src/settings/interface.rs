@@ -51,6 +51,10 @@ pub struct InterfaceConfig {
     /// When closing a tab, pane or session asks first.
     #[serde(skip_serializing_if = "CloseConfirm::is_default")]
     pub close_confirm: CloseConfirm,
+    /// Optional list of program names (e.g. `["zaly"]`) that still require close confirmation
+    /// even when `close_confirm` is `"never"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close_confirm_programs: Vec<String>,
     /// Share spare toolbar tab-track width; sidebar rows keep their existing layout.
     pub tabs_fill_available_space: bool,
     /// Prefix each tab with its position, the number `client.tab.goto` takes.
@@ -94,6 +98,7 @@ impl Default for InterfaceConfig {
             toolbar: ToolbarBehavior::default(),
             hide_toolbar_buttons: false,
             close_confirm: CloseConfirm::default(),
+            close_confirm_programs: Vec::new(),
             tabs_fill_available_space: false,
             tab_numbers: false,
             tab_icon_count: 1,
@@ -117,6 +122,14 @@ impl InterfaceConfig {
             .pane_padding_vertical
             .filter(|padding| padding.is_finite())
             .map(|padding| padding.clamp(0., 32.));
+        let mut normalized = Vec::with_capacity(self.close_confirm_programs.len());
+        for program in &self.close_confirm_programs {
+            let trimmed = program.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && !normalized.contains(&trimmed) {
+                normalized.push(trimmed);
+            }
+        }
+        self.close_confirm_programs = normalized;
     }
 }
 
@@ -487,5 +500,23 @@ mod tests {
                 word
             );
         }
+    }
+
+    #[test]
+    fn close_confirm_programs_normalizes_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut settings = Settings::default();
+        settings.interface.close_confirm = CloseConfirm::Never;
+        settings.interface.close_confirm_programs = vec![
+            "  Zaly ".into(),
+            String::new(),
+            "zaly".into(),
+            "Nvim".into(),
+        ];
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.interface.close_confirm, CloseConfirm::Never);
+        assert_eq!(loaded.interface.close_confirm_programs, ["zaly", "nvim"]);
     }
 }
