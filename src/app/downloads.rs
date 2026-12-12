@@ -311,11 +311,15 @@ impl Workspace {
             .enumerate()
             .flat_map(|(index, host)| {
                 let label = self.settings.hosts[index].label.as_str();
-                host.model.downloads.iter().map(move |transfer| Row {
-                    host: host.id,
-                    label,
-                    transfer,
-                })
+                host.model
+                    .downloads
+                    .iter()
+                    .filter(|transfer| !self.quick_preview.owns_transfer(host.id, transfer.id))
+                    .map(move |transfer| Row {
+                        host: host.id,
+                        label,
+                        transfer,
+                    })
             })
             .collect();
         rows.sort_by_key(|r| {

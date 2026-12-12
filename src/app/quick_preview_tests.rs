@@ -434,4 +434,8 @@ fn remote_quick_preview_opener_failure_drops_staging_directory_immediately() {
         !download_req.directory.exists(),
         "opener failure must delete staged file and directory immediately"
     );
+    assert!(
+        rt.state.download_rows().is_empty(),
+        "transient quick-preview transfers must not appear in saved download rows"
+    );
 }

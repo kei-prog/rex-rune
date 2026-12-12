@@ -11,7 +11,7 @@ use rex_rune::{
 };
 use rune::Tx;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -41,6 +41,9 @@ pub struct SpawnRecord {
 #[derive(Default)]
 pub struct State {
     pending: HashMap<(HostId, u64), PendingDownload>,
+    /// All transfer IDs created for transient quick-preview staging so they stay out of the
+    /// user-facing Downloads popover/chip even after completion or staging cleanup.
+    owned_transfers: HashSet<(HostId, u64)>,
     /// Completed remote preview directories kept alive until evicted or workspace exit.
     retained: VecDeque<TempDir>,
     #[cfg(test)]
@@ -52,6 +55,10 @@ pub struct State {
 impl State {
     pub fn contains_pending(&self, host_id: HostId, transfer_id: u64) -> bool {
         self.pending.contains_key(&(host_id, transfer_id))
+    }
+
+    pub fn owns_transfer(&self, host_id: HostId, transfer_id: u64) -> bool {
+        self.owned_transfers.contains(&(host_id, transfer_id))
     }
 
     fn retain_staged(&mut self, dir: TempDir) {
@@ -349,6 +356,9 @@ impl Workspace {
         };
         let staging_path = staging_dir.path().to_path_buf();
 
+        self.quick_preview
+            .owned_transfers
+            .insert((pane_key.0, transfer_id));
         self.quick_preview.pending.insert(
             (pane_key.0, transfer_id),
             PendingDownload {
