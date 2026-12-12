@@ -42,6 +42,7 @@ pub struct ChromeState {
     pub library: ThemeLibrary,
     pub palette: Arc<Palette>,
     system_dark: Option<bool>,
+    next_theme_check: Option<std::time::Instant>,
 }
 
 impl ChromeState {
@@ -61,6 +62,7 @@ impl ChromeState {
             library,
             palette,
             system_dark: None,
+            next_theme_check: None,
         }
     }
 
@@ -92,6 +94,26 @@ impl Workspace {
 
     pub fn chrome_choice(&self, slot: ChromeSlot) -> (&ChromeTheme, &ResolvedTheme) {
         self.chrome.library.resolve(slot.chosen(&self.settings))
+    }
+
+    pub(super) fn poll_omarchy(&mut self, now: std::time::Instant, tx: &mut Tx) -> bool {
+        let id = self.current_chrome_slot().chosen(&self.settings);
+        if id.id() != "ghostty:Omarchy" {
+            return false;
+        }
+        if let Some(next) = self.chrome.next_theme_check
+            && now < next
+        {
+            tx.wake_after(next - now);
+            return false;
+        }
+        let delay = std::time::Duration::from_secs(1);
+        self.chrome.next_theme_check = Some(now + delay);
+        tx.wake_after(delay);
+        if self.chrome.library.refresh_ghostty(id, &self.theme_dirs) {
+            return self.sync_chrome(tx);
+        }
+        false
     }
 
     /// Called from Rune's existing frame callback. Rune wakes it on a native appearance
