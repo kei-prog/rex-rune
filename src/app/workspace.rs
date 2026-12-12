@@ -1405,6 +1405,7 @@ impl Workspace {
             term.resize_if_owner(cell);
         }
         self.reconcile_copy_mode_wake(key);
+        self.reconcile_link_hints();
         self.place_find(key);
     }
 

@@ -10,21 +10,29 @@ use rex_rune::{
     },
     layers,
     ports::HostLocality,
+    terminal::Frame,
 };
 use rune::{El, Key, KeyEvent, TextStyle, Tx, el, row, text};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Registered workspace action that activates keyboard link/code hints on the focused pane.
 pub const ACTION: &str = "pane.hints";
 
-/// Active keyboard hint session tied to one focused pane.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Active keyboard hint session tied to one focused pane and captured terminal frame/viewport.
+#[derive(Clone)]
 pub struct Session {
     pub key: (HostId, String),
     pub session: String,
     pub window: String,
     pub epoch: u64,
+    pub frame: Arc<Frame>,
+    pub display_row: u32,
+    pub visible_rows: u32,
+    pub visible_cols: u16,
     pub copy_only: bool,
     pub typed: String,
     pub hints: Vec<LinkHint>,
@@ -205,6 +213,7 @@ impl Workspace {
         let epoch = model.connection_epoch;
 
         let row_end = display_row.saturating_add(visible_rows);
+        let rendered_body_bg = self.term_colors().body(frame.bg, frame.bg_from_program);
         let hints = collect_hints_in_viewport(
             &frame,
             scope,
@@ -213,6 +222,7 @@ impl Workspace {
             home.as_deref(),
             display_row..row_end,
             visible_cols,
+            Some(rendered_body_bg),
         );
         if hints.is_empty() {
             let msg = match scope {
@@ -244,6 +254,10 @@ impl Workspace {
             session: session_id,
             window: window_id,
             epoch,
+            frame,
+            display_row,
+            visible_rows,
+            visible_cols,
             copy_only,
             typed: String::new(),
             hints,
@@ -256,7 +270,8 @@ impl Workspace {
         self.link_hints = None;
     }
 
-    /// Drops an active hint session if the focused pane, tab, session, or host connection changed.
+    /// Drops an active hint session if the focused pane, tab, session, host connection,
+    /// displayed terminal frame, or visible viewport changed.
     pub fn reconcile_link_hints(&mut self) {
         let Some(session) = &self.link_hints else {
             return;
@@ -271,15 +286,41 @@ impl Workspace {
             .and_then(|w| w.window_id.as_deref())
             .is_some_and(|w| w == session.window);
         let same_epoch = model.connected && model.connection_epoch == session.epoch;
-        if !(same_host && same_pane && same_session && same_window && same_epoch) {
+        let cell = self.metrics().cell;
+        let same_frame_and_viewport = self
+            .terminals
+            .get(&session.key)
+            .filter(|t| t.status().live)
+            .is_some_and(|t| {
+                t.frame
+                    .as_ref()
+                    .is_some_and(|f| Arc::ptr_eq(f, &session.frame))
+                    && t.display_row(cell) as u32 == session.display_row
+                    && t.visible_rows(cell) as u32 == session.visible_rows
+                    && (t.visible_cols(cell) as u16).min(session.frame.cols) == session.visible_cols
+            });
+        if !(same_host
+            && same_pane
+            && same_session
+            && same_window
+            && same_epoch
+            && same_frame_and_viewport)
+        {
             self.link_hints = None;
         }
     }
 
     /// Handles a key press while link hints are shown. Returns `true` when consumed.
     pub fn link_hints_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        let Some(session) = self.link_hints.as_mut() else {
+        if self.link_hints.is_none() {
             return false;
+        }
+        self.reconcile_link_hints();
+        let Some(session) = self.link_hints.as_mut() else {
+            // Hints were invalidated by a terminal redraw/resize; swallow this key so a stale
+            // label press does not leak into the underlying shell.
+            tx.instant();
+            return true;
         };
         match ev.key {
             Key::Escape => {
@@ -375,7 +416,7 @@ impl Workspace {
             };
             let display = display_path.to_owned();
             let handle = self.handle.clone();
-            let _ = std::thread::Builder::new()
+            if let Err(error) = std::thread::Builder::new()
                 .name("rex-open-hint-file".into())
                 .spawn(move || {
                     if let Err(error) = open::run(cmd) {
@@ -383,7 +424,10 @@ impl Workspace {
                             s.notify(format!("Couldn't open {display}: {error}"))
                         });
                     }
-                });
+                })
+            {
+                self.notify(format!("Couldn't open {display_path}: {error}"));
+            }
         }
     }
 }

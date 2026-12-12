@@ -7,7 +7,7 @@ pub mod snapshot;
 use crate::terminal::Frame;
 use code::{CodeHintCandidate, extract_code_hint_candidates};
 use file_paths::{ResolvedTarget, classify_uri, detect_all_links_in_lines};
-use snapshot::{RowCellSpan, ViewportSnapshot, build_viewport_snapshot};
+use snapshot::{RowCellSpan, ViewportSnapshot, build_viewport_snapshot_with_body_bg};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -168,12 +168,15 @@ pub fn collect_hints(
         home,
         0..u32::from(frame.rows),
         frame.cols,
+        None,
     )
 }
 
 /// Collects labeled hints restricted to the visible cell window (`visible_rows` and
 /// `0..visible_cols`) before assigning labels, so cropped panes never label or activate hidden rows.
+/// `rendered_body_bg` is the effective pane background colour drawn in place of `frame.bg`.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn collect_hints_in_viewport(
     frame: &Frame,
     scope: HintScope,
@@ -182,9 +185,10 @@ pub fn collect_hints_in_viewport(
     home: Option<&Path>,
     visible_rows: std::ops::Range<u32>,
     visible_cols: u16,
+    rendered_body_bg: Option<u32>,
 ) -> Vec<LinkHint> {
     let include_bg = matches!(scope, HintScope::Code | HintScope::All);
-    let snap = build_viewport_snapshot(frame, include_bg);
+    let snap = build_viewport_snapshot_with_body_bg(frame, include_bg, rendered_body_bg);
 
     let link_items = if matches!(scope, HintScope::Links | HintScope::All) {
         collect_links_from_snapshot(&snap, is_local, cwd, home)
@@ -304,6 +308,14 @@ fn collect_links_from_snapshot(
             if overlaps_covered {
                 continue;
             }
+            let overlaps_concealed = spans.iter().any(|s| {
+                snap.concealed_spans
+                    .iter()
+                    .any(|c| c.row == s.row && s.start_col < c.end_col && c.start_col < s.end_col)
+            });
+            if overlaps_concealed {
+                continue;
+            }
             if let Some(target) =
                 resolve_target(&link.target, is_local, cwd, home, false, &mut exists_cache)
             {
@@ -349,15 +361,17 @@ fn merge_link_and_code_hints(
             .collect();
 
         let duplicate = out.iter().any(|(existing, existing_spans)| {
-            if existing.copyable_string().trim() == trimmed_code {
-                return true;
-            }
             if !code_cells.is_empty() {
                 let existing_cells: HashSet<(u32, u16)> = existing_spans
                     .iter()
                     .flat_map(|s| (s.start_col..s.end_col).map(move |c| (s.row, c)))
                     .collect();
                 if code_cells.is_subset(&existing_cells) {
+                    return true;
+                }
+                if existing.copyable_string().trim() == trimmed_code
+                    && code_cells.iter().any(|cell| existing_cells.contains(cell))
+                {
                     return true;
                 }
             }
@@ -677,10 +691,50 @@ mod tests {
         );
         // Cropped viewport showing only rows 1..2 must exclude row 0 and row 2 before labeling.
         let cropped =
-            collect_hints_in_viewport(&frame, HintScope::Links, true, None, None, 1..2, 80);
+            collect_hints_in_viewport(&frame, HintScope::Links, true, None, None, 1..2, 80, None);
         assert_eq!(cropped.len(), 1);
         assert_eq!(cropped[0].label, "a");
         assert_eq!(cropped[0].target.copyable_string(), "https://row1.example/");
+    }
+
+    #[test]
+    fn low_contrast_under_rendered_body_bg_is_rejected_for_plain_links_and_code() {
+        // Program emits text coloured `#111319` on default black (`#000000`): visible on `#000000`
+        // if contrast >= 24, or hidden when the UI substitutes default bg with `#111319`.
+        let frame = render_frame(
+            80,
+            4,
+            "\x1b[38;2;17;19;25mhttps://hidden.example/secret\x1b[0m\r\n\
+             \x1b[38;2;220;220;220mhttps://visible.example/ok\x1b[0m\r\n",
+        );
+        let hints = collect_hints_in_viewport(
+            &frame,
+            HintScope::All,
+            true,
+            None,
+            None,
+            0..4,
+            80,
+            Some(0x111319),
+        );
+        let urls: Vec<_> = hints.iter().map(|h| h.target.copyable_string()).collect();
+        assert_eq!(urls, ["https://visible.example/ok"]);
+    }
+
+    #[test]
+    fn duplicate_code_blocks_at_distinct_rows_both_keep_labels() {
+        let frame = render_frame(
+            80,
+            10,
+            "```sh\r\ncargo test\r\n```\r\n\r\n```sh\r\ncargo test\r\n```\r\n",
+        );
+        let hints = collect_hints(&frame, HintScope::Code, true, None, None);
+        assert_eq!(
+            hints.len(),
+            2,
+            "both code blocks should be labeled: {hints:?}"
+        );
+        assert_ne!(hints[0].label, hints[1].label);
     }
 
     #[test]

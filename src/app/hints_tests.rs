@@ -179,15 +179,15 @@ fn copy_hints_copy_code_snippet_to_clipboard_and_escape_cancels() {
 #[test]
 fn link_hints_backspace_restores_filtered_labels() {
     let (mut ws, _host) = tabbed_workspace("split");
-    // Emit 28 URLs so labels become 2 characters long.
+    // Emit 28 URLs inside the visible split pane (2 per row x 14 rows) so labels become 2 chars.
     let mut output = String::new();
     for i in 0..28 {
         output.push_str(&format!("https://ex.test/{i} "));
-        if (i + 1) % 4 == 0 {
+        if (i + 1) % 2 == 0 {
             output.push_str("\r\n");
         }
     }
-    let _rx = attach_pane(&mut ws, "block:b", 120, 12, &output);
+    let _rx = attach_pane(&mut ws, "block:b", 50, 16, &output);
     let mut rt = runtime_at(ws, (1024., 700.));
     rt.frame(1. / 60.);
 
@@ -251,4 +251,39 @@ fn link_hints_blocks_terminal_paste_shortcut_while_active() {
         })
         .count();
     assert_eq!(pasted, 0, "clipboard paste leaked into PTY during hints");
+}
+
+#[test]
+fn link_hints_cancels_when_terminal_frame_updates() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    let _rx = attach_pane(&mut ws, "block:b", 100, 10, "see https://old.example\r\n");
+    let mut rt = runtime_at(ws, (1024., 700.));
+    rt.frame(1. / 60.);
+
+    rt.update(|s, tx| s.enter_link_hints(&json!({}), tx));
+    rt.frame(1. / 60.);
+    assert!(rt.state.in_link_hints());
+
+    // Simulate a new terminal frame arriving on the active pane while hints are open.
+    let mut terminal = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+        cols: 100,
+        rows: 10,
+        max_scrollback: 0,
+    })
+    .unwrap();
+    terminal.vt_write(b"now https://new.example\r\n");
+    let new_frame = Arc::new(Renderer::new().unwrap().frame(&terminal).unwrap());
+    let key = rt.state.term_key("block:b");
+    rt.update(|s, _| {
+        if let Some(term) = s.terminals.get(&key) {
+            term.connection.model.lock().unwrap().frame = Some(new_frame.clone());
+        }
+        s.refresh_terminal(&key);
+    });
+    rt.frame(1. / 60.);
+    assert!(
+        !rt.state.in_link_hints(),
+        "frame update must invalidate active hint session"
+    );
+    assert!(rt.state.opened_links.is_empty());
 }

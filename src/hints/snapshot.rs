@@ -131,6 +131,9 @@ pub struct ViewportSnapshot {
     pub soft_wrapped_lines: Vec<UnwrappedLine>,
     /// Explicit OSC 8 hyperlink spans across the viewport.
     pub osc8_spans: Vec<Osc8Span>,
+    /// Cell spans containing concealed (`SGR 8` / `invisible`) or near-zero-contrast glyphs
+    /// (evaluated against the effective rendered body background).
+    pub concealed_spans: Vec<RowCellSpan>,
     /// Optional background & concealed-cell summary (populated when code hints are requested).
     pub bg: Option<ViewportBgSnapshot>,
 }
@@ -459,28 +462,13 @@ fn collect_osc8_spans(frame: &Frame) -> Vec<Osc8Span> {
     out
 }
 
-fn build_bg_snapshot(frame: &Frame) -> ViewportBgSnapshot {
-    let cols = frame.cols;
-    let rows = frame.rows.min(frame.cells.len() as u16);
-    if cols == 0 || rows == 0 {
-        return ViewportBgSnapshot {
-            cols,
-            rows,
-            dominant_bg: None,
-            spans: Vec::new(),
-            concealed_spans: Vec::new(),
-        };
-    }
-
-    let default_bg = Rgb::from_u32(frame.bg);
-    let mut counts: HashMap<Option<Rgb>, usize> = HashMap::new();
-    let mut edge_counts: HashMap<Option<Rgb>, usize> = HashMap::new();
-    let mut raw_runs: Vec<ViewportBgSpan> = Vec::new();
+fn collect_concealed_spans(frame: &Frame, rendered_body_bg: Option<u32>) -> Vec<RowCellSpan> {
+    let body_u32 = rendered_body_bg.unwrap_or(frame.bg);
+    let tint = |c: u32| if c == frame.bg { body_u32 } else { c };
     let mut concealed_spans: Vec<RowCellSpan> = Vec::new();
 
     for (row_idx, cells) in frame.cells.iter().enumerate() {
         let row = row_idx as u32;
-        let mut active: Option<(u16, u16, Option<Rgb>)> = None;
         let mut active_concealed: Option<(u16, u16)> = None;
 
         for (col_idx, cell) in cells.iter().enumerate() {
@@ -496,10 +484,11 @@ fn build_bg_snapshot(frame: &Frame) -> ViewportBgSnapshot {
             };
             let cell_end = col.saturating_add(width);
 
-            // Track concealed (`SGR 8` / `invisible`) or near-zero-contrast non-whitespace cells.
+            // Track concealed (`SGR 8` / `invisible`) or near-zero-contrast non-whitespace cells
+            // using the exact rendered fg/bg after body-background substitution.
             let has_non_ws_glyph = !cell.spacer_tail && !cell.text.trim().is_empty();
-            let eff_fg = Rgb::from_u32(cell.fg);
-            let eff_bg = Rgb::from_u32(cell.bg);
+            let eff_fg = Rgb::from_u32(tint(cell.fg));
+            let eff_bg = Rgb::from_u32(tint(cell.bg));
             let max_channel_diff = eff_fg
                 .r
                 .abs_diff(eff_bg.r)
@@ -533,6 +522,44 @@ fn build_bg_snapshot(frame: &Frame) -> ViewportBgSnapshot {
                     end_col: e,
                 });
             }
+        }
+        if let Some((s, e)) = active_concealed.take() {
+            concealed_spans.push(RowCellSpan {
+                row,
+                start_col: s,
+                end_col: e,
+            });
+        }
+    }
+    concealed_spans
+}
+
+fn build_bg_snapshot(frame: &Frame, concealed_spans: Vec<RowCellSpan>) -> ViewportBgSnapshot {
+    let cols = frame.cols;
+    let rows = frame.rows.min(frame.cells.len() as u16);
+    if cols == 0 || rows == 0 {
+        return ViewportBgSnapshot {
+            cols,
+            rows,
+            dominant_bg: None,
+            spans: Vec::new(),
+            concealed_spans,
+        };
+    }
+
+    let default_bg = Rgb::from_u32(frame.bg);
+    let mut counts: HashMap<Option<Rgb>, usize> = HashMap::new();
+    let mut edge_counts: HashMap<Option<Rgb>, usize> = HashMap::new();
+    let mut raw_runs: Vec<ViewportBgSpan> = Vec::new();
+
+    for (row_idx, cells) in frame.cells.iter().enumerate() {
+        let row = row_idx as u32;
+        let mut active: Option<(u16, u16, Option<Rgb>)> = None;
+
+        for (col_idx, cell) in cells.iter().enumerate() {
+            let Ok(col) = u16::try_from(col_idx) else {
+                break;
+            };
 
             if cell.style.inverse {
                 if let Some((start_col, end_col, bg)) = active.take() {
@@ -587,13 +614,6 @@ fn build_bg_snapshot(frame: &Frame) -> ViewportBgSnapshot {
                 bg: prev_bg,
             });
         }
-        if let Some((s, e)) = active_concealed.take() {
-            concealed_spans.push(RowCellSpan {
-                row,
-                start_col: s,
-                end_col: e,
-            });
-        }
     }
 
     let total_counted: usize = counts.values().sum();
@@ -644,6 +664,18 @@ fn build_bg_snapshot(frame: &Frame) -> ViewportBgSnapshot {
 /// Builds a [`ViewportSnapshot`] from a rendered [`Frame`].
 #[must_use]
 pub fn build_viewport_snapshot(frame: &Frame, include_bg: bool) -> ViewportSnapshot {
+    build_viewport_snapshot_with_body_bg(frame, include_bg, None)
+}
+
+/// Builds a [`ViewportSnapshot`] using `rendered_body_bg` (the substituted pane body colour drawn
+/// in place of `frame.bg`) for concealed/low-contrast detection so extraction matches the rendered
+/// pixels.
+#[must_use]
+pub fn build_viewport_snapshot_with_body_bg(
+    frame: &Frame,
+    include_bg: bool,
+    rendered_body_bg: Option<u32>,
+) -> ViewportSnapshot {
     if frame.cols == 0 || frame.cells.is_empty() {
         return ViewportSnapshot::default();
     }
@@ -683,12 +715,14 @@ pub fn build_viewport_snapshot(frame: &Frame, include_bg: bool) -> ViewportSnaps
     }
 
     let osc8_spans = collect_osc8_spans(frame);
-    let bg = include_bg.then(|| build_bg_snapshot(frame));
+    let concealed_spans = collect_concealed_spans(frame, rendered_body_bg);
+    let bg = include_bg.then(|| build_bg_snapshot(frame, concealed_spans.clone()));
 
     ViewportSnapshot {
         lines,
         soft_wrapped_lines,
         osc8_spans,
+        concealed_spans,
         bg,
     }
 }
