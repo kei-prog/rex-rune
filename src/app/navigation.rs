@@ -537,15 +537,25 @@ impl Workspace {
             |index| (index as isize + direction).rem_euclid(tabs.len() as isize) as usize,
         );
         let visit = tabs[next].clone();
-        // Same-session focus remains immediate. Crossing sessions/hosts settles for
-        // 150 ms so key repeat never attaches every session passed along the way.
+        // Same-session focus and already-attached hosts/sessions switch immediately.
+        // Crossing into an unattached session still settles for 150 ms so key repeat never
+        // attaches every unvisited session passed along the way.
+        let target_attached = self
+            .hosts
+            .iter()
+            .find(|h| h.id == visit.host)
+            .is_some_and(|h| {
+                h.model.attached.contains(&visit.session)
+                    && !h.model.background_views.contains(&visit.session)
+            });
         let defer = self
             .navigation
             .pending
             .as_ref()
             .is_some_and(|p| p.dispatch_at.is_some())
-            || visit.host != self.hosts[self.active].id
-            || self.model().selected.as_ref() != Some(&visit.session);
+            || (!target_attached
+                && (visit.host != self.hosts[self.active].id
+                    || self.model().selected.as_ref() != Some(&visit.session)));
         let origin = self.navigation.origin();
         self.begin_navigation(visit, origin, defer, TIMEOUT, tx);
     }
