@@ -287,3 +287,37 @@ fn link_hints_cancels_when_terminal_frame_updates() {
     );
     assert!(rt.state.opened_links.is_empty());
 }
+
+#[test]
+fn link_hints_open_cjk_prefixed_wrapped_url_via_alt_f() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    ws.settings.shortcut_file.overrides = Overrides::parse(&json!([
+        {"keys": "alt+f", "action": hints::ACTION}
+    ]));
+    ws.local_keymap = actions::resolve(&ws.settings.shortcut_file.overrides);
+    ws.keymap_generation += 1;
+    let output = "   ● 返信を開く：https://www.addness.com/chat/rooms/41e528f2-637d-4a23-9e8c-e6a1b744b9f3?messageId=b0e88d77-3b46-47ea-bd7b-ea888b5e21a5&parentMessageId=0861b1ff-bedf-5646-\r\n   b375-c71bfceac532\r\n";
+    let _rx = attach_pane(&mut ws, "block:b", 172, 10, output);
+
+    let mut rt = runtime_at(ws, (1920., 700.));
+    rt.frame(1. / 60.);
+
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    rt.key(key_text("f", alt));
+    rt.frame(1. / 60.);
+    assert!(rt.state.in_link_hints());
+    assert!(has(&rt, "hint-badge:a"));
+
+    rt.key(key_text("a", Mods::default()));
+    rt.frame(1. / 60.);
+    assert!(!rt.state.in_link_hints());
+    assert_eq!(
+        rt.state.opened_links,
+        [
+            "https://www.addness.com/chat/rooms/41e528f2-637d-4a23-9e8c-e6a1b744b9f3?messageId=b0e88d77-3b46-47ea-bd7b-ea888b5e21a5&parentMessageId=0861b1ff-bedf-5646-b375-c71bfceac532"
+        ]
+    );
+}
