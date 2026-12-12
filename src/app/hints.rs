@@ -5,7 +5,8 @@ use super::{
 };
 use rex_rune::{
     hints::{
-        HINT_ALPHABET, HintScope, HintTarget, LinkHint, collect_hints, format_copy_toast_preview,
+        HINT_ALPHABET, HintScope, HintTarget, LinkHint, collect_hints_in_viewport,
+        format_copy_toast_preview,
     },
     layers,
     ports::HostLocality,
@@ -172,12 +173,19 @@ impl Workspace {
             return;
         }
         let key = self.term_key(&block);
-        let frame = self
+        let cell = self.metrics().cell;
+        let Some((frame, display_row, visible_rows, visible_cols)) = self
             .terminals
             .get(&key)
             .filter(|t| t.status().live)
-            .and_then(|t| t.frame.clone());
-        let Some(frame) = frame else {
+            .and_then(|t| {
+                let frame = t.frame.clone()?;
+                let display_row = t.display_row(cell) as u32;
+                let visible_rows = t.visible_rows(cell) as u32;
+                let visible_cols = (t.visible_cols(cell) as u16).min(frame.cols);
+                Some((frame, display_row, visible_rows, visible_cols))
+            })
+        else {
             self.inform("Link hints require a connected terminal with content.");
             return;
         };
@@ -196,7 +204,16 @@ impl Workspace {
             });
         let epoch = model.connection_epoch;
 
-        let hints = collect_hints(&frame, scope, is_local, cwd.as_deref(), home.as_deref());
+        let row_end = display_row.saturating_add(visible_rows);
+        let hints = collect_hints_in_viewport(
+            &frame,
+            scope,
+            is_local,
+            cwd.as_deref(),
+            home.as_deref(),
+            display_row..row_end,
+            visible_cols,
+        );
         if hints.is_empty() {
             let msg = match scope {
                 HintScope::Links => "No URL or file path is visible in this pane.",

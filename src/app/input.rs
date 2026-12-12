@@ -103,6 +103,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
     s.bindings.mode_map = in_mode.then(|| super::bindings::mode_map(map, &s.bindings.modes, modes));
     let map = s.bindings.mode_map.as_ref().unwrap_or(map);
     let in_copy = s.in_copy_mode();
+    let in_hints = s.in_link_hints();
     let term = s.active_terminal();
     let searching = s.panel.is_none() && term.is_some_and(|t| t.search.is_some());
     let has_selection = term.is_some_and(super::term::Term::has_selection);
@@ -129,7 +130,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                     || searching && matches!(spec.name, "client.find.next" | "client.find.previous")
             }
             actions::Kind::Forward | actions::Kind::Server { .. } => {
-                !global_only && !in_copy && model.connected
+                !global_only && !in_copy && !in_hints && model.connected
             }
             actions::Kind::Skip => false,
         }
@@ -189,7 +190,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
             }
             match actions::classify(&binding, server_actions) {
                 actions::Kind::Local(spec) => {
-                    if s.in_copy_mode() && spec.blocked_in_copy_mode() {
+                    if (s.in_copy_mode() || s.in_link_hints()) && spec.blocked_in_copy_mode() {
                         s.bindings.consumed.insert(identity, true);
                         return true;
                     }

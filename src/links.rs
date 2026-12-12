@@ -87,7 +87,7 @@ impl Frame {
 }
 
 /// `uri` normalised, if it parses and its scheme may be opened.
-fn openable(uri: &str) -> Option<String> {
+pub(crate) fn openable(uri: &str) -> Option<String> {
     let url = url::Url::parse(uri).ok()?;
     SCHEMES
         .contains(&url.scheme())

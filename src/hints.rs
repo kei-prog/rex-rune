@@ -160,6 +160,29 @@ pub fn collect_hints(
     cwd: Option<&Path>,
     home: Option<&Path>,
 ) -> Vec<LinkHint> {
+    collect_hints_in_viewport(
+        frame,
+        scope,
+        is_local,
+        cwd,
+        home,
+        0..u32::from(frame.rows),
+        frame.cols,
+    )
+}
+
+/// Collects labeled hints restricted to the visible cell window (`visible_rows` and
+/// `0..visible_cols`) before assigning labels, so cropped panes never label or activate hidden rows.
+#[must_use]
+pub fn collect_hints_in_viewport(
+    frame: &Frame,
+    scope: HintScope,
+    is_local: bool,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    visible_rows: std::ops::Range<u32>,
+    visible_cols: u16,
+) -> Vec<LinkHint> {
     let include_bg = matches!(scope, HintScope::Code | HintScope::All);
     let snap = build_viewport_snapshot(frame, include_bg);
 
@@ -174,7 +197,15 @@ pub fn collect_hints(
         _ => Vec::new(),
     };
 
-    let merged = merge_link_and_code_hints(link_items, code_items);
+    let merged: Vec<_> = merge_link_and_code_hints(link_items, code_items)
+        .into_iter()
+        .filter(|(_, spans)| {
+            !spans.is_empty()
+                && spans
+                    .iter()
+                    .all(|s| visible_rows.contains(&s.row) && s.start_col < visible_cols)
+        })
+        .collect();
     hint_labels(merged.len())
         .into_iter()
         .zip(merged)
@@ -195,8 +226,8 @@ fn resolve_target(
     exists_cache: &mut HashMap<PathBuf, bool>,
 ) -> Option<HintTarget> {
     match classified {
-        ResolvedTarget::ExternalUrl { url } => Some(HintTarget::Url(url.clone())),
-        ResolvedTarget::ThreadLink { uri } => Some(HintTarget::Url(uri.clone())),
+        ResolvedTarget::ExternalUrl { url } => crate::links::openable(url).map(HintTarget::Url),
+        ResolvedTarget::ThreadLink { .. } => None,
         _ => {
             let raw_path = classified.path()?;
             let line = classified.line();
@@ -244,11 +275,7 @@ fn collect_links_from_snapshot(
         }
         let classified = classify_uri(trimmed);
         let target = resolve_target(&classified, is_local, cwd, home, true, &mut exists_cache)
-            .or_else(|| {
-                trimmed
-                    .contains("://")
-                    .then(|| HintTarget::Url(trimmed.to_owned()))
-            });
+            .or_else(|| crate::links::openable(trimmed).map(HintTarget::Url));
         if let Some(target) = target {
             for c in osc8.span.start_col..osc8.span.end_col {
                 covered.insert((osc8.span.row, c));
@@ -626,6 +653,34 @@ mod tests {
             found.is_empty(),
             "incomplete/unframed should be dropped: {found:?}"
         );
+    }
+
+    #[test]
+    fn osc8_disallowed_schemes_are_rejected_and_cropped_rows_are_excluded() {
+        let frame = render_frame(
+            80,
+            4,
+            "\x1b]8;;ssh://evil.example/host\x1b\\bad\x1b]8;;\x1b\\ \
+             \x1b]8;;https://safe.example/ok\x1b\\good\x1b]8;;\x1b\\\r\n\
+             row1 https://row1.example/\r\n\
+             row2 https://row2.example/\r\n",
+        );
+        let all = collect_hints(&frame, HintScope::Links, true, None, None);
+        let urls: Vec<_> = all.iter().map(|h| h.target.copyable_string()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://safe.example/ok",
+                "https://row1.example/",
+                "https://row2.example/"
+            ]
+        );
+        // Cropped viewport showing only rows 1..2 must exclude row 0 and row 2 before labeling.
+        let cropped =
+            collect_hints_in_viewport(&frame, HintScope::Links, true, None, None, 1..2, 80);
+        assert_eq!(cropped.len(), 1);
+        assert_eq!(cropped[0].label, "a");
+        assert_eq!(cropped[0].target.copyable_string(), "https://row1.example/");
     }
 
     #[test]

@@ -66,7 +66,7 @@ impl Workspace {
     /// there, if the setting is on. The read answers later and reaches the pane only if it
     /// is still a pane of the session on screen and no dialog has opened since.
     pub fn paste_primary(&mut self, block: &str) {
-        if !self.primary_selection() || self.in_copy_mode() {
+        if !self.primary_selection() || self.in_copy_mode() || self.in_link_hints() {
             return;
         }
         let asked = self.term_key(block);
@@ -90,6 +90,7 @@ impl Workspace {
                 || !s.window_focused
                 || s.panel.is_some()
                 || s.in_copy_mode()
+                || s.in_link_hints()
                 || !s.primary_selection()
                 || text.is_empty()
             {

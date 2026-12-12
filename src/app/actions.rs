@@ -889,7 +889,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
     let Some(spec) = find(name).filter(|spec| spec.accepts(args)) else {
         return false;
     };
-    if s.in_copy_mode() && spec.blocked_in_copy_mode() {
+    if (s.in_copy_mode() || s.in_link_hints()) && spec.blocked_in_copy_mode() {
         return true;
     }
     if !matches!(spec.handler, Handler::FocusHistoryReverse) {

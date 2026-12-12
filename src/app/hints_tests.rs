@@ -109,8 +109,6 @@ fn link_hints_open_url_via_keyboard_without_leaking_to_pty() {
         })
         .count();
     assert_eq!(leaked_keys, 0, "leaked PTY keys: {leaked_keys}");
-
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -176,8 +174,6 @@ fn copy_hints_copy_code_snippet_to_clipboard_and_escape_cancels() {
         })
         .count();
     assert_eq!(leaked_keys, 0, "leaked PTY keys: {leaked_keys}");
-
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -215,6 +211,44 @@ fn link_hints_backspace_restores_filtered_labels() {
     rt.frame(1. / 60.);
     assert!(rt.state.in_link_hints());
     assert!(rt.state.link_hints.as_ref().unwrap().typed.is_empty());
+}
 
-    std::fs::remove_file(&rt.state.settings_path).ok();
+#[test]
+fn link_hints_blocks_terminal_paste_shortcut_while_active() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    let rx = attach_pane(&mut ws, "block:b", 100, 10, "see https://example.com\r\n");
+    let mut rt = runtime_at(ws, (1024., 700.));
+    let clipboard = rune::clipboard::memory();
+    clipboard.set_text("should-not-paste");
+    rt.use_clipboard(&clipboard);
+    rt.frame(1. / 60.);
+
+    rt.update(|s, tx| s.enter_link_hints(&json!({}), tx));
+    rt.frame(1. / 60.);
+    assert!(rt.state.in_link_hints());
+
+    // Ctrl+Shift+V (default paste shortcut) must not paste into the PTY while hints are active.
+    let ctrl_shift = Mods {
+        ctrl: true,
+        shift: true,
+        ..Mods::default()
+    };
+    rt.key(key_text("V", ctrl_shift));
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+    assert!(rt.state.in_link_hints());
+    let pasted = rx
+        .try_iter()
+        .filter(|cmd| {
+            matches!(
+                cmd,
+                HostCommand::Terminal {
+                    command: Command::Paste(_) | Command::Key(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(pasted, 0, "clipboard paste leaked into PTY during hints");
 }
