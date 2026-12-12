@@ -52,6 +52,7 @@ mod ports;
 mod program_icons;
 mod program_resume;
 mod prompts;
+mod quick_preview;
 mod recorder;
 mod remote;
 mod select_copy;

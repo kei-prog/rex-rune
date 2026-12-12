@@ -14,10 +14,7 @@ use rex_rune::{
 };
 use rune::{El, Key, KeyEvent, TextStyle, Tx, el, row, text};
 use serde_json::Value;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 /// Registered workspace action that activates keyboard link/code hints on the focused pane.
 pub const ACTION: &str = "pane.hints";
@@ -364,7 +361,7 @@ impl Workspace {
 
     fn activate_hint_target(
         &mut self,
-        _pane_key: (HostId, String),
+        pane_key: (HostId, String),
         target: HintTarget,
         copy_only: bool,
         tx: &mut Tx,
@@ -383,50 +380,22 @@ impl Workspace {
                 self.inform(format!("Copied: {preview}"));
             }
             HintTarget::Url(url) => {
-                self.open_link(url);
+                self.open_terminal_link(url);
             }
             HintTarget::LocalFile {
                 resolved_path,
                 display_path,
-                ..
+                line,
+                column,
             } => {
-                self.open_local_hint_path(&resolved_path, &display_path);
+                self.open_terminal_local_file(&resolved_path, &display_path, line, column);
             }
-            HintTarget::RemoteFile { remote_path, .. } => {
-                tx.copy(remote_path.clone());
-                self.inform(format!("Copied remote path: {remote_path}"));
-            }
-        }
-    }
-
-    fn open_local_hint_path(&mut self, resolved_path: &Path, display_path: &str) {
-        #[cfg(test)]
-        {
-            let _ = display_path;
-            self.opened_links.push(resolved_path.display().to_string());
-        }
-        #[cfg(not(test))]
-        {
-            use super::platform::open;
-            let Some(cmd) = open::path_command(resolved_path) else {
-                self.notify(format!(
-                    "Couldn't open {display_path}: not an absolute path"
-                ));
-                return;
-            };
-            let display = display_path.to_owned();
-            let handle = self.handle.clone();
-            if let Err(error) = std::thread::Builder::new()
-                .name("rex-open-hint-file".into())
-                .spawn(move || {
-                    if let Err(error) = open::run(cmd) {
-                        handle.update(move |s, _| {
-                            s.notify(format!("Couldn't open {display}: {error}"))
-                        });
-                    }
-                })
-            {
-                self.notify(format!("Couldn't open {display_path}: {error}"));
+            HintTarget::RemoteFile {
+                remote_path,
+                line,
+                column,
+            } => {
+                self.open_terminal_remote_file(pane_key, remote_path, line, column, tx);
             }
         }
     }

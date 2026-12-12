@@ -4,6 +4,7 @@ pub mod code;
 pub mod file_paths;
 pub mod snapshot;
 
+use crate::links::Link;
 use crate::terminal::Frame;
 use code::{CodeHintCandidate, extract_code_hint_candidates};
 use file_paths::{ResolvedTarget, classify_uri, detect_all_links_in_lines};
@@ -148,6 +149,152 @@ pub fn resolve_local_file_path(
         Some(candidate.to_path_buf())
     } else {
         cwd.map(|dir| dir.join(candidate))
+    }
+}
+
+/// Detects an openable URL or local/remote file path covering cell `index` (`row * cols + col`).
+/// Uses the same URL/path rules as [`collect_hints`] so Ctrl+click and keyboard link hints agree,
+/// while scanning only the single logical line under `index` so Ctrl+hover stays O(1 line).
+#[must_use]
+pub fn detect_target_at(
+    frame: &Frame,
+    index: usize,
+    is_local: bool,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    rendered_body_bg: Option<u32>,
+) -> Option<(Link, HintTarget)> {
+    let cols = usize::from(frame.cols);
+    if cols == 0 {
+        return None;
+    }
+    let row_idx = index / cols;
+    let col_idx = index % cols;
+    let raw_cell = frame.cells.get(row_idx)?.get(col_idx)?;
+    let cell = if raw_cell.spacer_tail && col_idx > 0 {
+        &frame.cells[row_idx][col_idx - 1]
+    } else {
+        raw_cell
+    };
+    if let Some(link) = frame.link_at(index) {
+        let target = HintTarget::Url(link.uri.clone());
+        return Some((link, target));
+    }
+    let row = row_idx as u32;
+    let col = col_idx as u16;
+    let mut exists_cache = HashMap::new();
+
+    // If the cell carries an explicit OSC 8 hyperlink that `frame.link_at` did not open (e.g.
+    // `file://...` or a disallowed scheme), resolve only that URI instead of falling through to
+    // misleading display text.
+    if let Some(raw_uri) = cell.link.as_deref() {
+        let trimmed = raw_uri.trim();
+        let classified = classify_uri(trimmed);
+        let target = resolve_target(&classified, is_local, cwd, home, true, &mut exists_cache)
+            .or_else(|| crate::links::openable(trimmed).map(HintTarget::Url))?;
+        let cells = &frame.cells[row_idx];
+        let mut start_col = col_idx;
+        while start_col > 0 && cells[start_col - 1].link.as_deref() == Some(raw_uri) {
+            start_col -= 1;
+        }
+        let mut end_col = col_idx;
+        while end_col + 1 < cells.len() && cells[end_col + 1].link.as_deref() == Some(raw_uri) {
+            end_col += 1;
+        }
+        let uri = link_display_uri(&target);
+        return Some((
+            Link {
+                uri,
+                start: row_idx * cols + start_col,
+                end: row_idx * cols + end_col,
+            },
+            target,
+        ));
+    }
+
+    let snap = build_viewport_snapshot_with_body_bg(frame, false, rendered_body_bg);
+    let line = snap.lines.iter().find(|line| {
+        line.char_cells().iter().any(|origin| {
+            let end = origin.col.saturating_add(u16::from(origin.width.max(1)));
+            origin.row == row && col >= origin.col && col < end
+        })
+    })?;
+    let cwd_for_bare = is_local.then_some(cwd).flatten();
+    let single = [line.text()];
+    for detected in detect_all_links_in_lines(&single, cwd_for_bare)
+        .into_iter()
+        .flatten()
+    {
+        let spans = line.cell_spans_for_char_range(detected.char_span);
+        let hits = spans
+            .iter()
+            .any(|s| s.row == row && col >= s.start_col && col < s.end_col);
+        if !hits {
+            continue;
+        }
+        let overlaps_concealed = spans.iter().any(|s| {
+            snap.concealed_spans
+                .iter()
+                .any(|c| c.row == s.row && s.start_col < c.end_col && c.start_col < s.end_col)
+        });
+        if overlaps_concealed {
+            continue;
+        }
+        let Some(target) = resolve_target(
+            &detected.target,
+            is_local,
+            cwd,
+            home,
+            false,
+            &mut exists_cache,
+        ) else {
+            continue;
+        };
+        let first = spans.first()?;
+        let last = spans.last()?;
+        let start = first.row as usize * cols + usize::from(first.start_col);
+        let end_col = last.end_col.saturating_sub(1);
+        let end = last.row as usize * cols + usize::from(end_col);
+        return Some((
+            Link {
+                uri: link_display_uri(&target),
+                start,
+                end,
+            },
+            target,
+        ));
+    }
+    None
+}
+
+fn link_display_uri(target: &HintTarget) -> String {
+    match target {
+        HintTarget::Url(url) => url.clone(),
+        HintTarget::LocalFile {
+            display_path,
+            line: Some(line),
+            column: Some(col),
+            ..
+        } => format!("{display_path}:{line}:{col}"),
+        HintTarget::LocalFile {
+            display_path,
+            line: Some(line),
+            column: None,
+            ..
+        } => format!("{display_path}:{line}"),
+        HintTarget::LocalFile { display_path, .. } => display_path.clone(),
+        HintTarget::RemoteFile {
+            remote_path,
+            line: Some(line),
+            column: Some(col),
+        } => format!("{remote_path}:{line}:{col}"),
+        HintTarget::RemoteFile {
+            remote_path,
+            line: Some(line),
+            column: None,
+        } => format!("{remote_path}:{line}"),
+        HintTarget::RemoteFile { remote_path, .. } => remote_path.clone(),
+        HintTarget::CopyText(text) => text.clone(),
     }
 }
 

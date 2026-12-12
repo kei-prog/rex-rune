@@ -34,7 +34,7 @@ pub struct Dialog {
 
 pub struct Downloads {
     /// Finished transfers already told to the person, so each is told once.
-    announced: HashSet<(HostId, u64)>,
+    pub(super) announced: HashSet<(HostId, u64)>,
     /// Confirmations nobody can answer any more, already cancelled.
     orphans: HashSet<(HostId, u64)>,
     /// Where the toolbar chip was laid out, for the popover that opens under it.
@@ -582,6 +582,9 @@ impl Workspace {
         let transfers = self.hosts[index].model.downloads.clone();
         let owned = self.dialog_transfer().map(|t| t.id);
         for transfer in transfers {
+            if self.handle_quick_preview_download(index, id, &transfer) {
+                continue;
+            }
             let key = (id, transfer.id);
             if transfer.state.is_final() {
                 if self.downloads.announced.insert(key) {

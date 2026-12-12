@@ -585,26 +585,30 @@ fn pane_card(
                         }
                         return;
                     }
-                    let Some(t) = s.terminals.get_mut(&k2) else {
+                    let mods = tx.mods();
+                    let ctrl_target = (d.phase == Phase::Down
+                        && button == "left"
+                        && super::platform::keys::primary(mods))
+                    .then(|| s.terminal_target_at(&k2, d.x, d.y, cell))
+                    .flatten();
+                    let Some(at) = s.terminals.get(&k2).map(|t| t.cell_at(d.x, d.y, cell)) else {
                         return;
                     };
-                    let mods = tx.mods();
-                    let at = t.cell_at(d.x, d.y, cell);
                     if d.phase == Phase::Down {
+                        let Some(t) = s.terminals.get_mut(&k2) else {
+                            return;
+                        };
                         t.primary_press =
                             (button == "middle" && !t.tracking()).then_some((d.x, d.y));
                         if !focused {
                             let _ = t.connection.commands.focus();
                         }
-                        // Ctrl+click opens a link, even over a program that tracks the mouse.
+                        // Ctrl+click opens a link or file path, even over a program that tracks the mouse.
                         t.pressed_link = None;
-                        if button == "left"
-                            && super::platform::keys::primary(mods)
-                            && let Some((_, link)) = t.link_at(d.x, d.y, cell)
-                        {
+                        if let Some((_, link, target)) = ctrl_target {
                             t.clear_selection();
                             t.mouse = None;
-                            t.pressed_link = Some(link.uri);
+                            t.pressed_link = Some((link.uri, target));
                             return;
                         }
                         // Shift keeps local selection, as Ghostty and xterm do.
@@ -616,21 +620,33 @@ fn pane_card(
                         }
                         t.mouse = None;
                     }
-                    // A Ctrl+press on a link opens it if released over the same link.
-                    if let Some(uri) = &t.pressed_link {
+                    // A Ctrl+press on a link/path opens it if released over the same target.
+                    let pressed_uri = s
+                        .terminals
+                        .get(&k2)
+                        .and_then(|t| t.pressed_link.as_ref().map(|(uri, _)| uri.clone()));
+                    if let Some(uri) = pressed_uri {
                         if d.phase != Phase::Up {
                             tx.live_only();
                             return;
                         }
-                        let same = t
-                            .link_at(d.x, d.y, cell)
-                            .is_some_and(|(_, l)| &l.uri == uri);
-                        let uri = t.pressed_link.take().filter(|_| same);
-                        if let Some(uri) = uri {
-                            s.open_link(uri);
+                        let same = s
+                            .terminal_target_at(&k2, d.x, d.y, cell)
+                            .is_some_and(|(_, l, _)| l.uri == uri);
+                        let target = s
+                            .terminals
+                            .get_mut(&k2)
+                            .and_then(|t| t.pressed_link.take())
+                            .filter(|_| same)
+                            .map(|(_, target)| target);
+                        if let Some(target) = target {
+                            s.open_clicked_target(k2.clone(), target, tx);
                         }
                         return;
                     }
+                    let Some(t) = s.terminals.get_mut(&k2) else {
+                        return;
+                    };
                     if let Some(gesture) = t.mouse {
                         match d.phase {
                             Phase::Move => {
@@ -687,25 +703,26 @@ fn pane_card(
                 // that track every move (1003) hear it (the server drops it for the others).
                 // Only the focused pane reports it.
                 .on_pointer_move_local(move |s: &mut Workspace, p: PointerEvent, tx: &mut Tx| {
+                    if s.terminals.get(&k4).is_none_or(|t| t.selecting) {
+                        tx.live_only();
+                        return;
+                    }
                     let cell = s.metrics().cell;
                     let focused = s.focused_key().as_ref() == Some(&k4);
                     let in_copy = s.copy_mode_on(&k4);
+                    // Holding Ctrl shows the link or file path a click would open.
+                    let hovered = if super::platform::keys::primary(tx.mods()) {
+                        s.terminal_target_at(&k4, p.x, p.y, cell)
+                            .map(|(index, link, _)| (index, link))
+                    } else {
+                        None
+                    };
                     let Some(t) = s.terminals.get_mut(&k4) else {
                         tx.live_only();
                         return;
                     };
-                    if t.selecting {
-                        tx.live_only();
-                        return;
-                    }
-                    // Holding Ctrl shows the link a click would open.
-                    let link = if super::platform::keys::primary(tx.mods()) {
-                        t.link_at(p.x, p.y, cell)
-                    } else {
-                        None
-                    };
-                    let same = link.as_ref().map(|(_, l)| l) == t.link.as_ref().map(|(_, l)| l);
-                    t.link = link;
+                    let same = hovered.as_ref().map(|(_, l)| l) == t.link.as_ref().map(|(_, l)| l);
+                    t.link = hovered;
                     if same {
                         tx.live_only();
                     }
