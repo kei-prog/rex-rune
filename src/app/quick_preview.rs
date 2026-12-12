@@ -319,6 +319,7 @@ impl Workspace {
         let locality = HostLocality::from_endpoint(&self.settings.hosts[host_index].endpoint);
         let model = &self.hosts[host_index].model;
         let can_download = self.has_quick_preview_command()
+            && rex_rune::platform::downloads::available().is_ok()
             && locality != HostLocality::Local
             && model.connected
             && model

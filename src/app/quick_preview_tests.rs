@@ -152,6 +152,8 @@ fn remote_file_hint_downloads_via_api13_and_launches_quick_preview() {
         "remote /Users/kei/docs/spec.md:19:3\r\n",
     );
     let mut rt = runtime_at(ws, (1024., 700.));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
     rt.frame(1. / 60.);
 
     // Activate hint 'a' on remote host.
@@ -162,6 +164,14 @@ fn remote_file_hint_downloads_via_api13_and_launches_quick_preview() {
         mods: Mods::default(),
     });
     rt.frame(1. / 60.);
+
+    if rex_rune::platform::downloads::available().is_err() {
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("/Users/kei/docs/spec.md")
+        );
+        return;
+    }
 
     // Expect a HostCommand::Download request on the host channel.
     let download_req = host_rx
@@ -288,6 +298,9 @@ fn ctrl_click_routes_local_file_and_rejects_disallowed_osc8_scheme() {
 
 #[test]
 fn remote_quick_preview_failure_cleans_up_staging_directory() {
+    if rex_rune::platform::downloads::available().is_err() {
+        return;
+    }
     let (mut ws, host_rx) = tabbed_workspace("split");
     ws.settings.hosts[0].endpoint = "https://macbook-pro-rex.tail78b167.ts.net".into();
     ws.hosts[0].model.protocol.api_revision = Some(download::MIN_API_REVISION);
@@ -351,6 +364,9 @@ fn remote_quick_preview_failure_cleans_up_staging_directory() {
 
 #[test]
 fn remote_quick_preview_opener_failure_drops_staging_directory_immediately() {
+    if rex_rune::platform::downloads::available().is_err() {
+        return;
+    }
     let (mut ws, host_rx) = tabbed_workspace("split");
     ws.settings.hosts[0].endpoint = "https://macbook-pro-rex.tail78b167.ts.net".into();
     ws.hosts[0].model.protocol.api_revision = Some(download::MIN_API_REVISION);

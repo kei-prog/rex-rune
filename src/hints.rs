@@ -8,7 +8,9 @@ use crate::links::Link;
 use crate::terminal::Frame;
 use code::{CodeHintCandidate, extract_code_hint_candidates};
 use file_paths::{ResolvedTarget, classify_uri, detect_all_links_in_lines};
-use snapshot::{RowCellSpan, ViewportSnapshot, build_viewport_snapshot_with_body_bg};
+use snapshot::{
+    RowCellSpan, ViewportSnapshot, build_line_snapshot_at, build_viewport_snapshot_with_body_bg,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -212,13 +214,15 @@ pub fn detect_target_at(
         ));
     }
 
-    let snap = build_viewport_snapshot_with_body_bg(frame, false, rendered_body_bg);
-    let line = snap.lines.iter().find(|line| {
-        line.char_cells().iter().any(|origin| {
-            let end = origin.col.saturating_add(u16::from(origin.width.max(1)));
-            origin.row == row && col >= origin.col && col < end
-        })
-    })?;
+    // Blank rows cannot contain a plain-text URL or file path; skip snapshot work.
+    if frame.cells[row_idx]
+        .iter()
+        .all(|c| c.text.trim().is_empty())
+    {
+        return None;
+    }
+
+    let (line, concealed_spans) = build_line_snapshot_at(frame, row_idx, rendered_body_bg)?;
     let cwd_for_bare = is_local.then_some(cwd).flatten();
     let single = [line.text()];
     for detected in detect_all_links_in_lines(&single, cwd_for_bare)
@@ -233,7 +237,7 @@ pub fn detect_target_at(
             continue;
         }
         let overlaps_concealed = spans.iter().any(|s| {
-            snap.concealed_spans
+            concealed_spans
                 .iter()
                 .any(|c| c.row == s.row && s.start_col < c.end_col && c.start_col < s.end_col)
         });
