@@ -121,6 +121,13 @@ pub fn detect_at_byte_offset(line_text: &str, hover_byte: usize) -> Option<Detec
         end += 1;
     }
 
+    if crate::links::find_urls(&line_text[start..end])
+        .into_iter()
+        .any(|r| (start + r.start..start + r.end).contains(&hover_byte))
+    {
+        return None;
+    }
+
     let (trimmed_start, trimmed_end) = strip_wrappers(line_text, start, end);
     if trimmed_start >= trimmed_end || hover_byte < trimmed_start || hover_byte >= trimmed_end {
         return None;
@@ -180,50 +187,23 @@ pub fn detect_at_byte_offset(line_text: &str, hover_byte: usize) -> Option<Detec
     })
 }
 
-/// Detects an `http://` or `https://` URL around `hover_char_col` (0-based char index) in a
-/// terminal line, stripping surrounding brackets and trailing sentence punctuation.
+fn detect_url_span_at_byte(line_text: &str, hover_byte: usize) -> Option<(&str, Range<usize>)> {
+    if hover_byte >= line_text.len() {
+        return None;
+    }
+    crate::links::find_urls(line_text)
+        .into_iter()
+        .find(|range| range.contains(&hover_byte))
+        .map(|range| (&line_text[range.clone()], range))
+}
+
+/// Detects a web or mailto URL (`https://`, `http://`, `ftp://`, `mailto:`) around
+/// `hover_char_col` (0-based char index) in a terminal line, handling inline prefixes
+/// (such as Japanese labels/full-width colons), surrounding brackets, and trailing punctuation.
 #[must_use]
 pub fn detect_url_at_char_col(line_text: &str, hover_char_col: usize) -> Option<&str> {
     let hover_byte = char_col_to_byte(line_text, hover_char_col)?;
-    let bytes = line_text.as_bytes();
-    if hover_byte >= bytes.len() || is_hard_delimiter(bytes[hover_byte]) {
-        return None;
-    }
-
-    let mut start = hover_byte;
-    while start > 0 && !is_hard_delimiter(bytes[start - 1]) {
-        start -= 1;
-    }
-    let mut end = hover_byte;
-    while end < bytes.len() && !is_hard_delimiter(bytes[end]) {
-        end += 1;
-    }
-    while start > 0 && !line_text.is_char_boundary(start) {
-        start -= 1;
-    }
-    while end < bytes.len() && !line_text.is_char_boundary(end) {
-        end += 1;
-    }
-
-    let (s, e) = strip_wrappers(line_text, start, end);
-    if s >= e || hover_byte < s || hover_byte >= e {
-        return None;
-    }
-    let tok = &line_text[s..e];
-    let lower = tok.get(..8).unwrap_or(tok);
-    if lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.eq_ignore_ascii_case("https://")
-        || tok
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-    {
-        let host_part = tok.split_once("://").map(|(_, rest)| rest).unwrap_or("");
-        if !host_part.is_empty() && !host_part.starts_with('/') {
-            return Some(tok);
-        }
-    }
-    None
+    detect_url_span_at_byte(line_text, hover_byte).map(|(url, _)| url)
 }
 
 fn detect_quoted_path_at_byte(line_text: &str, hover_byte: usize) -> Option<DetectedFilePath<'_>> {
@@ -1186,9 +1166,9 @@ pub fn detect_link_at_char_col(
         });
     }
 
-    // 3. `http://` or `https://` URL
-    if let Some(url) = detect_url_at_char_col(line_text, hover_char_col)
-        && let Some((_, byte_span)) = token_around_char_col(line_text, hover_char_col)
+    // 3. Web / mailto URL (`https://`, `http://`, `ftp://`, `mailto:`)
+    if let Some(hover_byte) = char_col_to_byte(line_text, hover_char_col)
+        && let Some((url, byte_span)) = detect_url_span_at_byte(line_text, hover_byte)
     {
         let char_start = line_text[..byte_span.start].chars().count();
         let char_len = url.chars().count();
@@ -1332,23 +1312,6 @@ fn detect_unquoted_path_in_token(
     })
 }
 
-fn detect_url_in_trimmed_token(tok: &str) -> Option<&str> {
-    let lower = tok.get(..8).unwrap_or(tok);
-    if lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.eq_ignore_ascii_case("https://")
-        || tok
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-    {
-        let host_part = tok.split_once("://").map(|(_, rest)| rest).unwrap_or("");
-        if !host_part.is_empty() && !host_part.starts_with('/') {
-            return Some(tok);
-        }
-    }
-    None
-}
-
 fn detect_bare_filename_in_token(
     line_text: &str,
     trimmed_start: usize,
@@ -1473,6 +1436,30 @@ pub fn detect_all_links_in_lines(lines: &[&str], cwd: Option<&Path>) -> Vec<Vec<
             }
             let tok_end = pos;
 
+            // Detect embedded web/mailto URLs on the raw token before `strip_wrappers` so
+            // inline prefixes (`返信を開く：https://...`, `url=https://...`) and balanced
+            // brackets (`[doc](https://example.com/a_(b))`) are preserved and never hijacked
+            // by `key=value` path probing on URL query parameters.
+            let raw_tok = &line_text[tok_start..tok_end];
+            let url_ranges = crate::links::find_urls(raw_tok);
+            if !url_ranges.is_empty() {
+                for rel in url_ranges {
+                    let abs_start = tok_start + rel.start;
+                    let abs_end = tok_start + rel.end;
+                    let url = &line_text[abs_start..abs_end];
+                    let char_start = line_text[..abs_start].chars().count();
+                    let char_len = url.chars().count();
+                    results[line_idx].push(DetectedLink {
+                        target: ResolvedTarget::ExternalUrl {
+                            url: url.to_owned(),
+                        },
+                        display_text: url.to_owned(),
+                        char_span: char_start..(char_start + char_len),
+                    });
+                }
+                continue;
+            }
+
             let (trimmed_start, trimmed_end) = strip_wrappers(line_text, tok_start, tok_end);
             if trimmed_start >= trimmed_end {
                 continue;
@@ -1522,21 +1509,7 @@ pub fn detect_all_links_in_lines(lines: &[&str], cwd: Option<&Path>) -> Vec<Vec<
                 continue;
             }
 
-            // 3. `http://` or `https://` URL.
-            if let Some(url) = detect_url_in_trimmed_token(tok) {
-                let char_start = line_text[..trimmed_start].chars().count();
-                let char_len = url.chars().count();
-                results[line_idx].push(DetectedLink {
-                    target: ResolvedTarget::ExternalUrl {
-                        url: url.to_owned(),
-                    },
-                    display_text: url.to_owned(),
-                    char_span: char_start..(char_start + char_len),
-                });
-                continue;
-            }
-
-            // 4. Bare filename candidate (resolved once every explicit path is indexed).
+            // 3. Bare filename candidate (resolved once every explicit path is indexed).
             let mut bare_hit =
                 detect_bare_filename_in_token(line_text, trimmed_start, trimmed_end, trimmed_start);
             if bare_hit.is_none()
@@ -1968,5 +1941,77 @@ mod tests {
             .take(src_link.char_span.len())
             .collect();
         assert_eq!(slice, "src/lib.rs:42");
+    }
+
+    #[test]
+    fn detect_all_links_in_lines_extracts_cjk_prefixed_bracketed_and_key_value_urls() {
+        let full_url = "https://www.addness.com/chat/rooms/41e528f2-637d-4a23-9e8c-e6a1b744b9f3?messageId=b0e88d77-3b46-47ea-bd7b-ea888b5e21a5&parentMessageId=0861b1ff-bedf-5646-b375-c71bfceac532";
+        let line0 = format!("   ● 返信を開く：{full_url}");
+        let lines = [
+            line0.as_str(),
+            "返信を開く:https://example.com/half-colon URL=https://example.com/q?path=/etc/hosts",
+            "[返信を開く](https://en.example.org/wiki/A_(b)) （https://a.example/x）、返信2：https://b.example/y（詳細） xhttps://no.example",
+        ];
+        let detected = detect_all_links_in_lines(&lines, None);
+
+        assert_eq!(detected[0].len(), 1);
+        assert_eq!(
+            detected[0][0].target,
+            ResolvedTarget::ExternalUrl {
+                url: full_url.into()
+            }
+        );
+        let slice0: String = lines[0]
+            .chars()
+            .skip(detected[0][0].char_span.start)
+            .take(detected[0][0].char_span.len())
+            .collect();
+        assert_eq!(slice0, full_url);
+
+        let urls1: Vec<&str> = detected[1]
+            .iter()
+            .map(|l| l.display_text.as_str())
+            .collect();
+        assert_eq!(
+            urls1,
+            [
+                "https://example.com/half-colon",
+                "https://example.com/q?path=/etc/hosts",
+            ]
+        );
+
+        let urls2: Vec<&str> = detected[2]
+            .iter()
+            .map(|l| l.display_text.as_str())
+            .collect();
+        assert_eq!(
+            urls2,
+            [
+                "https://en.example.org/wiki/A_(b)",
+                "https://a.example/x",
+                "https://b.example/y",
+            ]
+        );
+
+        // Hovering a query parameter that looks like an absolute path inside a CJK-prefixed URL
+        // must resolve to the URL with an accurate char_span starting at `https://`.
+        let hover_line = "返信を開く：https://example.com/q?path=/etc/hosts";
+        let path_char_col = hover_line[..hover_line.find("/etc/hosts").unwrap()]
+            .chars()
+            .count();
+        let hovered =
+            detect_link_at_char_col(hover_line, path_char_col, &[], None).expect("hovered URL");
+        assert_eq!(
+            hovered.target,
+            ResolvedTarget::ExternalUrl {
+                url: "https://example.com/q?path=/etc/hosts".into(),
+            }
+        );
+        let hovered_slice: String = hover_line
+            .chars()
+            .skip(hovered.char_span.start)
+            .take(hovered.char_span.len())
+            .collect();
+        assert_eq!(hovered_slice, "https://example.com/q?path=/etc/hosts");
     }
 }

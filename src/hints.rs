@@ -896,4 +896,34 @@ mod tests {
             "git fetch (+2 lines)"
         );
     }
+
+    #[test]
+    fn collects_cjk_prefixed_url_stitched_across_tui_wrapped_rows() {
+        let output = "   ● 返信を開く：https://www.addness.com/chat/rooms/41e528f2-637d-4a23-9e8c-e6a1b744b9f3?messageId=b0e88d77-3b46-47ea-bd7b-ea888b5e21a5&parentMessageId=0861b1ff-bedf-5646-\r\n   b375-c71bfceac532\r\n";
+        let frame = render_frame(172, 4, output);
+        let hints = collect_hints(&frame, HintScope::Links, true, None, None);
+        assert_eq!(hints.len(), 1, "expected stitched URL hint: {hints:?}");
+        assert_eq!(
+            hints[0].target,
+            HintTarget::Url(
+                "https://www.addness.com/chat/rooms/41e528f2-637d-4a23-9e8c-e6a1b744b9f3?messageId=b0e88d77-3b46-47ea-bd7b-ea888b5e21a5&parentMessageId=0861b1ff-bedf-5646-b375-c71bfceac532"
+                    .into()
+            )
+        );
+        assert_eq!(
+            hints[0].spans,
+            [
+                RowCellSpan {
+                    row: 0,
+                    start_col: 17,
+                    end_col: 171,
+                },
+                RowCellSpan {
+                    row: 1,
+                    start_col: 3,
+                    end_col: 20,
+                },
+            ]
+        );
+    }
 }

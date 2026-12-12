@@ -96,6 +96,9 @@ pub(crate) fn openable(uri: &str) -> Option<String> {
 
 /// Byte ranges of the URLs written in `text`.
 pub(crate) fn find_urls(text: &str) -> Vec<Range<usize>> {
+    if !text.as_bytes().contains(&b':') {
+        return Vec::new();
+    }
     // ASCII lowercasing keeps every byte offset.
     let lower = text.to_ascii_lowercase();
     let mut found = Vec::new();
@@ -114,8 +117,13 @@ pub(crate) fn find_urls(text: &str) -> Vec<Range<usize>> {
         let word_start = !text[..start]
             .chars()
             .next_back()
-            .is_some_and(char::is_alphanumeric);
-        if word_start && end > body {
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        let valid_body = if prefix == "mailto:" {
+            end > body
+        } else {
+            end > body && !text[body..end].starts_with('/')
+        };
+        if word_start && valid_body {
             found.push(start..end);
         }
         from = end.max(body);
@@ -124,11 +132,51 @@ pub(crate) fn find_urls(text: &str) -> Vec<Range<usize>> {
 }
 
 /// Characters that end a URL in text: spacing, quotes and angle brackets that commonly
-/// enclose one, and box drawing that frames one in a TUI.
+/// enclose one, CJK/full-width punctuation and brackets, ellipsis truncation, and box
+/// drawing that frames one in a TUI.
 fn stops(c: char) -> bool {
     c.is_whitespace()
         || c.is_control()
-        || matches!(c, '<' | '>' | '"' | '\'' | '`')
+        || matches!(
+            c,
+            '<' | '>'
+                | '"'
+                | '\''
+                | '`'
+                | '…'
+                | '、'
+                | '。'
+                | '〈'
+                | '〉'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '【'
+                | '】'
+                | '〔'
+                | '〕'
+                | '！'
+                | '＂'
+                | '＇'
+                | '（'
+                | '）'
+                | '，'
+                | '．'
+                | '：'
+                | '；'
+                | '＜'
+                | '＞'
+                | '？'
+                | '［'
+                | '］'
+                | '｛'
+                | '｝'
+                | '⟨'
+                | '⟩'
+        )
         || ('\u{2500}'..='\u{259f}').contains(&c)
 }
 
@@ -141,7 +189,7 @@ fn trim(text: &str, start: usize, mut end: usize) -> usize {
             ']' => '[',
             '}' => '{',
             '.' | ',' | ';' | ':' | '!' | '?' => {
-                end -= 1;
+                end -= c.len_utf8();
                 continue;
             }
             _ => break,
@@ -150,7 +198,7 @@ fn trim(text: &str, start: usize, mut end: usize) -> usize {
         if url.matches(c).count() <= url.matches(open).count() {
             break;
         }
-        end -= 1;
+        end -= c.len_utf8();
     }
     end
 }
@@ -223,5 +271,26 @@ mod tests {
         assert_eq!((link.start, link.end), (2, 5));
         assert_eq!(f.link_at(6), None);
         assert_eq!(uri_at(&f, 1, 1), None);
+    }
+
+    #[test]
+    fn text_urls_handle_cjk_prefixes_brackets_punctuation_and_ellipsis() {
+        let line = "返信を開く：https://example.com/chat?a=1&b=2 （https://a.example/p） \
+                    「https://b.example/x」、【https://c.example/y（詳細）】。 \
+                    詳細https://d.example/no-colon https://e.example/trunc… \
+                    https://ja.wikipedia.org/wiki/日本語 https:///empty-host";
+        let found: Vec<&str> = find_urls(line).into_iter().map(|r| &line[r]).collect();
+        assert_eq!(
+            found,
+            [
+                "https://example.com/chat?a=1&b=2",
+                "https://a.example/p",
+                "https://b.example/x",
+                "https://c.example/y",
+                "https://d.example/no-colon",
+                "https://e.example/trunc",
+                "https://ja.wikipedia.org/wiki/日本語",
+            ]
+        );
     }
 }
