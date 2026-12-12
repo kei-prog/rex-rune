@@ -4794,7 +4794,7 @@ async fn handle_command(
                 if !(api19 && state.attached.contains(&session)) {
                     attach(control, shared, state, sweep, &session).await?;
                 }
-                if window.is_none() {
+                if window.is_none() || already_active_window {
                     reselect(control, shared, state, sweep, &session, api19).await?;
                 }
             }
