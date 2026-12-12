@@ -1,14 +1,18 @@
 # Keyboard shortcuts, actions and remote control
 
-Global tab navigation uses cached tab order without enabling extra prefetch: a
-session whose view is not loaded is one stop, and selecting it loads its tabs.
-Crossing sessions or hosts settles after 150 ms without another cycle, coalescing
-fast repeats rather than attaching each intermediate session. The first stop can
-attach before key repeat begins. During settling there is no target preview, and
-typing still goes to the displayed pane. Back/Forward history is local to this
-window and survives reconnects; unavailable targets are skipped. Commands also
-exposes these navigation actions. Ctrl Tab is a client default; remove it (see
-[recipes](#more-recipes)) to pass it to editors such as Neovim.
+Global tab navigation uses cached tab order without fetching extra views. A session
+whose view is missing counts as one stop, and selecting it loads its tabs.
+Switches between sessions already open on this connection are immediate, even
+across hosts. Once you reach a session that needs attaching or has only a background
+view, Rex waits 150 ms after your last step before going to the final stop. This
+lets you hold the shortcut without attaching to every session you pass. The first
+stop can attach before key repeat begins. During the wait there is no target
+preview, and typing still goes to the displayed pane.
+
+Back/Forward history belongs to this window and survives reconnects. It skips
+unavailable targets. Commands also exposes these navigation actions. Remove the
+default Ctrl Tab binding (see [recipes](#more-recipes)) to pass it to editors
+such as Neovim.
 
 A single-chord Copy shortcut copies the focused pane's selection. In ordinary
 terminal input, if Rex has no selection, the shortcut goes to the running

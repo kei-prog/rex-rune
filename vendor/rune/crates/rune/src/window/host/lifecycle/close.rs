@@ -99,15 +99,21 @@ impl Host {
                     let native = &mut w.native;
                     native.materials.teardown(native.mode.handover_mut());
                 }
+                w.shutdown_cpu_presenter();
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
+                w.native.input_pane.clear();
                 w.native.native_views.detach_all();
                 self.menus.detach_window();
+                self.app.rt_mut().set_has_native_menubar(false);
+                self.native_handle.clear_minimized_state();
                 crate::platform::win32::destroy_window_now(&w.window);
                 crate::marks::mark("window.destroyed");
             }
             self.clear_native_handle();
         }
+        #[cfg(target_os = "windows")]
+        self.reset_windows_input_pane_inset();
         self.app.set_live_visible(false);
         // While the window still shows its last frames.
         self.settle_trace_presents();
@@ -229,6 +235,7 @@ impl Host {
         }
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
         self.native_handle.native.ready.store(false, Ordering::Release);
+        self.native_handle.clear_minimized_state();
         self.native_handle.native.number.store(0, Ordering::Release);
         self.native_handle.native.concealed.store(false, Ordering::Release);
         self.native_handle.set_transient_outcome(None);
@@ -312,6 +319,9 @@ impl Host {
         self.idle_inhibit.release();
         self.recover_wake.disconnect();
         self.life.hide(crate::platform::reopen::stamp);
+        self.shared.set_visible(false);
+        self.native_handle.set_shown(false);
+        self.native_handle.clear_minimized_cache();
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         self.land_frame();
         self.land_opacity();

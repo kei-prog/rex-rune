@@ -179,8 +179,21 @@ impl HostViewportState {
 
 impl CxCore {
     #[inline]
+    pub(crate) fn keyboard_inset(&self) -> f32 {
+        self.keyboard_inset_read.set(true);
+        self.keyboard_inset
+    }
+
+    #[inline]
+    pub(crate) fn keyboard_inset_target(&self) -> f32 {
+        self.keyboard_inset_read.set(true);
+        self.keyboard_inset_target
+    }
+
+    #[inline]
     pub(crate) fn visible_viewport(&self) -> [f32; 4] {
         self.window_size_read.set(true);
+        self.keyboard_inset_read.set(true);
         crate::memo::read_visible_viewport(self.viewport_metrics.visible);
         self.viewport_metrics.visible
     }
@@ -212,12 +225,24 @@ impl RuntimeCore {
         )
     }
 
+    /// Whether the view has read [`Cx::keyboard_inset`] or [`Cx::visible_viewport`], signaling
+    /// that the app manages keyboard-aware layout itself rather than relying on whole-canvas shift.
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[inline]
+    pub(crate) fn keyboard_inset_read(&self) -> bool {
+        self.host.keyboard_inset_read.get()
+    }
+
     /// Overrides the visible unoccluded viewport rect `[x, y, width, height]` in logical window
     /// points reported by [`Cx::visible_viewport`]. Passing `None` restores the automatic
     /// derivation from host visual viewport / [`Cx::keyboard_inset`] / [`Cx::window_size`].
     pub fn set_visible_viewport(&mut self, rect: Option<[f32; 4]>) {
-        if self.host.viewport_state.set_visible(rect) && self.commit.window_size_read() {
-            self.commit.dirty = true;
+        if self.host.viewport_state.set_visible(rect) {
+            if self.commit.window_size_read() {
+                self.commit.dirty = true;
+            } else if self.tree.has_above {
+                self.commit.relayout = true;
+            }
         }
     }
 
@@ -239,7 +264,7 @@ impl RuntimeCore {
     }
 
     /// Updates `keyboard_inset` and returns whether it changed (matching [`Self::set_keyboard_inset`]).
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(any(target_arch = "wasm32", target_os = "windows", test))]
     pub(crate) fn sync_keyboard_inset(&mut self, points: f32) -> bool {
         if !self.host.set_keyboard_inset(points) {
             return false;
@@ -261,7 +286,8 @@ impl RuntimeCore {
         keyboard_resizes: bool,
     ) -> bool {
         let mut changed = false;
-        if self.host.visual_viewport_y != visual_viewport_y {
+        let visual_y_changed = self.host.visual_viewport_y != visual_viewport_y;
+        if visual_y_changed {
             self.host.visual_viewport_y = visual_viewport_y;
             changed = true;
         }
@@ -269,6 +295,10 @@ impl RuntimeCore {
         changed |= self.host.viewport_state.set_keyboard_resizes(keyboard_resizes);
         if changed && self.commit.window_size_read() {
             self.commit.dirty = true;
+            return true;
+        }
+        if visual_y_changed && self.tree.has_above {
+            self.commit.relayout = true;
             return true;
         }
         false

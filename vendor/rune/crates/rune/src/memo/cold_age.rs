@@ -19,8 +19,11 @@
 //! are no-ops.
 
 /// Seconds a proven-cold memo entry stays cached before the native `TrimUnused` sweep drops it.
-/// The sweep runs every 30 s of sustained drawing, so an entry can reach ~45 s before it goes.
-#[cfg(not(target_arch = "wasm32"))]
+/// Desktop keeps recently visited tabs warm for 60 s across active 30 s sweeps; mobile (`ios`,
+/// `android`) keeps the tighter 15 s ceiling.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const COLD_MAX_AGE_SECS: f64 = 60.0;
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "ios", target_os = "android")))]
 pub(crate) const COLD_MAX_AGE_SECS: f64 = 15.0;
 
 /// The unset stamp of a live (or never-stamped) entry.
@@ -86,6 +89,7 @@ impl super::MemoCache {
     /// drops a live entry or one a live entry reaches through `nested`. Prunes orphaned
     /// `flattened` spans and resyncs the gauges when anything went. Returns how many went.
     pub(super) fn expire_aged_cold(&mut self, now_s: f64, max_age_s: f64) -> usize {
+        self.parked.trim_unused(now_s, max_age_s);
         let since = self.last_since;
         if !now_s.is_finite()
             || since == 0

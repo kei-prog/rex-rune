@@ -4,6 +4,8 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(any(test, target_os = "android"))]
+mod android;
 #[cfg(any(test, target_os = "linux"))]
 mod linux_fallback;
 mod transparency;
@@ -31,6 +33,15 @@ pub(crate) use transparency::reduced_transparency_preset;
 pub(crate) use windows_dark::{follow as follow_windows_dark, on_setting_change as on_windows_setting_change};
 #[cfg(test)]
 pub(crate) use windows_dark::{WindowsSystemDarkCache, apps_use_light_theme_is_dark};
+#[cfg(any(test, target_os = "android"))]
+pub(crate) use android::{
+    android_animator_scale_is_reduced, android_contrast_is_increased,
+    set_android_increased_contrast, set_android_reduced_motion,
+};
+#[cfg(test)]
+pub(crate) use android::{
+    ANDROID_CONTRAST_THRESHOLD, read_android_increased_contrast, read_android_reduced_motion,
+};
 #[cfg(any(test, target_os = "android"))]
 pub(crate) use transparency::android_cross_window_blur_is_reduced;
 #[cfg(target_os = "android")]
@@ -153,6 +164,10 @@ unsafe extern "C" {
     fn UIAccessibilityIsReduceMotionEnabled() -> objc2::runtime::Bool;
     fn UIAccessibilityDarkerSystemColorsEnabled() -> objc2::runtime::Bool;
     fn UIAccessibilityIsReduceTransparencyEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityIsBoldTextEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityButtonShapesEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityShouldDifferentiateWithoutColor() -> objc2::runtime::Bool;
+    fn UIAccessibilityIsInvertColorsEnabled() -> objc2::runtime::Bool;
 }
 
 #[cfg(target_os = "ios")]
@@ -161,7 +176,12 @@ pub(crate) fn reduced_motion() -> bool {
     unsafe { UIAccessibilityIsReduceMotionEnabled().as_bool() }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
+#[cfg(target_os = "android")]
+pub(crate) fn reduced_motion() -> bool {
+    android::read_android_reduced_motion()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")))]
 pub(crate) fn reduced_motion() -> bool { false }
 
 /// `RUNE_INCREASE_CONTRAST=1`: [`increased_contrast_with`] on, for captures and checks.
@@ -178,15 +198,19 @@ pub(crate) fn increased_contrast_preset() -> bool {
 }
 
 /// Whether the system asks apps for more contrast: macOS/iOS Increase Contrast (Accessibility >
-/// Display), a Windows contrast theme, or Linux's XDG desktop portal `org.freedesktop.appearance`
+/// Display), a Windows contrast theme, Linux's XDG desktop portal `org.freedesktop.appearance`
 /// `contrast` setting (falling back to GNOME's `high-contrast` GSettings key when the portal
-/// does not answer). `RUNE_INCREASE_CONTRAST=1` reports it on, for captures and checks, without
-/// turning it on for the whole machine. Read as [`reduced_motion`] is, on macOS/iOS again when
-/// display options change (`a11y/macos.rs`, `ios/view/lifecycle.rs`), and on Linux portal redraws.
+/// does not answer), or Android's `high_text_contrast_enabled` / API 34+ `UiModeManager.getContrast()`.
+/// `RUNE_INCREASE_CONTRAST=1` reports it on, for captures and checks, without turning it on for
+/// the whole machine. Read as [`reduced_motion`] is, on macOS/iOS again when display options
+/// change (`a11y/macos.rs`, `ios/view/lifecycle.rs`), on Android when settings or configuration
+/// change (`RuneView.kt`), and on Linux portal redraws.
 ///
 /// Reuses an already-sampled `contrast().is_some()` on Windows so callers that read both avoid
 /// querying `SPI_GETHIGHCONTRAST` twice and always see a consistent pair.
-pub(crate) fn increased_contrast_with(has_contrast: bool) -> bool {
+pub(crate) fn increased_contrast_with(
+    #[cfg_attr(target_os = "android", allow(unused_variables))] has_contrast: bool,
+) -> bool {
     #[cfg(test)]
     if let Some(v) = test_overrides::increased_contrast() { return v; }
     if increased_contrast_preset() { return true; }
@@ -218,7 +242,11 @@ pub(crate) fn increased_contrast_with(has_contrast: bool) -> bool {
         // SAFETY: `UIAccessibilityDarkerSystemColorsEnabled` is a standard UIKit C function taking no arguments.
         unsafe { UIAccessibilityDarkerSystemColorsEnabled().as_bool() }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    {
+        android::read_android_increased_contrast()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")))]
     {
         let _ = has_contrast;
         false
@@ -252,6 +280,93 @@ pub(crate) fn reduced_transparency() -> bool {
     #[cfg(target_os = "android")]
     { transparency::read_android() }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "linux", target_os = "android")))]
+    { false }
+}
+
+/// Whether the system requests Bold Text (iOS Settings > Accessibility > Display & Text Size >
+/// Bold Text, `UIAccessibilityIsBoldTextEnabled`). Returns `false` on platforms without this setting.
+pub(crate) fn bold_text() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_overrides::bold_text() { return v; }
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `UIAccessibilityIsBoldTextEnabled` is a standard UIKit C function taking no arguments.
+        unsafe { UIAccessibilityIsBoldTextEnabled().as_bool() }
+    }
+    #[cfg(not(target_os = "ios"))]
+    { false }
+}
+
+/// Whether the system requests Button Shapes (iOS `UIAccessibilityButtonShapesEnabled`, macOS
+/// `NSWorkspace.accessibilityDisplayShouldShowButtonShapes` when exposed by AppKit). Returns
+/// `false` on platforms without this setting.
+pub(crate) fn button_shapes() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_overrides::button_shapes() { return v; }
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `UIAccessibilityButtonShapesEnabled` is a standard UIKit C function (iOS 14+).
+        unsafe { UIAccessibilityButtonShapesEnabled().as_bool() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        // SAFETY: `NSWorkspace` is a live AppKit singleton; guard with `respondsToSelector:` so
+        // macOS versions without `accessibilityDisplayShouldShowButtonShapes` safely return false.
+        unsafe {
+            let responds: objc2::runtime::Bool = objc2::msg_send![
+                &*ws,
+                respondsToSelector: objc2::sel!(accessibilityDisplayShouldShowButtonShapes)
+            ];
+            if responds.as_bool() {
+                let enabled: objc2::runtime::Bool = objc2::msg_send![
+                    &*ws,
+                    accessibilityDisplayShouldShowButtonShapes
+                ];
+                enabled.as_bool()
+            } else {
+                false
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    { false }
+}
+
+/// Whether the system asks apps to Differentiate Without Color (iOS
+/// `UIAccessibilityShouldDifferentiateWithoutColor`, macOS
+/// `NSWorkspace.accessibilityDisplayShouldDifferentiateWithoutColor`). Returns `false` elsewhere.
+pub(crate) fn differentiate_without_color() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_overrides::differentiate_without_color() { return v; }
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `UIAccessibilityShouldDifferentiateWithoutColor` is a standard UIKit C function (iOS 13+).
+        unsafe { UIAccessibilityShouldDifferentiateWithoutColor().as_bool() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldDifferentiateWithoutColor()
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    { false }
+}
+
+/// Whether system Invert Colors / Smart Invert is active (iOS `UIAccessibilityIsInvertColorsEnabled`,
+/// macOS `NSWorkspace.accessibilityDisplayShouldInvertColors`). Returns `false` elsewhere.
+pub(crate) fn invert_colors() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_overrides::invert_colors() { return v; }
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `UIAccessibilityIsInvertColorsEnabled` is a standard UIKit C function (iOS 4+).
+        unsafe { UIAccessibilityIsInvertColorsEnabled().as_bool() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldInvertColors()
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     { false }
 }
 
@@ -408,6 +523,7 @@ pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme:
     #[cfg(target_os = "windows")]
     windows_dark::follow(window);
     crate::platform::text_scale::follow(window);
+    crate::platform::hour_cycle::follow(window);
     crate::platform::accent::follow(window);
     crate::platform::scroll_bars::follow(window);
     #[cfg(target_os = "linux")]

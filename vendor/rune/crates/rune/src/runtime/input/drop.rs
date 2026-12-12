@@ -261,13 +261,18 @@ impl RuntimeCore {
         let chain = self.drop_hit_chain(at);
         let within = self.chain_within_hover_paths(&chain, &payload);
         let within_same = within == over.within_aimed;
+        let over_input_text = matches!(payload, DragPayload::Text | DragPayload::PathsAndText(_))
+            && self.input_text_drop_target_in_chain(&chain).is_some();
+        let had_external_caret = self.edit.text_drag.drop_caret().is_some();
         let (next_aimed, need_hover, want_move) = if self.chain_is_stateful(&chain, &payload) {
             (None, !within_same, moved || meta_changed || self.commit.commits != over.checked_commit)
         } else {
             let target = self.drop_target_in_chain(&chain, None, &payload).map(|t| self.target_aim(&t));
             let same = over.aimed.as_ref() == Some(&target) && within_same;
             let follows = same && at.is_some()
-                && (target.as_ref().is_some_and(|aim| self.drop_move_fn(aim).is_some())
+                && (over_input_text
+                    || had_external_caret
+                    || target.as_ref().is_some_and(|aim| self.drop_move_fn(aim).is_some())
                     || self.chain_has_move_within(&chain, &payload));
             (Some(target), !same, meta_changed || (moved && follows))
         };
@@ -289,6 +294,7 @@ impl RuntimeCore {
 
     /// The file drag left the window, was cancelled, or the window hid.
     pub fn drag_files_leave(&mut self) {
+        self.edit.text_drag.set_external_caret(None);
         if self.pointer.file_drag.over.take().is_none() { return; }
         self.frame.queue.push(Action::Files(FileEvent::Leave));
     }
@@ -327,6 +333,35 @@ impl RuntimeCore {
         self.pointer.file_drag.over.as_ref().and_then(|o| o.feedback.as_ref())
     }
 
+    /// Synchronously evaluates the accepted [`DragOperation`] for the currently active hovering
+    /// external drag without waiting for the next frame tick (used by iOS
+    /// `UIDropInteractionDelegate::dropInteraction:sessionDidUpdate:`).
+    ///
+    /// Reuses the cached frame `feedback` (including any `Tx::set_drop_operation` override) when
+    /// it matches the current position, metadata, and commit; otherwise evaluates the hit chain
+    /// and `El::drop_feedback` immediately.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn evaluate_drop_operation(&self, app: &dyn ViewDriver) -> Option<DragOperation> {
+        let over = self.pointer.file_drag.over.as_ref()?;
+        if let Some(fb) = &over.feedback
+            && over.checked_commit == self.commit.commits
+            && over.last_moved == Some((over.at, over.meta))
+        {
+            return fb.resolved_operation(over.meta.mods);
+        }
+        let chain = self.drop_hit_chain(over.at);
+        let target = self.drop_target_in_chain(&chain, Some(app.states_ref()), &over.payload);
+        let fb = self.evaluate_target_feedback(
+            app.states_ref(),
+            target.as_ref(),
+            over.id,
+            over.payload.paths_slice(),
+            over.at,
+            over.meta,
+        );
+        fb.resolved_operation(over.meta.mods)
+    }
+
     #[inline]
     pub(in crate::runtime) fn hold_files(&mut self, mut queue: ActionQueue, stale: bool) -> ActionQueue {
         if stale && queue.iter().any(|a| matches!(a, Action::Files(_))) {
@@ -348,14 +383,14 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn set_has_on_file_drag(&mut self, on: bool) { self.pointer.file_drag.has_window_hook = on; }
 
-    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn has_drop_targets(&self) -> bool {
         self.pointer.file_drag.has_window_hook || (0..self.tree.nodes.len()).any(|i| {
             !self.subtree_exiting(i)
                 && self.allowed(i)
-                && self.drop_spec(i).is_some_and(|d| {
+                && (self.drop_spec(i).is_some_and(|d| {
                     d.takes_drop() || d.takes_text_drop() || d.claims_rejects() || d.observes_within()
-                })
+                }) || self.can_drop_text_into_input(i))
         })
     }
 
@@ -372,6 +407,7 @@ impl RuntimeCore {
                 self.hover_files(app, id, &payload, at, meta, false, tx)
             }
             FileEvent::Leave => {
+                self.edit.text_drag.set_external_caret(None);
                 let ran = self.clear_drop_hover(app, tx);
                 ran | self.notify_file_drag_leave(app, tx)
             }

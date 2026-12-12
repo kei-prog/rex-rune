@@ -104,9 +104,9 @@ pub(crate) struct PaintState {
     /// Per-node `(rest_origin, live_minus_rest)` in points inside `paint_contained_self` subtrees.
     /// Empty unless a `paint_contained_self` node is painted this frame.
     pub(in crate::runtime) self_origin_delta: Vec<([f32; 2], [f32; 2])>,
-    /// Per-node live paint-only offset snap delta (device px) while an ancestor's `prop::OFFSET`
+    /// Per-node `(off_d_origin, off_travel)` (device px) while an ancestor's `prop::OFFSET`
     /// is animating. Empty unless an offset spring is active this frame.
-    pub(in crate::runtime) offset_snap_now: Vec<Option<[f32; 2]>>,
+    pub(in crate::runtime) offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
     /// Growth rows whose contents draw lifted this frame (`GrowTrack::hide_above`): index, points.
     pub(super) row_lifts: Vec<(usize, f32)>,
     /// Only nonempty when retained exit nodes or matched flights make storage order differ
@@ -151,6 +151,9 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) node_caches: HashMap<NodeId, NodeCache>,
     /// The device rows of each field with waiting paragraphs its last paint showed (`text_fill`).
     pub(in crate::runtime) text_rows: HashMap<NodeId, (f32, f32)>,
+    /// Round-robin cursor rotated across waiting `text_fill` candidates when a budgeted pass
+    /// saturates, so an early or continuously-edited field cannot starve later visible fields.
+    pub(in crate::runtime) text_fill_cursor: usize,
     /// Each still text piece's quads as it last drew them (`paint_content`), replaced in place
     /// when a node's layout changes and bounded in entries and bytes.
     pub(in crate::runtime) text_quads: quads::TextQuads,
@@ -292,6 +295,7 @@ impl PaintState {
             cache_inside_scratch: BitVec::new(),
             node_caches: HashMap::default(),
             text_rows: HashMap::default(),
+            text_fill_cursor: 0,
             text_quads: quads::TextQuads::new(),
             gradient_glyphs: super::content::GradientGlyphCache::new(),
             materials: Vec::new(),

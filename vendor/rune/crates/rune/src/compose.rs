@@ -13,7 +13,11 @@ use crate::render::{EffectBackdropHook, Instance, Kind, Renderer};
 use crate::runtime::Runtime;
 pub use crate::runtime::{PaintBuffers, ScaledPaint};
 
+mod effect;
 mod paint;
+pub use effect::{
+    EffectCompositor, EffectPainter, EffectRegistry, PaintFrame, StatelessCompositor,
+};
 pub(crate) use paint::draw_default_ui;
 
 /// Draws a frame in place of Rune's default.
@@ -650,6 +654,7 @@ impl<S: 'static> Frame<'_, S> {
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
+        self.rt.core_mut().frame.clear_default_ui_prepared();
         let paint = self.rt.paint_buffers_mut();
         #[cfg(feature = "media")]
         let had_live_surfaces = !paint.surfaces.is_empty();

@@ -6,14 +6,27 @@ use crate::el::layout::el_cold_setters;
 mod types;
 
 pub(crate) use types::InputModelFlags;
-pub use types::{Autofill, InputMode, InputSpec, TextGeometryLine};
+pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, TextGeometryLine};
 
 /// A text field showing `edit`; route edits back with `.on_edit(|s| &mut s.field)`.
 ///
-/// Multi-line by default (see [`El::single_line`]). Plain Return in a paragraph submits (calling
-/// [`El::on_submit`], or pressing the [`El::default_button`] when none is set) while Shift+Return
-/// and Option+Return insert a line break; pass [`.return_inserts_newline(true)`](El::return_inserts_newline)
-/// for document-style editing where plain Return breaks paragraphs and primary+Return submits.
+/// Multi-line by default (see [`El::single_line`]), but multi-line layout does not imply newline
+/// insertion on Return. By default, plain Return in a paragraph submits (calling [`El::on_submit`],
+/// or pressing [`El::default_button`] when none is set) while Shift+Return and Option+Return
+/// insert `\n` (plain Return already continues nonempty list and code blocks).
+/// Editors should set [`.return_inserts_newline(true)`](El::return_inserts_newline) so plain
+/// Return inserts a newline and primary+Return (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere)
+/// submits:
+///
+/// ```no_run
+/// # use rune::{TextEdit, TextStyle, text_input};
+/// # struct App { body: TextEdit }
+/// # let s = App { body: TextEdit::default() };
+/// let _ = text_input(&s.body, TextStyle::new(14.0, 400.0))
+///     .min_h(160.0)
+///     .return_inserts_newline(true)
+///     .on_edit(|s: &mut App| &mut s.body);
+/// ```
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     let model_flags = InputModelFlags::of(edit);
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
@@ -66,10 +79,12 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         decoration_double_underlines: Vec::new(),
         decoration_overlines: Vec::new(),
         decoration_lines: Vec::new(),
+        highlights: Vec::new(),
         line_fills: Vec::new(),
         line_widgets: Vec::new(),
         line_layouts: Vec::new(),
         no_wrap_ranges: Vec::new(),
+        span_styles: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,
@@ -93,11 +108,15 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         spellcheck_skip: Vec::new(),
         reveal_caret_on_focus: false,
         select_all_on_focus: false,
+        drag_selection: true,
         read_only: false,
         local_only: false,
         selection_style: None,
         input_mode: InputMode::Text,
+        enter_key_hint: None,
         autofill: None,
+        substitutions_override: None,
+        text_replacements: None,
         geometry: None,
     }));
     e.sync_input_pills();
@@ -206,6 +225,11 @@ impl El {
         /// Select all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus; off by default.
         /// Pointer clicks still place the caret where clicked.
         [input(i)] select_all_on_focus(on: bool) => i.select_all_on_focus = on;
+        /// Whether pressing inside an existing non-empty selection and dragging past the drag
+        /// threshold starts a text drag to move or copy text within this field, into another
+        /// editable text field, or out to another application. On by default (`true`); secure
+        /// fields never drag selected text, and read-only fields only copy/drag out.
+        [input(i)] drag_selection(on: bool) => i.drag_selection = on;
         /// Called after a focused field's text changes, with the updated model available.
         /// Use [`TextEdit::amend_text`](crate::TextEdit::amend_text) here to shape or filter the
         /// edited text while keeping the field's undo history, active IME composition, and caret.
@@ -305,6 +329,17 @@ impl El {
         ///     .input_mode(InputMode::Search);
         /// ```
         [input(i)] input_mode(mode: InputMode) => i.input_mode = mode;
+        /// Set the virtual keyboard Enter/Return key action hint for this [`text_input`] (HTML
+        /// `enterkeyhint`). Defaults to `None` (using `enterkeyhint="search"` when
+        /// [`InputMode::Search`] is active, and omitting the attribute otherwise).
+        ///
+        /// ```
+        /// # use rune::{EnterKeyHint, TextEdit, TextStyle, text_input};
+        /// # let edit = TextEdit::default();
+        /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+        ///     .enter_key_hint(EnterKeyHint::Send);
+        /// ```
+        [input(i)] enter_key_hint(hint: EnterKeyHint) => i.enter_key_hint = Some(hint);
         /// Set the browser and OS autofill hint for this [`text_input`] (HTML `autocomplete`,
         /// distinct from ARIA [`El::auto_complete`]). Defaults to `None` (no explicit hint on plain
         /// fields; `"current-password"` on [`El::secure`] fields).
@@ -318,6 +353,52 @@ impl El {
         ///     .autofill(Autofill::NewPassword);
         /// ```
         [input(i)] autofill(hint: Autofill) => i.autofill = Some(hint);
+        /// Configure automatic text substitutions (Smart Quotes, Smart Dashes, and system Text
+        /// Replacement) for this [`text_input`]. Off by default ([`TextSubstitutions::NONE`]);
+        /// automatically suppressed on [`El::secure`] password fields and non-prose
+        /// [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
+        [input(i)] text_substitutions(subs: crate::edit::TextSubstitutions) => {
+            i.substitutions_override = Some(subs);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(subs);
+            }
+        };
+        /// Enable or disable Smart Quotes (`“`/`”`, `‘`/`’`) on this [`text_input`].
+        /// Automatically suppressed on secure and non-prose fields.
+        [input(i)] smart_quotes(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_smart_quotes(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
+        /// Enable or disable Smart Dashes (`--` -> `–`, `---` -> `—`) on this [`text_input`].
+        /// Automatically suppressed on secure and non-prose fields.
+        [input(i)] smart_dashes(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_smart_dashes(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
+        /// Enable or disable system Text Replacement (e.g. macOS System Settings shortcuts such
+        /// as `omw` -> `On my way!`) on this [`text_input`]. Automatically suppressed on secure
+        /// and non-prose fields.
+        [input(i)] text_replacement(on: bool) => {
+            let next = i.substitutions_override.unwrap_or_else(|| i.edit.substitutions()).with_text_replacement(on);
+            i.substitutions_override = Some(next);
+            if !i.edit.is_secure() {
+                i.edit.set_substitutions(next);
+            }
+        };
+        /// Supply custom per-field text replacements (`replace` -> `with`) applied alongside
+        /// system text replacements when [`El::text_replacement`] is enabled.
+        [input(i)] text_replacements(
+            replacements: impl IntoIterator<Item = crate::edit::TextReplacement>,
+        ) => {
+            let list: std::sync::Arc<[crate::edit::TextReplacement]> = replacements.into_iter().collect();
+            i.text_replacements = (!list.is_empty()).then_some(list);
+        };
     }
 
     /// On the root or around text fields: the app's spell checking setting, `on`, which the
@@ -350,6 +431,8 @@ impl El {
             .and_then(|c| c.input.as_deref_mut())
         {
             input.edit.set_secure(true);
+            input.edit.set_substitutions(crate::edit::TextSubstitutions::NONE);
+            input.substitutions_override = Some(crate::edit::TextSubstitutions::NONE);
             input.concealed_override = None;
             input.replacements_override = None;
             let single = input.single_line;

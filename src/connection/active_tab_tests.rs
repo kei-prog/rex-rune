@@ -66,6 +66,25 @@ fn the_selected_session_pins_the_servers_tab_once() {
 }
 
 #[test]
+fn reusing_focus_requires_a_pinned_tab_that_is_still_listed() {
+    let mut m = model(&[S]);
+    apply(&mut m, S, view(1, Some("t1"), &["t1"]));
+    assert!(m.is_active_window(S, "t1"), "the server fallback");
+    assert!(m.synced_tab_view(S, "t1").is_none());
+    m.selected = Some(S.into());
+    m.settle_tabs();
+    assert_eq!(m.synced_tab_view(S, "t1").unwrap().revision, 1);
+    m.background_views.insert(S.into());
+    assert!(m.synced_tab_view(S, "t1").is_none());
+    m.background_views.clear();
+    m.views.insert(S.into(), view(2, Some("t1"), &["t2"]));
+    assert!(
+        m.synced_tab_view(S, "t1").is_none(),
+        "a stale id cannot prove focus"
+    );
+}
+
+#[test]
 fn another_clients_tab_switch_is_not_followed() {
     let mut m = model(&[S]);
     m.selected = Some(S.into());

@@ -36,10 +36,7 @@ pub(crate) use limits::{SizeLimitOp, plan_size_limit_ops};
 #[cfg(test)]
 pub(crate) use options::needs_no_redirection_bitmap;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use options::apply_unix_app_id;
-#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
-#[cfg_attr(target_os = "macos", allow(unused_imports))]
-pub(crate) use options::effective_app_id;
+pub(crate) use options::{apply_unix_app_id, effective_app_id};
 pub(crate) use options::{normalize_app_id, normalize_represented_file, sanitize_aspect_ratio};
 #[cfg(target_os = "macos")]
 pub(crate) use options::{
@@ -91,8 +88,16 @@ impl<S: 'static> WindowSpec<S> {
     /// host CLI before factory discovery with run_windows_with_args(options, [], factory).
     /// App::accessory is process-level: use run_windows_with(RunOptions, factory) instead.
     /// AppHandle::set_dock_icon remains global.
-    pub fn from_app(key: impl Into<String>, app: App<S>) -> Self {
-        Self { key: key.into(), options: app.window_options.clone(), app, on_created: None }
+    pub fn from_app(key: impl Into<String>, mut app: App<S>) -> Self {
+        let key = key.into();
+        app.saved_state.rebind_staged_key(&key);
+        Self { key, options: app.window_options.clone(), app, on_created: None }
+    }
+
+    /// Returns any initial saved-state bytes attached to this window (via
+    /// [`Self::with_saved_state`] or staged by the platform host for this window's key).
+    pub fn initial_saved_state(&self) -> Option<&[u8]> {
+        self.app.initial_saved_state()
     }
     forward_app_builders! {
         /// Configure this window's frame, including headless traffic-light placement.
@@ -181,7 +186,7 @@ impl<S: 'static> WindowSpec<S> {
         maximized(maximized: bool);
         /// Open this window full screen, like `App::full_screen`.
         full_screen(full_screen: bool);
-        /// Exclude this window from screen captures on Windows and macOS, like `App::exclude_from_capture`.
+        /// Exclude this window from screen captures on Windows, macOS, and Android, like `App::exclude_from_capture`.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, el};
@@ -201,6 +206,8 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         keep_awake(keep_awake: bool);
+        /// Initial mobile system chrome preferences, like [`App::system_chrome`].
+        system_chrome(chrome: crate::SystemChrome);
         /// Preferred native light or dark chrome for this window, like [`App::color_scheme`].
         ///
         /// ```no_run
@@ -315,6 +322,8 @@ impl<S: 'static> WindowSpec<S> {
         on_modifiers(f: fn(&mut S, crate::Mods, &mut crate::Tx));
         /// This window going off screen and back, like `App::on_visibility`.
         on_visibility(f: fn(&mut S, bool, &mut crate::Tx));
+        /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].
+        on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut crate::Tx));
         /// Called when a file drag enters (`true`) or leaves/drops on (`false`) this window, like
         /// [`App::on_file_drag`].
         on_file_drag(f: impl Fn(&mut S, bool, &mut crate::Tx) + 'static);
@@ -323,6 +332,16 @@ impl<S: 'static> WindowSpec<S> {
         on_frame_landed(f: impl Fn(&mut S, crate::FrameLanded, &mut crate::Tx) + 'static);
         /// Runs when this window rests, like `App::on_rest`.
         on_rest(f: fn(&mut S, &mut crate::Tx) -> bool);
+        /// Runs when the operating system reports memory pressure, like [`App::on_memory_warning`].
+        on_memory_warning(f: fn(&mut S, &mut crate::Tx) -> bool);
+        /// Serializes this window's state when the OS saves instance state, like [`App::on_save_state`].
+        on_save_state(save: impl FnMut(&S) -> Vec<u8> + 'static);
+        /// Restores saved bytes before `setup` and the first `view`, like [`App::on_restore_state`].
+        on_restore_state(restore: impl FnMut(&mut S, &[u8]) + 'static);
+        /// Pairs [`Self::on_save_state`] and [`Self::on_restore_state`], like [`App::saved_state`].
+        saved_state(save: impl FnMut(&S) -> Vec<u8> + 'static, restore: impl FnMut(&mut S, &[u8]) + 'static);
+        /// Supplies an initial saved-state payload for this window, like [`App::with_saved_state`].
+        with_saved_state(bytes: Vec<u8>);
         /// Runs periodically while this window draws continuously without resting, like
         /// [`App::on_active_trim`].
         on_active_trim(f: fn(&mut S, &mut crate::Tx) -> bool);
@@ -331,6 +350,8 @@ impl<S: 'static> WindowSpec<S> {
         clear_on_active_trim();
         /// This window's editor's input method events, like `App::on_ime`.
         on_ime(f: fn(&mut S, &crate::Ime, &mut crate::Tx) -> bool);
+        /// Predictive back gesture handler for this window, like [`App::on_back_gesture`].
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut crate::Tx) -> bool);
         /// In-window handler for text-field menus, like [`App::on_field_menu`].
         on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut crate::Tx));
         /// In-window handler for pop-up and context menus, like [`App::on_popup_menu`].
@@ -413,6 +434,9 @@ impl<S: 'static> WindowSpec<S> {
         on_reopen(f: fn(&mut S, bool, &mut crate::Tx) -> bool);
         /// Runs when the system sleeps, wakes, locks/unlocks the screen, or changes the active user session, like [`App::on_power`].
         on_power(f: fn(&mut S, crate::PowerEvent, &mut crate::Tx));
+        /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
+        /// [`App::on_clock_change`].
+        on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut crate::Tx));
         /// Runs when the OS clipboard changes, like [`App::on_clipboard_change`].
         on_clipboard_change(f: fn(&mut S, &mut crate::Tx));
         /// Receives links opened with the app, like `App::on_open_url`.
@@ -434,11 +458,16 @@ impl<S: 'static> WindowSpec<S> {
         /// Receives CoreSpotlight item identifiers opened from Spotlight on macOS, like
         /// [`App::on_spotlight_open`].
         on_spotlight_open(f: impl Fn(&mut S, String, &mut crate::Tx) + 'static);
+        /// Receives content shared into the app from another app, like [`App::on_share`].
+        on_share(f: impl Fn(&mut S, crate::SharedContent, &mut crate::Tx) + 'static);
         /// Receives macOS `NSServices` invocations for `message`, like [`App::on_service`].
         on_service(message: impl Into<String>, handler: impl FnMut(&mut S, &crate::ServiceInput, &mut crate::Tx) + 'static);
         /// Opts this window into catching panics in its `view`, `poll`, handlers, and updates,
         /// like [`App::recover_panics`].
         recover_panics(enabled: bool);
+        /// Opts into capturing `file:line:col` locations into [`crate::PanicReport::location`],
+        /// like [`App::capture_panic_location`].
+        capture_panic_location(enabled: bool);
         /// Opts this window into panic recovery with a custom fallback view, like
         /// [`App::recover_panics_with`].
         recover_panics_with(fallback: impl Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El + 'static);
@@ -544,12 +573,12 @@ impl<S: 'static> WindowSpec<S> {
         /// .unfocused_fps(30.0);
         /// ```
         unfocused_fps(fps: f32);
-        /// Cap the swap chain's frame latency on macOS and desktop Unix/Linux (`1` = 2 drawables /
-        /// swapchain images, `2` = 3; clamped to `1..=2`; steady default `2` across all refresh
-        /// rates, with explicit `.frame_latency(1)` opt-in for auxiliary or rarely-presenting
-        /// surfaces), like [`App::frame_latency`]. On Wayland frame-callback-paced surfaces with
-        /// vsync enabled, `.frame_latency(1)` pairs with `PresentMode::Fifo` instead of `Mailbox`.
-        /// Ignored on Windows, mobile, and the web.
+        /// Cap the swap chain's frame latency on desktop platforms — macOS, Windows, and desktop
+        /// Unix/Linux (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady
+        /// default `2` across all refresh rates, with explicit `.frame_latency(1)` opt-in for
+        /// auxiliary or rarely-presenting surfaces), like [`App::frame_latency`]. On Wayland
+        /// frame-callback-paced surfaces with vsync enabled, `.frame_latency(1)` pairs with
+        /// `PresentMode::Fifo` instead of `Mailbox`. Ignored on mobile and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
@@ -683,7 +712,16 @@ impl<S: 'static> WindowSpec<S> {
         self.app.placement.override_from_options(&self.options);
         self
     }
-    pub fn state(mut self, state: S) -> Self { self.app = self.app.init(move || state); self }
+    /// Build this window's initial state with `f` instead of [`AppSpec::init`], like [`App::init`].
+    pub fn init(mut self, f: impl FnOnce() -> S + 'static) -> Self {
+        self.app = self.app.init(f);
+        self
+    }
+    /// Seed this window with an already-constructed initial `state`, like [`App::with_state`].
+    pub fn state(mut self, state: S) -> Self {
+        self.app = self.app.with_state(state);
+        self
+    }
     pub fn on_created(mut self, callback: impl FnOnce(crate::window::WindowHandle) + 'static) -> Self {
         self.on_created = Some(Box::new(callback));
         self

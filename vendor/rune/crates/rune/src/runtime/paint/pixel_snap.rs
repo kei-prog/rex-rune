@@ -238,7 +238,9 @@ pub(in crate::runtime) struct RigidSnap {
     pub(in crate::runtime) self_delta: [f32; 2],
     pub(in crate::runtime) off_d_rest: [f32; 2],
     pub(in crate::runtime) off_d_now: [f32; 2],
+    pub(in crate::runtime) off_travel: [f32; 2],
     pub(in crate::runtime) parent_off_shift: [f32; 2],
+    pub(in crate::runtime) parent_off_travel: [f32; 2],
     pub(in crate::runtime) cap_thin: bool,
 }
 
@@ -275,10 +277,15 @@ pub(in crate::runtime) struct Glides {
     size: [f32; 2],
     /// A layer's or rigid glide's correction still has a visible way to go.
     easing: bool,
+    snapped_y_this_frame: bool,
     /// This paint is settling (`Tx::settle` / `settle_all`): scaled layers and rigid glides land without easing.
     settled: bool,
     /// System/app Reduce Motion is enabled: rigid glides land immediately at rest.
     reduced_motion: bool,
+    /// CPU software renderer (`RendererKind::Cpu`): rigid translations snap to whole physical
+    /// pixels (`round(raw)`) with zero sub-pixel glide so `PaintKeep` and `CpuPainter`'s tile
+    /// scroll blitter stay active and vertical glyph phase `subpy` stays `0`.
+    cpu_integer_rigid: bool,
 }
 
 /// Frames a glide outlives its node's last paint (a cached subtree, a removed node).
@@ -405,8 +412,7 @@ impl Glides {
         (self.t, self.size) = (t, size);
         std::mem::swap(&mut self.now, &mut self.prev_now);
         self.now.clear();
-        self.easing = false;
-        self.settled = false;
+        (self.easing, self.settled, self.snapped_y_this_frame) = (false, false, false);
         let frame = self.frame;
         if !self.glides.is_empty() {
             self.glides.retain(|_, g| frame.wrapping_sub(g.seen) < KEEP);
@@ -421,7 +427,8 @@ impl Glides {
     }
 
     /// Resets per-pass layer scratch before a same-frame fresh fallback paint retry without
-    /// advancing `frame` or pruning glide tracks.
+    /// advancing `frame`, pruning glide tracks, or clearing `snapped_y_this_frame` (so a retry
+    /// still observes scrollports that snapped on this frame).
     #[inline]
     pub(in crate::runtime) fn reset_pass(&mut self) {
         self.now.clear();
@@ -487,6 +494,13 @@ impl Glides {
     #[inline]
     pub(in crate::runtime) fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
+    }
+
+    /// Marks whether `RendererKind::Cpu` is active so rigid scroll and growth translations snap
+    /// to whole physical pixels instead of gliding sub-pixel.
+    #[inline]
+    pub(in crate::runtime) fn set_cpu_integer_rigid(&mut self, cpu: bool) {
+        self.cpu_integer_rigid = cpu;
     }
 
     /// Whether a scaled layer's correction is still easing in or out: the last paint asks for
@@ -668,7 +682,7 @@ impl Glides {
     }
 
     fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], snap_ctx: RigidSnap, parent: Option<Parent>) -> ([f32; 4], Parent) {
-        let RigidSnap { rigid, shift: eff_shift, self_origin, self_delta, off_d_rest, off_d_now, parent_off_shift, cap_thin } = snap_ctx;
+        let RigidSnap { rigid, shift: eff_shift, self_origin, self_delta, off_d_rest, off_d_now, off_travel, parent_off_shift, parent_off_travel, cap_thin } = snap_ctx;
         let free: [f32; 4] = core::array::from_fn(|k| r[k] - rigid[k % 2]);
         let (follow, parent_rest) = parent.map_or(([0.0; 4], [0.0; 4]), |p| (p.left, p.rest.exact));
         let mut g = match self.glides.get(&id) {
@@ -710,19 +724,20 @@ impl Glides {
                     }
                     None => {
                         let off_shift = [quantize_px(off_d_now[0] - off_d_rest[0]), quantize_px(off_d_now[1] - off_d_rest[1])];
+                        let off_tr = [quantize_px(off_travel[0]), quantize_px(off_travel[1])];
                         let p_off_shift = [quantize_px(parent_off_shift[0]), quantize_px(parent_off_shift[1])];
-                        let r_start = if off_shift == [0.0; 2] {
-                            r
-                        } else {
-                            [r[0] + off_shift[0], r[1] + off_shift[1], r[2] + off_shift[0], r[3] + off_shift[1]]
+                        let p_off_tr = [quantize_px(parent_off_travel[0]), quantize_px(parent_off_travel[1])];
+                        let r_start = if off_shift == [0.0; 2] && off_tr == [0.0; 2] { r } else {
+                            let d = [off_shift[0] - off_tr[0], off_shift[1] - off_tr[1]];
+                            [r[0] + d[0], r[1] + d[1], r[2] + d[0], r[3] + d[1]]
                         };
                         let p_now = parent.map(|p| {
-                            if r_prev == rigid && p_off_shift == [0.0; 2] {
+                            if r_prev == rigid && p_off_shift == [0.0; 2] && p_off_tr == [0.0; 2] {
                                 p.now
                             } else {
                                 Rest {
-                                    exact: core::array::from_fn(|k| p.now.exact[k] + (rigid[k % 2] - r_prev[k % 2]) + p_off_shift[k % 2]),
-                                    at: core::array::from_fn(|k| p.now.at[k] + (round(rigid[k % 2]) - round(r_prev[k % 2]))),
+                                    exact: core::array::from_fn(|k| p.now.exact[k] + (rigid[k % 2] - r_prev[k % 2]) + p_off_shift[k % 2] - p_off_tr[k % 2]),
+                                    at: core::array::from_fn(|k| p.now.at[k] + (round(rigid[k % 2]) - round(r_prev[k % 2])) - p_off_tr[k % 2]),
                                 }
                             }
                         });
@@ -775,3 +790,11 @@ mod thin_sticky_tests;
 #[cfg(test)]
 #[path = "rigid_glide_tests.rs"]
 mod rigid_glide_tests;
+
+#[cfg(test)]
+#[path = "pixel_snap/rigid_wheel_tests.rs"]
+mod rigid_wheel_tests;
+
+#[cfg(test)]
+#[path = "pixel_snap/rigid_target_tests.rs"]
+mod rigid_target_tests;

@@ -41,6 +41,8 @@ pub(crate) struct TextInputState {
     pub(super) links: links::LinkState,
     /// Multi-click and drag selection state for `text_input`.
     pub(in crate::runtime) input_click: input_click::InputClick,
+    /// Text selection drag-and-drop and external text-drop caret state.
+    pub(in crate::runtime) text_drag: super::drag::TextDragState,
     /// Native touch selection handle drag state (`touch_ui`).
     pub(in crate::runtime) handle_drag: super::touch_ui::HandleDrag,
     /// Monotonic counter bumped on touch taps / field-menu opens / caret-handle releases so the
@@ -84,6 +86,9 @@ pub(crate) struct TextInputState {
     /// A finger tap landed on an editable text field since the host last polled it, so mobile
     /// hosts can re-show a soft keyboard hidden by Back while the field kept focus.
     pub(crate) field_tap: bool,
+    /// Whether the most recently dispatched `Action::Paste` was accepted by a handler or field.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) last_paste_accepted: bool,
     /// The focused spellchecked field's word at the caret (`spell::pause`).
     pub(in crate::runtime) spell_watch: Option<crate::spell::pause::Watch>,
     /// Linux's primary selection (`runtime/input/primary_selection.rs`).
@@ -142,6 +147,7 @@ impl TextInputState {
             sel_heard: Default::default(),
             links: Default::default(),
             input_click: Default::default(),
+            text_drag: Default::default(),
             handle_drag: Default::default(),
             touch_selection_rev: 0,
             input_scroll: HashMap::default(),
@@ -159,6 +165,8 @@ impl TextInputState {
             ime_empty_preedit: false,
             dead_key_reset: false,
             field_tap: false,
+            #[cfg(any(target_os = "android", test))]
+            last_paste_accepted: false,
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
             primary: Default::default(),
@@ -337,7 +345,7 @@ impl RuntimeCore {
         let n = &nodes[i];
         let layout = laid.view();
         let s = self.env.scale;
-        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
+        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
         let y = t[1] + self.stack_row_dy(nodes, i);
         let tw = text_width(layout.full_width()) / s;
         let ins = self.tree.tables.node_inset(n);
@@ -374,7 +382,7 @@ impl RuntimeCore {
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
                     return Some([r[0] + lx * z, r[1] + y * z, width_pt, h * z]);
                 }
-                let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
+                let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
                 return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
             }
             let (spec, laid) = (n.text()?, n.text_layout()?);
@@ -527,6 +535,8 @@ impl RuntimeCore {
             self.host.visual_viewport_y = band;
             if self.commit.window_size_read() {
                 self.commit.dirty = true;
+            } else if self.tree.has_above {
+                self.commit.relayout = true;
             }
         }
     }

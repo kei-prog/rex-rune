@@ -374,3 +374,82 @@ test('putCpuRect uploads full and partial non-zero dirty rects in <= 256-row str
         }
     }
 });
+
+test('putCpuRect uploads a 2x-capped 3x-phone boot buffer (880 x 1912) in 8 bounded 256-row strips', () => {
+    // 440 x 956 CSS pt capped at 2.0x DPR -> 880 x 1912 px (7 * 256 + 120 = 1912).
+    const w = 880;
+    const h = 1912;
+    const stripH = 256;
+    const bgra = new Uint8Array(w * h * 4);
+    // Tag first pixel of the first and last rows to verify end-to-end swizzle alignment.
+    bgra[0] = 11; bgra[1] = 22; bgra[2] = 33; bgra[3] = 255;
+    const lastRow = (h - 1) * w * 4;
+    bgra[lastRow] = 44; bgra[lastRow + 1] = 55; bgra[lastRow + 2] = 66; bgra[lastRow + 3] = 255;
+
+    const strip = makeImageData(w, stripH, 0);
+    const ctx = makeCtx();
+    putCpuRect(ctx, strip, bgra, w, 0, 0, w, h, false, false);
+
+    assert.equal(ctx.calls.length, 8);
+    assert.deepEqual(ctx.calls[0], {
+        imageData: strip,
+        dx: 0,
+        dy: 0,
+        dirtyX: 0,
+        dirtyY: 0,
+        dirtyW: w,
+        dirtyH: 256,
+    });
+    assert.deepEqual(ctx.calls[7], {
+        imageData: strip,
+        dx: 0,
+        dy: 7 * 256,
+        dirtyX: 0,
+        dirtyY: 0,
+        dirtyW: w,
+        dirtyH: 120,
+    });
+    // The final strip holds row 1911 at strip row 119.
+    const lastInStrip = 119 * w * 4;
+    assert.deepEqual(
+        [strip.data[lastInStrip], strip.data[lastInStrip + 1], strip.data[lastInStrip + 2], strip.data[lastInStrip + 3]],
+        [66, 55, 44, 255],
+    );
+});
+
+test('putCpuRect ignores hidden/released ImageData and uploads cleanly into a reallocated strip after resume', () => {
+    const w = 16;
+    const h = 10;
+    const bgra = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+            const p = (y * w + x) * 4;
+            bgra[p] = (x * 7) & 0xff;
+            bgra[p + 1] = (y * 19) & 0xff;
+            bgra[p + 2] = (100 + x + y) & 0xff;
+            bgra[p + 3] = 255;
+        }
+    }
+
+    const ctx = makeCtx();
+    // Hidden state: ImageData released (`null`) and zero-sized upload is a safe no-op.
+    assert.equal(putCpuRect(ctx, null, new Uint8Array(0), 0, 0, 0, 0, 0, false, false), 0);
+    assert.equal(ctx.calls.length, 0);
+
+    // Resumed state: freshly reallocated bounded strip uploads the full frame cleanly.
+    const reallocatedStrip = makeImageData(w, 4, 0);
+    putCpuRect(ctx, reallocatedStrip, bgra, w, 0, 0, w, h, false, false);
+    assert.equal(ctx.calls.length, 3);
+    assert.deepEqual(ctx.calls.map((c) => [c.dy, c.dirtyH]), [[0, 4], [4, 4], [8, 2]]);
+    const lastRowInStrip = w * 4; // row 9 lands at row 1 of the final 2-row strip (rows 8..10)
+    const lastRowInSrc = 9 * w * 4;
+    assert.deepEqual(
+        [
+            reallocatedStrip.data[lastRowInStrip],
+            reallocatedStrip.data[lastRowInStrip + 1],
+            reallocatedStrip.data[lastRowInStrip + 2],
+            reallocatedStrip.data[lastRowInStrip + 3],
+        ],
+        [bgra[lastRowInSrc + 2], bgra[lastRowInSrc + 1], bgra[lastRowInSrc], 255],
+    );
+});

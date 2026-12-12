@@ -190,6 +190,7 @@ impl Intent {
             self,
             Intent::InsertPath(_)
                 | Intent::Switcher
+                | Intent::OpenHostFilter
                 | Intent::ClientAction(
                     "client.settings" | "session.switch" | super::activity_list::ACTION | super::ports::ACTION | super::program_resume::ACTION | super::about::ABOUT | super::recorder::EDIT,
                     _

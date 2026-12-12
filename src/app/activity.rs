@@ -100,15 +100,32 @@ pub(super) fn tab_name_or(
         .unwrap_or_else(fallback)
 }
 
+fn default_pane_label(block: &session::LayerBlock) -> bool {
+    block.creator_name.as_deref() == Some(TERMINAL_CREATOR)
+        && block.label.as_deref().is_none_or(|l| {
+            l.is_empty() || block.flavor.as_deref().and_then(|f| f.rsplit('.').next()) == Some(l)
+        })
+}
+
+/// Only a chosen label on the focused pane can stand in for a missing tab title.
+pub(super) fn focused_pane_label(window: &session::Window) -> Option<&str> {
+    let id = focused_block(window)?;
+    window
+        .layers
+        .iter()
+        .flat_map(|layer| &layer.blocks)
+        .find(|b| b.block_id.as_deref() == Some(id) && !default_pane_label(b))?
+        .label
+        .as_deref()
+        .filter(|label| !label.trim().is_empty())
+}
+
 /// What a pane is called: its server label, or while that is still the default its terminal
 /// gets (its flavor's last word, such as `shell`), its program's terminal title. Display only:
 /// the server label is never changed.
 pub fn pane_name(model: &HostModel, block: &session::LayerBlock, generated: bool) -> String {
     let label = block.label.as_deref().filter(|l| !l.is_empty());
-    let default = block.creator_name.as_deref() == Some(TERMINAL_CREATOR)
-        && label
-            .is_none_or(|l| block.flavor.as_deref().and_then(|f| f.rsplit('.').next()) == Some(l));
-    let title = default
+    let title = default_pane_label(block)
         .then(|| {
             block
                 .block_id

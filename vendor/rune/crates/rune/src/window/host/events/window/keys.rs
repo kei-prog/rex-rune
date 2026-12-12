@@ -73,6 +73,9 @@ impl Host {
         if let Some(w) = &self.win { crate::file_dialog::window_focus(&w.window, focused && self.life.shown()); }
         #[cfg(target_os = "macos")]
         {
+            if focused {
+                crate::spell::refresh_user_replacements();
+            }
             self.pacing_config.focused = focused;
             if let Some(w) = &mut self.win
                 && let Some(pacing) = &mut w.native.pacing
@@ -120,6 +123,8 @@ impl Host {
             if crate::platform::wayland::serial::wire::has_listeners() {
                 crate::platform::wayland::serial::wire::note_window_focus(&l.window, focused);
             }
+        } else {
+            l.native.native_views.on_host_focus_change(focused);
         }
         let rt = app.rt_mut();
         host_events::refresh_focus_preferences(rt, self.args.scroll_bars);
@@ -152,6 +157,8 @@ impl Host {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         }
+        #[cfg(target_os = "windows")]
+        self.sync_windows_input_pane_focus();
     }
 
     pub(super) fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
@@ -164,6 +171,10 @@ impl Host {
             )
         {
             return;
+        }
+        #[cfg(target_os = "windows")]
+        if event.state == ElementState::Pressed {
+            self.note_windows_hardware_key();
         }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;

@@ -4,6 +4,8 @@ use super::*;
 
 pub(in crate::runtime) mod claim;
 mod cursor;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use telemetry::PointerTarget;
 mod drag;
 mod map;
 mod press;
@@ -29,6 +31,8 @@ mod control_click_presses_tests;
 mod event_time_tests;
 #[cfg(test)]
 mod map_tests;
+#[cfg(test)]
+mod modified_press_tests;
 #[cfg(test)]
 mod pressing_change_tests;
 #[cfg(test)]

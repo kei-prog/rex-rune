@@ -1,8 +1,9 @@
 //! Fetches the faces a page adds once its first frame is up (see `text::full_faces`): the full
-//! Inter faces when the app sets text in the embedded Inter, and `App::font_url_later`'s fonts.
+//! Inter faces on demand once shaped text uses the bundled cut-Inter faces or explicitly names
+//! Inter, and `App::font_url_later`'s fonts.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "embedded-fonts")]
@@ -17,24 +18,113 @@ extern "C" {
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+static ON_DEMAND_INSTALLED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "embedded-fonts")]
+static INTER_FETCHED: AtomicBool = AtomicBool::new(false);
 
-/// Starts the fetches, once per page; `wake` runs as each set arrives. The full Inter faces
-/// are one set, as a page that fetches only some would set text in two cuts; the app's late
-/// fonts are another, each skipped alone if it fails.
+/// Starts the all-or-none full Inter fetch batch at most once per page.
+#[cfg(feature = "embedded-fonts")]
+fn start_embedded_inter_fetch(base: &str, wake: Arc<dyn Fn() + Send + Sync>) {
+    if INTER_FETCHED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let urls = crate::text::full_faces::FILES
+        .iter()
+        .map(|file| super::platform::resolve_url(file, base))
+        .collect();
+    load(urls, true, false, move || wake());
+}
+
+/// Registers `(family, url)` for on-demand fetching on web without downloading at startup or
+/// after frame 1. Fetches once when a shaped run references `family`, installs the decoded face
+/// via `add_font`, advances `font_epoch()`, and wakes active windows.
+pub fn register_lazy_font(family: &str, url: &str) {
+    crate::text::register_lazy_font(family, url);
+}
+
+/// Registers a Unicode-range fallback font at `url` for on-demand fetching on web the first
+/// time a shaped run contains an uncovered code point in `ranges` (as CSS `unicode-range` does).
+pub fn register_lazy_font_for(url: &str, ranges: &[std::ops::RangeInclusive<u32>]) {
+    crate::text::register_lazy_font_for(url, ranges.iter().cloned());
+}
+
+/// Registers a configured [`LazyFont`](crate::LazyFont) descriptor (family, URL, optional weight,
+/// italic, and Unicode-range predicates) for on-demand fetching on web.
+pub fn register_lazy_font_with(font: crate::text::LazyFont) {
+    crate::text::register_lazy_font_with(font);
+}
+
+/// Installs the browser on-demand font fetcher hook once per page so `rune_text` dispatches
+/// deduplicated `fetch()` calls whenever a shaped run matches a registered `LazyFont`.
+pub(super) fn install_on_demand(share: bool, wake: impl Fn() + Send + Sync + 'static) {
+    if ON_DEMAND_INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+    crate::text::on_demand::set_fetcher(Arc::new(move |url: &str| {
+        load_on_demand(url.to_owned(), share, Arc::clone(&wake));
+    }));
+}
+
+fn load_on_demand(url: String, share: bool, wake: Arc<dyn Fn() + Send + Sync>) {
+    LATER.with_borrow_mut(|later| {
+        if !later.seen.iter().any(|u| u == &url) {
+            later.seen.push(url.clone());
+        }
+    });
+    let bytes = super::platform::fetch_bytes(&url);
+    wasm_bindgen_futures::spawn_local(async move {
+        let decoded = match wasm_bindgen_futures::JsFuture::from(bytes).await {
+            Ok(bytes) => super::page_fonts::decode_fetched_font(
+                &url,
+                js_sys::Uint8Array::new(&bytes).to_vec(),
+                None,
+            ),
+            Err(e) => {
+                web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e);
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Image,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
+                    None,
+                    format!("font {url} did not load: {e:?}"),
+                );
+                None
+            }
+        };
+        let Some(face) = decoded else {
+            crate::text::on_demand::fail_load(&url);
+            return;
+        };
+        if share {
+            super::page_fonts::share([face.as_slice()]);
+        }
+        if crate::text::on_demand::complete_load(&url, face) {
+            wake();
+        }
+    });
+}
+
+/// Arms post-Frame-1 font fetches once per page; `wake` runs as each set arrives. The full Inter
+/// faces are fetched as one all-or-none batch only if cut-Inter demand latched during Frame 1 or
+/// latches on a later frame / newly mounted island; the app's late fonts are fetched as another
+/// set, each skipped alone if it fails.
 /// `share` adds the late fonts to the page's own too (`page_fonts`).
-pub(super) fn fetch(late: Vec<String>, share: bool, wake: impl Fn() + Clone + 'static) {
+pub(super) fn fetch(late: Vec<String>, share: bool, wake: impl Fn() + Send + Sync + 'static) {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
     #[cfg(feature = "embedded-fonts")]
-    if crate::text::full_faces::embedded_inter() {
+    {
         let base = MODULE_URL.with(String::clone);
-        let urls = crate::text::full_faces::FILES.iter().map(|file| super::platform::resolve_url(file, &base)).collect();
-        load(urls, true, false, wake.clone());
+        let fetch_wake = Arc::clone(&wake);
+        crate::text::full_faces::set_embedded_inter_fetcher(Arc::new(move || {
+            start_embedded_inter_fetch(&base, Arc::clone(&fetch_wake));
+        }));
     }
-    let wake: Rc<dyn Fn()> = Rc::new(wake);
     let later = LATER.with_borrow_mut(|later| {
-        later.ready = Some((share, wake.clone()));
+        later.ready = Some((share, Arc::clone(&wake)));
         later.seen.extend_from_slice(&late);
         std::mem::take(&mut later.asked)
     });
@@ -52,7 +142,7 @@ struct Later {
     asked: Vec<String>,
     /// Every URL asked for, so each loads once.
     seen: Vec<String>,
-    ready: Option<(bool, Rc<dyn Fn()>)>,
+    ready: Option<(bool, Arc<dyn Fn() + Send + Sync>)>,
 }
 
 thread_local! {

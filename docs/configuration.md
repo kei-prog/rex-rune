@@ -345,8 +345,10 @@ The host filter applies to the list and to **Machines** below it. The current
 machine always stays visible. **Find a terminal** searches all connected machines,
 including hidden ones. It matches a tab's name, machine or displayed message,
 never the terminal's contents. The list fills in as the usual activity sweep
-reads layouts. It requests no extra metadata: a tab without a useful name or
-cached title shows its session name and tab number.
+reads layouts. A tab without a chosen name or cached title keeps its session
+name and tab number. When available, the focused pane's chosen label or the
+app reporting the visible activity comes first, as in **DB checks · Atlas tab 4**.
+Finding these names takes no extra requests.
 
 Closing the sidebar brings back the toolbar tabs and session search. Commands
 offers **List tabs by state** and **List tabs by session** to switch between the

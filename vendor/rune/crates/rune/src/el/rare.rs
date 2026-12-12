@@ -148,6 +148,10 @@ pub(crate) struct ElRare {
     pub(crate) lead: Option<(Spring, Spring)>,
     /// `El::animated_changes`: an ancestor's `El::instant_changes` stops here.
     pub(crate) animated_changes: bool,
+    /// `El::unmirrored`: a right-to-left parent doesn't mirror where it sits.
+    pub(crate) unmirrored: bool,
+    /// `El::width_leads`: the X axis springs faster when resizing or traveling.
+    pub(crate) width_leads: bool,
     /// `El::instant_entrances`: what this subtree gains mounts whole.
     pub(crate) instant_entrances: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
@@ -179,6 +183,9 @@ pub(crate) struct ElRare {
     pub(crate) virtual_axis: Option<crate::el::virtual_list::VirtualAxis>,
     /// 2D wrapped virtual grid configuration (`El::virtual_grid` / `El::virtual_grid_cols`).
     pub(crate) virtual_grid: Option<crate::el::virtual_list::VirtualGridSpec>,
+    /// Sorted, deduplicated full-width row entries (`El::virtual_grid_full_rows` /
+    /// `El::virtual_grid_sections`).
+    pub(crate) virtual_grid_full_rows: Option<Rc<[crate::el::virtual_list::GridFullRow]>>,
     /// Rows `El::virtual_rows` builds at layout time, in place of `children`.
     pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>>,
     /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
@@ -199,8 +206,12 @@ pub(crate) struct ElRare {
     pub(crate) virtual_row_estimates_version: Option<u64>,
     /// [`El::virtual_row_set_pos`](crate::El::virtual_row_set_pos).
     pub(crate) virtual_row_set_pos: Option<crate::el::virtual_rows::RowSetPos>,
+    /// [`El::virtual_row_labels`](crate::El::virtual_row_labels).
+    pub(crate) virtual_row_labels: Option<crate::el::virtual_rows::RowLabels>,
     /// [`El::virtual_sticky_headers`](crate::El::virtual_sticky_headers), sorted and deduplicated row indices.
     pub(crate) virtual_sticky_headers: Option<Rc<[usize]>>,
+    /// [`El::visible_rows_inset`](crate::El::visible_rows_inset), clamped `(start, end)` occlusion inset in points.
+    pub(crate) virtual_visible_inset: Option<(f32, f32)>,
     /// [`El::virtual_items`](crate::El::virtual_items): app-windowed keyed item source.
     pub(crate) virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>>,
     /// [`El::retained`](crate::El::retained): opt-in keyed retained reactive boundary.
@@ -224,6 +235,8 @@ pub(crate) struct ElRare {
     pub(crate) help_delay: Option<f64>,
     /// `El::help_anchor`: key or key path of the element the tooltip places against.
     pub(crate) help_anchor: Option<String>,
+    /// `El::large_content`: iOS Large Content Viewer title and optional icon.
+    pub(crate) large_content: Option<Box<crate::el::LargeContentSpec>>,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
     pub(crate) native_view: Option<crate::NativeView>,
     /// `El::aspect_fit`'s width over height; 0 when unset.
@@ -270,7 +283,7 @@ impl Empty for ElRare {
         looping: None, loop_times: None, trace_name: None, trace_namespace: None,
         ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
-        animated_changes: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,
+        animated_changes: false, unmirrored: false, width_leads: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,
         ime_purpose: ImePurpose::Normal, window_resize: None, transition_motion: None,
         transition_opacity_motion: None, enter_in_instant: false, matched: None,
         matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None,
@@ -279,16 +292,20 @@ impl Empty for ElRare {
             fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0,
             anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false,
             drag_auto_scroll: None,
+            overscroll_x: crate::el::OverscrollBehavior::Auto,
+            overscroll_y: crate::el::OverscrollBehavior::Auto,
+            keyboard_dismiss: crate::el::KeyboardDismissMode::None,
         },
         growth: None, virtual_estimate: None, virtual_axis: None, virtual_grid: None,
+        virtual_grid_full_rows: None,
         virtual_rows: None, virtual_rows_version: None, virtual_rows_append_only: false,
         virtual_selection_skip_eager: false, virtual_overscan: None, virtual_row_heights: None,
         virtual_row_heights_version: None, virtual_row_estimates: None,
-        virtual_row_estimates_version: None, virtual_row_set_pos: None,
-        virtual_sticky_headers: None, virtual_items: None, retained: None, retained_layer: None,
+        virtual_row_estimates_version: None, virtual_row_set_pos: None, virtual_row_labels: None,
+        virtual_sticky_headers: None, virtual_visible_inset: None, virtual_items: None, retained: None, retained_layer: None,
         expanded_memo: None, memo_identity: None, virtual_flat: VirtualFlat::None, glide: None,
         help_icons: Vec::new(), help_cut_target: None, help_cut_rest: 0, help_delay: None,
-        help_anchor: None, material: None, native_view: None, aspect_fit: 0.0, list_disc: None,
+        help_anchor: None, large_content: None, material: None, native_view: None, aspect_fit: 0.0, list_disc: None,
         data: Vec::new(),
         #[cfg(debug_assertions)]
         scroll_source: None,
@@ -326,8 +343,26 @@ fn make_cold_mut(rc: &mut Rc<ElColdSlotInner>) -> &mut ElCold {
 }
 
 /// 8-byte cold + memo slot on [`El`](crate::El).
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct ElColdSlot(pub(crate) Option<Rc<ElColdSlotInner>>);
+
+impl Clone for ElColdSlot {
+    #[inline]
+    fn clone(&self) -> Self {
+        let Some(rc) = &self.0 else { return Self(None) };
+        let has_target = match rc.as_ref() {
+            ElColdSlotInner::Cold(c) => {
+                c.rare.get().is_some_and(|r| r.portal.as_deref().is_some_and(|p| p.overlay_target.is_some()))
+                    || c.memo.as_deref().is_some_and(|b| b.has_overlay_target)
+            }
+            ElColdSlotInner::Memo(b) => b.has_overlay_target,
+        };
+        if has_target {
+            crate::el::portal::note_overlay_target_seen();
+        }
+        Self(Some(Rc::clone(rc)))
+    }
+}
 
 impl ElColdSlot {
     pub(crate) const NONE: Self = Self(None);
@@ -602,7 +637,8 @@ pub(crate) struct ElFlags(u16);
 impl ElFlags {
     /// This element or anything under it uses `virtualize` or `virtual_rows`.
     pub(crate) const HAS_VIRTUAL: u16 = 1;
-    pub(crate) const WIDTH_LEADS: u16 = 1 << 1;
+    /// This element or a descendant carries an inline [`El::portal`](crate::El::portal) attachment.
+    pub(crate) const HAS_PORTAL: u16 = 1 << 1;
     pub(crate) const ANIMATE_LAYOUT: u16 = 1 << 2;
     pub(crate) const INSTANT_CHANGES: u16 = 1 << 3;
     pub(crate) const VIRTUAL_MOUNT: u16 = 1 << 4;
@@ -620,8 +656,10 @@ impl ElFlags {
     /// `El::dir`: none (its parent's), `Ltr`, `Rtl` or `Auto`.
     const DIR_SHIFT: u16 = 13;
     const DIR_MASK: u16 = 0b11 << Self::DIR_SHIFT;
-    /// `El::unmirrored`: a right-to-left parent doesn't mirror where it sits.
-    pub(crate) const UNMIRRORED: u16 = 1 << 15;
+    /// This element or an unexpanded descendant mounts a [`RetainedRegion`](crate::RetainedRegion)
+    /// (excluding inline [`El::portal`](crate::El::portal) attachments, which expand when portals relocate).
+    pub(crate) const HAS_RETAINED: u16 = 1 << 15;
+    const PROPAGATED: u16 = Self::HAS_VIRTUAL | Self::HAS_PORTAL | Self::HAS_RETAINED;
 
     #[inline(always)]
     pub(crate) fn dir(self) -> Option<crate::Direction> {
@@ -651,6 +689,12 @@ impl ElFlags {
     #[inline(always)]
     pub(crate) fn set(&mut self, bit: u16, on: bool) {
         if on { self.0 |= bit } else { self.0 &= !bit }
+    }
+
+    /// Copies bottom-up subtree markers (`HAS_VIRTUAL`, `HAS_PORTAL`, `HAS_RETAINED`) from a child.
+    #[inline(always)]
+    pub(crate) fn propagate_from(&mut self, child: ElFlags) {
+        self.0 |= child.0 & Self::PROPAGATED;
     }
 
     #[inline(always)]

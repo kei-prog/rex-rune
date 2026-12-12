@@ -27,6 +27,30 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn window_key(&self) -> Option<&str> { self.core.window_key() }
+    /// The browser page's current URL (`window.location.href`) on web, seeded at startup before
+    /// the first frame (for deep links) and kept synchronized across `popstate`, `hashchange`,
+    /// [`Tx::push_url`](crate::Tx::push_url), and [`Tx::replace_url`](crate::Tx::replace_url).
+    ///
+    /// Returns `None` on native platforms and in standalone headless
+    /// [`Runtime`](crate::Runtime)s until set via
+    /// [`Runtime::set_current_url`](crate::Runtime::set_current_url),
+    /// [`Runtime::notify_url_change`](crate::Runtime::notify_url_change), or
+    /// [`Tx::push_url`](crate::Tx::push_url) / [`Tx::replace_url`](crate::Tx::replace_url).
+    /// Views and memos rebuild automatically whenever the current URL changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     let key = if cx.current_url() == Some("https://example.com/notes/42") { "note-42" } else { "other" };
+    ///     el().key(key).w(100.0).h(20.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_current_url(Some("https://example.com/notes/42"));
+    /// rt.frame(0.0);
+    /// assert!(rt.find("note-42").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn current_url(&self) -> Option<&str> { self.core.current_url() }
     /// The window's content size in view points `(width, height)` that this commit lays out into
     /// (the headless viewport in headless runs, the stage size in an open playground, or the
     /// browser layout viewport in `App::web_document`, divided by [`Self::zoom`]).
@@ -59,8 +83,8 @@ impl<S> Cx<S> {
     ///   [`Self::window_size`].
     /// - **Overlay keyboards on Android, iOS, and Web** (mobile Safari, Chrome Android
     ///   `resizes-visual`): tracks the unoccluded region inside [`Self::window_size`], including
-    ///   any vertical `visualViewport.offsetTop` pan on Web while ignoring pinch-zoom
-    ///   (`scale > 1.01`).
+    ///   any vertical `visualViewport.offsetTop` pan on Web and preserving keyboard overlap under
+    ///   accessibility pinch-zoom while ignoring pure pinch-zoom.
     /// - **Layout-resizing mobile browsers** (Firefox Android, Chrome Android
     ///   `interactive-widget=resizes-content`): `[0.0, 0.0, w, h]` matching the already-shrunken
     ///   [`Self::window_size`]. Pair with [`Self::unoccluded_viewport_size`] for the stable
@@ -82,6 +106,13 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn visible_viewport(&self) -> [f32; 4] { self.core.visible_viewport() }
+    /// Settled target of [`Self::keyboard_inset`] in logical points while a software-keyboard
+    /// show or hide animation is in flight (equal to [`Self::keyboard_inset`] at rest). Views can
+    /// read this to lay out against the keyboard's end state while padding with the animated
+    /// [`Self::keyboard_inset`]. Latches keyboard-inset observation just like
+    /// [`Self::keyboard_inset`].
+    #[inline(always)]
+    pub fn keyboard_inset_target(&self) -> f32 { self.core.keyboard_inset_target() }
     /// The stable pre-keyboard layout viewport size `(width, height)` in view points (matching
     /// [`Self::window_size`], divided by [`Self::zoom`]).
     ///
@@ -302,12 +333,47 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn is_full_screen(&self) -> bool { self.core.is_full_screen() }
+    /// Whether the operating system currently displays a native application or window menu bar for
+    /// this window.
+    ///
+    /// - **macOS**: `true` for desktop windows (the process-wide screen-top `NSMenu` bar).
+    /// - **Windows**: `true` for standard OS-decorated windows where the Win32 menu bar is
+    ///   attached; `false` for custom-titlebar (`App::titlebar`) and borderless windows.
+    /// - **Linux, web, Android, iOS, overlays, and staged playground subviews**: `false`.
+    /// - **Headless runs**: `false` unless set with
+    ///   [`Runtime::set_has_native_menubar`](crate::Runtime::set_has_native_menubar).
+    ///
+    /// Use `!cx.has_native_menubar()` (or `rune_kit::native_menu_bar`) to render an in-window
+    /// fallback `Menubar` from the same [`MenuItem`](crate::MenuItem) tree installed via
+    /// [`App::menu_item`](crate::App::menu_item) / [`AppHandle::set_menu`](crate::AppHandle::set_menu).
+    /// Views and `memo` closures rebuild automatically when this changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(if cx.has_native_menubar() { "native" } else { "in-window" }).size(80.0, 24.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert!(rt.find("in-window").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn has_native_menubar(&self) -> bool { self.core.has_native_menubar() }
     /// Whether this window currently requests keeping the display awake
     /// ([`App::keep_awake`](crate::App::keep_awake),
     /// [`Tx::set_keep_awake`](crate::Tx::set_keep_awake),
     /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake)).
     #[inline(always)]
     pub fn keep_awake(&self) -> bool { self.core.keep_awake() }
+    /// Active per-screen mobile system chrome preferences
+    /// ([`App::system_chrome`](crate::App::system_chrome),
+    /// [`Tx::set_system_chrome`](crate::Tx::set_system_chrome),
+    /// [`WindowHandle::set_system_chrome`](crate::WindowHandle::set_system_chrome)).
+    ///
+    /// Views and `memo` / `memo::region` scopes that read this rebuild automatically when
+    /// preferences change; unrelated memos stay cached.
+    #[inline(always)]
+    pub fn system_chrome(&self) -> crate::SystemChrome { self.core.system_chrome() }
     /// The whole-window system backdrop material currently active behind this window or overlay,
     /// as confirmed by the operating system.
     ///

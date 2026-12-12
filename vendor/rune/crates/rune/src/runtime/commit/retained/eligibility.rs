@@ -578,7 +578,8 @@ impl RuntimeCore {
             | (u32::from(self.host.renderer_kind.to_u8()) << 6)
             | (self.host.wm_state.bits() << 8)
             | (u32::from(self.host.window_backdrop_supported) << 25)
-            | (u32::from(self.pointer_mode().to_u8()) << 26);
+            | (u32::from(self.pointer_mode().to_u8()) << 26)
+            | (u32::from(self.host.has_native_menubar) << 31);
         let chrome = [
             (self.host.titlebar_inset / self.host.zoom.k).to_bits(),
             leading,
@@ -625,7 +626,7 @@ impl RuntimeCore {
         if self.host.content_sizing.fits_any() {
             return Some(RetainedFallbackReason::ContentSizingWindow);
         }
-        if self.kbd.focus_request.is_some() {
+        if self.kbd.focus_request.is_some() || self.kbd.pending_virtual_focus.is_some() {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
         if self.commit.layout.live_count() != self.tree.nodes.len() {

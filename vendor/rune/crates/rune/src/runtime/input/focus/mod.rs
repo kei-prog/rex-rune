@@ -5,10 +5,20 @@ use crate::edit::Key;
 
 pub(in crate::runtime) mod access_keys;
 mod keys;
+mod back_gesture;
+#[cfg(test)]
+mod back_gesture_tests;
+mod link_focus;
+mod magic_tap;
+#[cfg(test)]
+mod magic_tap_tests;
 mod query;
 mod set;
 mod sync;
+mod virtual_group;
 
+pub(in crate::runtime) use keys::FocusKeyOutcome;
+pub(in crate::runtime) use link_focus::ReportedLinkFocus;
 pub(in crate::runtime) use query::is_menu_modal_node;
 
 /// Groups whose items stack vertically: only Up and Down move between them.
@@ -710,10 +720,19 @@ fn count_focus_input_visits<R>(f: impl FnOnce() -> R) -> (R, usize) {
 }
 
 #[cfg(test)]
+mod boundary_exit_tests;
+
+#[cfg(test)]
 mod disabled_request_tests;
 
 #[cfg(test)]
+mod follows_tests;
+
+#[cfg(test)]
 mod keyboard_only_tests;
+
+#[cfg(test)]
+mod landmark_entry_tests;
 
 
 #[cfg(test)]
@@ -727,6 +746,9 @@ mod tab_always_tests;
 
 #[cfg(test)]
 mod type_select_tests;
+
+#[cfg(test)]
+mod virtual_group_tests;
 #[cfg(test)]
 #[path = "../focus_tests.rs"]
 mod tests;

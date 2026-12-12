@@ -8,9 +8,11 @@ use std::ops::{Deref, DerefMut};
 
 use crate::cold::{Cold, Empty};
 use crate::el::{
-    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
-    LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
-    SelectionCopy, VirtualDocumentCopy, VisibleRowsFn, WindowFocusFn,
+    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn,
+    DragOutFn, DropSpec, InputKeyFn, LanguagesFn, LayoutTxFn, MagicTapFn, ModalSpec, PasteFn,
+    PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
+    SelectionCopy, SystemContextMenuActionFn, SystemContextMenuBuildFn, VirtualDocumentCopy,
+    VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
 };
 
 /// One custom accessibility action registered via [`crate::El::a11y_action`].
@@ -19,6 +21,44 @@ pub(crate) struct CustomA11yAction {
     pub id: String,
     pub label: String,
     pub handler: PressFn,
+}
+
+/// One pointer-only modifier-chord press handler registered via [`crate::El::on_press_with`].
+#[derive(Clone)]
+pub(crate) struct ModifiedPress {
+    pub mods: crate::Mods,
+    pub handler: PressFn,
+}
+
+/// Canonical platform-folded chord bitmask for an authored [`crate::Mods`] specification.
+#[inline]
+pub(crate) fn mod_chord_bits(mods: crate::Mods, platform: crate::KeyPlatform) -> u8 {
+    use crate::edit::{ALT, CTRL, PRIMARY, SHIFT, SUPER};
+    let mut bits = 0u8;
+    if mods.cmd {
+        bits |= PRIMARY;
+    }
+    if mods.ctrl {
+        bits |= if platform == crate::KeyPlatform::Mac {
+            CTRL
+        } else {
+            PRIMARY
+        };
+    }
+    if mods.logo {
+        bits |= if platform == crate::KeyPlatform::Mac {
+            PRIMARY
+        } else {
+            SUPER
+        };
+    }
+    if mods.alt {
+        bits |= ALT;
+    }
+    if mods.shift {
+        bits |= SHIFT;
+    }
+    bits
 }
 
 /// Normalized configuration and callback for [`crate::El::on_intersection`], stored behind
@@ -34,9 +74,17 @@ pub(crate) struct IntersectionObserver {
 impl IntersectionObserver {
     pub(crate) fn same_spec(&self, other: &Self) -> bool {
         self.root == other.root
-            && self.root_margin.iter().zip(other.root_margin.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && self
+                .root_margin
+                .iter()
+                .zip(other.root_margin.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
             && self.thresholds.len() == other.thresholds.len()
-            && self.thresholds.iter().zip(other.thresholds.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && self
+                .thresholds
+                .iter()
+                .zip(other.thresholds.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -100,8 +148,13 @@ pub(crate) struct HandlersRare {
     /// `El::a11y_action`: custom accessibility actions (VoiceOver's Actions rotor, AT-SPI
     /// Action interface, web mirror action buttons), boxed so elements without them pay one
     /// pointer inside `Cold<HandlersRare>`.
-    #[allow(clippy::box_collection, reason = "boxed so an element without custom actions pays one pointer, not a Vec's three")]
+    #[allow(
+        clippy::box_collection,
+        reason = "boxed so an element without custom actions pays one pointer, not a Vec's three"
+    )]
     pub custom_a11y_actions: Option<Box<Vec<CustomA11yAction>>>,
+    /// `El::on_magic_tap`: iOS VoiceOver two-finger double tap (Magic Tap) handler.
+    pub on_magic_tap: Option<MagicTapFn>,
     pub on_paste: Option<PasteFn>,
     pub on_window_focus: Option<WindowFocusFn>,
     /// `El::on_spellcheck`: the app's spell checking setting and what flips it.
@@ -111,15 +164,28 @@ pub(crate) struct HandlersRare {
     pub modal: Option<ModalSpec>,
     /// `El::on_escape`: what closes this open surface (a popover) on Escape.
     pub on_escape: Option<PressFn>,
+    /// `El::on_back_gesture`: predictive back gesture handler (`Started`, `Progressed`, `Cancelled`, `Committed`).
+    pub on_back_gesture: Option<BackGestureFn>,
     /// `El::key_layer`: keyboard layer for an open popup while another element keeps focus.
     pub key_layer: Option<InputKeyFn>,
     /// `El::key_layer_up`: key-up counterpart to `El::key_layer`.
     pub key_layer_up: Option<InputKeyFn>,
     /// `El::on_menu_bar_key`: lone-Alt tap, plain `F10`, and `Alt+<char>` mnemonic activator.
     pub menu_bar_key: Option<InputKeyFn>,
+    /// `El::on_menu_shortcut`: eager window-wide menu shortcut handler (non-`keys_first`).
+    pub menu_shortcut: Option<InputKeyFn>,
+    /// `El::on_menu_shortcut_fallback`: fallback window-wide menu shortcut handler (`keys_first`).
+    pub menu_shortcut_fallback: Option<InputKeyFn>,
     pub on_double_press: Option<PressFn>,
     /// `El::on_middle_press`.
     pub on_middle_press: Option<PressFn>,
+    /// `El::on_press_with`: pointer-only modifier-chord press handlers (`Alt+click`, `Cmd+click`,
+    /// etc.), boxed so elements without them pay one pointer inside `Cold<HandlersRare>`.
+    #[allow(
+        clippy::box_collection,
+        reason = "boxed so an element without modified-press handlers pays one pointer, not a Vec's three"
+    )]
+    pub modified_presses: Option<Box<Vec<ModifiedPress>>>,
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
     pub on_any_press: Option<AnyPressFn>,
     /// `El::on_pressing_change`: passive press-ownership observer (`true` on press begin,
@@ -155,6 +221,8 @@ pub(crate) struct HandlersRare {
     pub edge_drags: Option<Box<EdgeDrags>>,
     /// `El::on_long_press` / `El::on_long_press_drag` / `El::long_press_delay` (boxed so elements without one pay 8 bytes).
     pub long_press: Option<Box<LongPressSpec>>,
+    /// `El::system_context_menu` (boxed so elements without one pay 8 bytes).
+    pub system_context_menu: Option<Box<SystemContextMenuSpec>>,
     /// `El::key_context*` / `El::on_action*` (boxed so elements without keymap data pay 8 bytes).
     pub keymap: Option<Box<crate::el::handlers::keymap::KeymapElSpec>>,
     /// `El::control_click_presses`: on macOS, keep Ctrl + primary click a primary press.
@@ -172,7 +240,11 @@ pub(crate) struct HandlersRare {
     /// `on_far_from_bottom` / `on_scroll_tail_gap`: its distance threshold in points, whether it
     /// clamps against the viewport/frame height or stays fixed, and its handler.
     pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
+    /// `El::on_near_top` / `El::on_near_top_if`: top-distance threshold in points and handler.
+    pub on_near_top: Option<(f32, AtBottomFn)>,
     pub on_visible_rows: Option<VisibleRowsFn>,
+    pub on_fully_visible_rows: Option<VisibleRowsFn>,
+    pub on_visible_rows_detail: Option<VisibleRowsDetailFn>,
     pub on_layout: Option<LayoutTxFn>,
     /// `El::on_layout_any_exact`: report any laid-out rect change without the half-point deadband.
     pub on_layout_exact: bool,
@@ -216,6 +288,8 @@ pub(crate) struct HandlerSites {
     pub layout: Site,
     pub drawn_layout: Site,
     pub visible_rows: Site,
+    pub fully_visible_rows: Site,
+    pub visible_rows_detail: Site,
 }
 
 /// Per-edge [`El::on_edge_drag`] registrations, indexed by [`SwipeEdge::index`].
@@ -232,11 +306,14 @@ impl EdgeDrags {
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
-        self.0.iter().zip(other.0.iter()).all(|(a, b)| match (a, b) {
-            (None, None) => true,
-            (Some((wa, fa)), Some((wb, fb))) => wa == wb && std::rc::Rc::ptr_eq(fa, fb),
-            _ => false,
-        })
+        self.0
+            .iter()
+            .zip(other.0.iter())
+            .all(|(a, b)| match (a, b) {
+                (None, None) => true,
+                (Some((wa, fa)), Some((wb, fb))) => wa == wb && std::rc::Rc::ptr_eq(fa, fb),
+                _ => false,
+            })
     }
 }
 
@@ -248,6 +325,21 @@ pub(crate) struct LongPressSpec {
     pub on_drag: Option<DragFn>,
     /// Positive finite hold duration override in seconds; `None` uses `Runtime::touch_long_press()`.
     pub delay: Option<f64>,
+}
+
+/// Opt-in native system context menu configuration (`El::system_context_menu`), boxed inside
+/// `Cold<HandlersRare>` so elements without one pay one pointer.
+#[derive(Clone)]
+pub(crate) struct SystemContextMenuSpec {
+    pub build: SystemContextMenuBuildFn,
+    pub on_action: SystemContextMenuActionFn,
+}
+
+impl SystemContextMenuSpec {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.build, &other.build)
+            && std::rc::Rc::ptr_eq(&self.on_action, &other.on_action)
+    }
 }
 
 impl LongPressSpec {
@@ -280,9 +372,39 @@ impl LongPressSpec {
 impl Handlers {
     #[inline]
     pub(crate) fn has_long_press(&self) -> bool {
+        self.rare.get().is_some_and(|r| {
+            r.long_press
+                .as_deref()
+                .is_some_and(LongPressSpec::has_handler)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn has_modified_press(&self) -> bool {
         self.rare
             .get()
-            .is_some_and(|r| r.long_press.as_deref().is_some_and(LongPressSpec::has_handler))
+            .is_some_and(|r| r.modified_presses.as_deref().is_some_and(|m| !m.is_empty()))
+    }
+
+    /// Returns the matching [`crate::El::on_press_with`] handler for `held_mods` on `platform`
+    /// (ignoring empty modifier chords; last matching registration wins).
+    pub(crate) fn matching_modified_press(
+        &self,
+        held_mods: crate::Mods,
+        platform: crate::KeyPlatform,
+    ) -> Option<PressFn> {
+        let got = crate::edit::held(held_mods, platform);
+        if got == 0 {
+            return None;
+        }
+        let list = self.rare.get()?.modified_presses.as_deref()?;
+        list.iter()
+            .rev()
+            .find(|entry| {
+                let want = mod_chord_bits(entry.mods, platform);
+                want != 0 && want == got
+            })
+            .map(|entry| entry.handler.clone())
     }
 
     #[inline]
@@ -295,7 +417,9 @@ impl Handlers {
                     || r.drag_out.is_some()
                     || r.app_drag.is_some()
                     || r.pointer_lock.is_some()
-                    || r.long_press.as_deref().is_some_and(LongPressSpec::has_handler)
+                    || r.long_press
+                        .as_deref()
+                        .is_some_and(LongPressSpec::has_handler)
             })
     }
 
@@ -310,10 +434,14 @@ impl Handlers {
                     || r.pointer_lock.is_some()
                     || r.on_double_press.is_some()
                     || r.on_middle_press.is_some()
+                    || r.modified_presses.as_deref().is_some_and(|m| !m.is_empty())
                     || r.on_drag.is_some()
                     || r.drag_out.is_some()
                     || r.app_drag.is_some()
-                    || r.long_press.as_deref().is_some_and(LongPressSpec::has_handler)
+                    || r.long_press
+                        .as_deref()
+                        .is_some_and(LongPressSpec::has_handler)
+                    || r.system_context_menu.is_some()
                     || r.modal.is_some()
                     || r.control_click_presses
                     || r.gestures.as_ref().is_some_and(|g| g.takes_gestures())
@@ -340,17 +468,22 @@ impl Empty for HandlersRare {
     const EMPTY: &'static Self = &HandlersRare {
         on_a11y_action: None,
         custom_a11y_actions: None,
+        on_magic_tap: None,
         on_paste: None,
         on_window_focus: None,
         on_spellcheck: None,
         on_spellcheck_languages: None,
         modal: None,
         on_escape: None,
+        on_back_gesture: None,
         key_layer: None,
         key_layer_up: None,
         menu_bar_key: None,
+        menu_shortcut: None,
+        menu_shortcut_fallback: None,
         on_double_press: None,
         on_middle_press: None,
+        modified_presses: None,
         on_any_press: None,
         on_pressing_change: None,
         on_focus_change: None,
@@ -370,6 +503,7 @@ impl Empty for HandlersRare {
         claims_drag_axis: None,
         edge_drags: None,
         long_press: None,
+        system_context_menu: None,
         keymap: None,
         control_click_presses: false,
         on_drag_start: None,
@@ -382,7 +516,10 @@ impl Empty for HandlersRare {
         on_growth_settled: None,
         on_anim_complete: None,
         on_far_from_bottom: None,
+        on_near_top: None,
         on_visible_rows: None,
+        on_fully_visible_rows: None,
+        on_visible_rows_detail: None,
         on_layout: None,
         on_layout_exact: false,
         on_screen_layout: None,
@@ -407,6 +544,8 @@ impl Empty for HandlersRare {
             layout: None,
             drawn_layout: None,
             visible_rows: None,
+            fully_visible_rows: None,
+            visible_rows_detail: None,
         },
     };
 }

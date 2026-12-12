@@ -21,7 +21,7 @@ mod verify;
 pub(super) use verify::check_shifted;
 pub(super) use replay::{copy_kept_visible, copy_shifted, remap_kept_inh_cold_one};
 #[cfg(test)]
-use super::reclip::near_rect;
+use super::reclip::{near_coord, near_rect};
 
 pub(super) const ANY_SEEN: u16 = 1 << 0;
 pub(super) const SHIFT_VIS: u16 = 1 << 1;
@@ -168,7 +168,7 @@ pub(in crate::runtime) fn inh_key_from_base(
 }
 
 /// Populates `ShiftRec` for node `i` after it painted itself.
-pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
+pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shape_flags: crate::runtime::paint::shape::ShapeEmitFlags) {
     let s = rt.env.scale;
     let n = &rt.tree.nodes[i];
     let cull = [
@@ -191,6 +191,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none() && c.mask.is_none() && c.motion_blur.is_none())
+        && n.growth.is_none()
         && !(n.virtual_list() && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))
         && c.scroll_dy_err.is_finite()
         && c.scroll_rigid_err.is_finite()
@@ -201,6 +202,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && (info.r[3] - info.r[1]).fract() == 0.0
         && info.r.iter().all(|&v| pixel_snap::quantize_px(v) == v);
     let mut shift_vis = common_ok
+        && !shape_flags.unquantized_tri
         && info.can_snap
         && !info.gliding
         && (!info.isolate || info.visible)
@@ -240,6 +242,10 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
     let mut self_layer = false;
     let mut has_atlas_glyph = false;
     let mut has_outline_glyph = false;
+    // Unboxed `Op::Rect` / `Op::RectGradient` shapes, expanded strokes, gradient meshes, and
+    // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
+    // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
+    let unboxed_shape = shape_flags.unshiftable;
     let start = rt.paint.keep.recs[i].inst[0] as usize;
     for q in &rt.instances[start..] {
         let kind = q.params[1];
@@ -259,11 +265,6 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
     let has_text_fade = n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
     let inner_clip = n.vis.clip.is_some() || n.scroll.is_some() || has_round || n.elided.is_some()
         || has_text_fade || n.text().is_some_and(|t| t.truncate) || n.input.as_ref().is_some_and(|i| i.single_line);
-    // Unboxed shapes snap from `f32` `rect_pt` via `grid(v, s)` rather than `r_paint_exact`;
-    // record unconditionally so frame-1 exact offsets still block frame-2 fractional shifts.
-    let unboxed_shape = n.vis.cold.get().is_some_and(|vc| {
-        vc.shape.as_ref().is_some_and(|sh| sh.view_box.is_none()) || vc.shape_builder.is_some()
-    });
     let has_press_oy = n.handlers.get().is_some_and(|h| h.press_offset.is_some())
         && rt.scene.get(n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0) != 0.0;
     let sub_half_px_box = info.visible
@@ -482,12 +483,14 @@ pub(super) fn plan(
         return None;
     }
     let next_gliding = pcold.rigid_gliding[0] || pcold.rigid_gliding[1];
+    let next_subpx = (new_eff_x - new_eff_x.round()).abs() >= 1.0 / 256.0
+        || (new_eff_y - new_eff_y.round()).abs() >= 1.0 / 256.0;
     if (sr.flags & HAS_OUTLINE_GLYPH) != 0
-        && (!next_gliding || pcold.rigid_corr != [0.0; 2])
+        && (!rt.text.draws_outline_glides() || !next_gliding || !next_subpx || pcold.rigid_corr != [0.0; 2])
     {
         return None;
     }
-    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && rt.text.draws_outlines() {
+    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && rt.text.draws_outline_glides() {
         return None;
     }
 
@@ -773,3 +776,6 @@ mod relax_tests;
 #[cfg(test)]
 #[path = "shift_virtual_tests.rs"]
 mod virtual_tests;
+#[cfg(test)]
+#[path = "shift/shape_tests.rs"]
+mod shape_tests;

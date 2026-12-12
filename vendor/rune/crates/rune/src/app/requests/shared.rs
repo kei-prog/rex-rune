@@ -68,7 +68,7 @@ impl<S: 'static> Shared<S> {
     /// Drain a native window's updates and any queued `App::on_open_args` or
     /// `App::on_spotlight_open` payloads, running `after` (menu callbacks) after each update.
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(any(test, target_os = "android", target_os = "ios")), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
     pub(crate) fn drain_window_with_args(
         &self,
         rt: &mut impl DrainRuntime<S>,
@@ -81,12 +81,27 @@ impl<S: 'static> Shared<S> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn drain_window_with_services(
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
         on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
         on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
+        after: impl FnMut(bool),
+    ) -> WindowRequests
+    where S: 'static {
+        self.drain_window_all(rt, on_open_args, on_spotlight_open, on_services, None, after)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drain_window_all(
+        &self,
+        rt: &mut impl DrainRuntime<S>,
+        on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
+        on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
+        on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
+        on_share: Option<&crate::share::incoming::OnShare<S>>,
         mut after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {
@@ -121,12 +136,32 @@ impl<S: 'static> Shared<S> {
                 }
             }
         }
+        if let Some(hook) = on_share {
+            for content in self.core.take_shares() {
+                let (changed, ordered) = rt.update_if_ordered_drain(move |s, tx| { hook(s, content, tx); true });
+                minimize = minimize.max(ordered);
+                after(changed);
+            }
+        }
         self.core.finish_drain_window(rt.core_mut_drain(), minimize)
+    }
+
+    /// Drain a native window's updates and any queued `App::on_share` payloads.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    pub(crate) fn drain_window_with_share(
+        &self,
+        rt: &mut impl DrainRuntime<S>,
+        on_share: Option<&crate::share::incoming::OnShare<S>>,
+        after: impl FnMut(bool),
+    ) -> WindowRequests
+    where S: 'static {
+        self.drain_window_all(rt, None, None, None, on_share, after)
     }
 
     /// Drain a native window's updates, running `after` (menu callbacks) after each update.
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
     pub(crate) fn drain_window(&self, rt: &mut impl DrainRuntime<S>, after: impl FnMut(bool)) -> WindowRequests
     where S: 'static {
         self.drain_window_with_args(rt, None, None, after)
@@ -177,15 +212,16 @@ impl<S: 'static> Shared<S> {
         self.core.wake();
     }
 
+    /// Whether any dynamically mounted shared-state web islands wait to be drained.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn has_web_islands(&self) -> bool {
+        !crate::sync::lock_unpoisoned(&self.web_islands).is_empty()
+    }
+
     /// Drains queued shared-state web islands requested through `AppHandle::mount_web_island`.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn take_web_islands(&self) -> Vec<(WebIsland<S>, IslandHandle)> {
-        std::mem::take(
-            &mut *self
-                .web_islands
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_islands))
     }
 
     /// Whether any typed updates, `App::on_open_args`, or `App::on_spotlight_open` payloads wait
@@ -195,6 +231,7 @@ impl<S: 'static> Shared<S> {
             || self.core.has_open_args()
             || self.core.has_spotlight_opens()
             || self.core.has_services()
+            || self.core.has_shares()
     }
 
     #[cfg(not(target_arch = "wasm32"))]

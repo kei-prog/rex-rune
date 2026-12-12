@@ -83,6 +83,24 @@ impl HostModel {
         self.views.get(session)?.active_window_id.as_deref()
     }
 
+    /// The last foreground view in which this client and Rex agreed on the named tab.
+    /// The fallback in `active_window_id` is not a tab pinned by this client.
+    pub(super) fn synced_tab_view(
+        &self,
+        session: &str,
+        window: &str,
+    ) -> Option<&session::ViewResponse> {
+        let view = self.views.get(session)?;
+        if self.background_views.contains(session)
+            || self.local_tabs.get(session)?.window_id != window
+            || view.active_window_id.as_deref() != Some(window)
+        {
+            return None;
+        }
+        position(view, window)?;
+        Some(view)
+    }
+
     /// This client's tab in `session` when the server names another one active: the tab to
     /// focus on the server before a request that acts on "the active tab".
     pub(crate) fn drifted_tab(&self, session: &str) -> Option<String> {

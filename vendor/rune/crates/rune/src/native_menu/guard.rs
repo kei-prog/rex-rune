@@ -5,11 +5,19 @@ use std::sync::{Arc, Weak};
 use crate::app::Shared;
 use crate::machine::Attempt;
 
+#[cfg(target_os = "ios")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(target_os = "ios")]
+use super::ios;
 #[cfg(target_os = "macos")]
 use super::{bar_wait, default_macos, macos, standard_macos};
 #[cfg(target_os = "windows")]
 use super::win32;
 use super::{Dispatch, HubCore, MenuError, Presence, dispatch_typed, enqueue_core, validate};
+
+#[cfg(target_os = "ios")]
+static NEXT_IOS_GUARD: AtomicU64 = AtomicU64::new(1);
 
 /// Who holds the macOS menu bar's custom items: nobody, or the guard of the App whose window
 /// last took focus (`MenuGuard::claim`), with the items it put there.
@@ -106,8 +114,8 @@ pub(crate) struct MenuGuard {
     dispatch: Dispatch,
     /// Whether the bar holds this guard's items.
     placed: Placed,
-    /// This guard's name in `BAR`.
-    #[cfg(target_os = "macos")]
+    /// This guard's name in the process-wide menu bar (`BAR` on macOS, `ACTIVE` on iOS).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     id: u64,
     /// Attached per-window Win32 menu bar on standard OS-decorated Windows windows.
     #[cfg(target_os = "windows")]
@@ -148,6 +156,8 @@ impl MenuGuard {
             placed: Placed::Fresh,
             #[cfg(target_os = "macos")]
             id: NEXT_GUARD.with(|n| n.replace(n.get() + 1)),
+            #[cfg(target_os = "ios")]
+            id: NEXT_IOS_GUARD.fetch_add(1, Ordering::Relaxed),
             #[cfg(target_os = "windows")]
             win32: None,
         };
@@ -162,6 +172,12 @@ impl MenuGuard {
     pub(crate) fn attach_window(&mut self, window: &winit::window::Window) {
         self.win32 = None;
         let Some(hwnd) = crate::platform::win32::hwnd(window) else { return };
+        self.attach_hwnd(hwnd);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn attach_hwnd(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
+        self.win32 = None;
         match win32::Native::new(hwnd) {
             Ok(native) => {
                 self.win32 = Some(native);
@@ -182,6 +198,35 @@ impl MenuGuard {
     pub(crate) fn detach_window(&mut self) {
         self.win32 = None;
         self.placed = Placed::Fresh;
+    }
+
+    /// Whether an OS native menu bar is currently attached and visible for this window.
+    ///
+    /// - **macOS**: `true` for live (non-headless) windows, where AppKit owns the screen-top menu
+    ///   bar.
+    /// - **Windows**: `true` only when a non-empty Win32 `HMENU` bar is actually attached to the
+    ///   live window (not merely when the subclass controller exists, and `false` for
+    ///   custom-titlebar, borderless, empty-bar, or detached windows).
+    /// - **Other platforms**: `false`.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn has_native_menubar(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.core.upgrade().is_some_and(|core| {
+                matches!(
+                    crate::sync::lock_unpoisoned(&core.state).presence,
+                    Presence::Running { headless: false }
+                )
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.win32.as_ref().is_some_and(win32::Native::has_attached_menubar)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            false
+        }
     }
 
     /// Matches a key press against the attached Win32 menu bar's enabled `key_equivalent` items.
@@ -222,6 +267,17 @@ impl MenuGuard {
                 self.drain();
             }
         }
+        #[cfg(target_os = "ios")]
+        {
+            let Some(core) = self.core.upgrade() else { return };
+            let state = crate::sync::lock_unpoisoned(&core.state);
+            if state.presence.headless() || state.descriptions.is_empty() { return; }
+            drop(state);
+            if ios::release_for_claim(self.id) {
+                self.placed = Placed::Fresh;
+                self.drain();
+            }
+        }
     }
 
     pub(crate) fn drain(&mut self) {
@@ -235,7 +291,7 @@ impl MenuGuard {
         drop(state);
         let result = validate(&descriptions).and_then(|()| {
             if headless { return Ok(()); }
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
             let make_sink = || -> Arc<dyn Fn(&str) + Send + Sync> {
                 let weak = self.core.clone();
                 let dispatch = self.dispatch.clone();
@@ -272,12 +328,16 @@ impl MenuGuard {
                     result
                 })
             }
+            #[cfg(target_os = "ios")]
+            {
+                ios::sync_guard(self.id, &descriptions, make_sink())
+            }
             #[cfg(target_os = "windows")]
             {
                 let Some(native) = &mut self.win32 else { return Ok(()); };
                 native.set(&descriptions, make_sink())
             }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
             { if descriptions.is_empty() { Ok(()) } else { Err(MenuError::Unsupported) } }
         });
         // The app's labels may have changed with its language since the menus were made.
@@ -306,5 +366,7 @@ impl Drop for MenuGuard {
             let mut bar = bar.borrow_mut();
             if matches!(&bar.0, Bar::Owned { guard, .. } if *guard == self.id) { bar.0 = Bar::Free; }
         }).ok();
+        #[cfg(target_os = "ios")]
+        ios::clear_guard(self.id);
     }
 }

@@ -131,6 +131,9 @@ Because `shuv1337/rex-rune` is a public repository and Jog refuses fork PRs, `pu
     popup, the highlight held until release, ended when a mouse leaves the window) with the
     one `session.move` request. Rune gives a finger's drag to any `on_drag` element, so a
     finger carries a handle row and pans the list only from rows without the handler.
+    On touch, a tap catches a fast-coasting list without activating a row and a tap on the
+    stopped list selects it (Rune #6327); Rune skips the catch on `on_drag` rows, so the
+    unfiltered switcher's session rows and sidebar rows still take the tap.
     Switcher session entries carry an `Entry::id`, so a keyboard selection follows its
     session across a reorder. The cues never change server-owned layout.
     `drag_tests.rs` checks Rune pointer dispatch, cancellation, and saved-download drag-out;

@@ -53,7 +53,8 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
     (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
 }
 
-/// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold` and non-scroll `Inh` fields.
+/// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold`, sticky band,
+/// and non-scroll `Inh` fields.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct InhBaseKey {
     cold: u32,
@@ -64,13 +65,14 @@ pub(in crate::runtime) struct InhBaseKey {
     group: u32,
     mark: u32,
     turn: u32,
+    sticky_id: u16,
     scale_motion: u8,
     flags: u8,
 }
 
 impl InhBaseKey {
     #[inline(always)]
-    fn of(p: &Inh, cold: u32) -> Self {
+    fn of(p: &Inh, cold: u32, sticky_id: u16) -> Self {
         Self {
             cold,
             opacity: p.opacity.to_bits(),
@@ -80,6 +82,7 @@ impl InhBaseKey {
             group: p.group.to_bits(),
             mark: p.mark,
             turn: p.turn,
+            sticky_id,
             scale_motion: p.scale_motion as u8,
             flags: p.flags,
         }
@@ -103,25 +106,16 @@ pub(super) fn cached_inh_keys(
     let (pcold, from_table, is_default) = match pcold_buf {
         Some(c) => (c, false, c.is_default_sans_clip_spill()),
         None => match p.cold.checked_sub(1).and_then(|k| inh_cold.get(k as usize)) {
-            Some(c) => (c, true, c.is_default_sans_clip_spill()),
+            Some(c) => (c, true, c.clip_spill.is_some() && c.is_default_sans_clip_spill()),
             None => (&InhCold::DEFAULT, true, true),
         },
     };
-    let raw_base = if from_table {
-        let key = InhBaseKey::of(p, if is_default { 0 } else { p.cold });
-        match *cache {
-            Some((k, base)) if k == key => base,
-            _ => {
-                let (_, base) = inh_keys(p, pcold, is_default, clips);
-                let base = fold_layer_snap(base, pixel_snap, pcold.snap_layer);
-                *cache = Some((key, base));
-                base
-            }
-        }
+    let sticky_id = if has_sticky {
+        nodes[i].parent().map_or(0, |pr| sticky_frame.raw_idx(pr))
     } else {
-        fold_layer_snap(inh_keys(p, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer)
+        0
     };
-    let inh_base = if has_sticky {
+    let fold_sticky = |raw_base: u64| {
         let band = nodes[i].parent().map_or(
             [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY],
             |pr| {
@@ -133,8 +127,22 @@ pub(super) fn cached_inh_keys(
         h.write_u64(raw_base);
         bits(&mut h, &band);
         h.finish()
+    };
+    let inh_base = if from_table && (!has_sticky || sticky_id != u16::MAX) {
+        let key = InhBaseKey::of(p, if is_default { 0 } else { p.cold }, sticky_id);
+        match *cache {
+            Some((k, base)) if k == key => base,
+            _ => {
+                let (_, base) = inh_keys(p, pcold, is_default, clips);
+                let raw_base = fold_layer_snap(base, pixel_snap, pcold.snap_layer);
+                let base = if has_sticky { fold_sticky(raw_base) } else { raw_base };
+                *cache = Some((key, base));
+                base
+            }
+        }
     } else {
-        raw_base
+        let raw_base = fold_layer_snap(inh_keys(p, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer);
+        if has_sticky { fold_sticky(raw_base) } else { raw_base }
     };
     let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]
@@ -150,6 +158,7 @@ pub(super) struct ScanCtx {
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
     has_reveals: bool, has_loops: bool, has_static_scales: bool, has_retreating_shadows: bool,
+    has_active_growth: bool, has_active_rigid: bool,
     has_keeps: bool,
     has_exits: bool,
     has_lifted: bool,
@@ -176,6 +185,8 @@ impl ScanCtx {
         let has_loops = !rt.motion.loops_is_empty();
         let has_static_scales = !rt.paint.static_scales.is_empty();
         let has_retreating_shadows = !rt.motion.retreating_shadows.is_empty();
+        let has_active_growth = rt.motion.has_active_growth;
+        let has_active_rigid = rt.paint.pixel_snap.has_any_active_rigid();
         let has_keeps = rt.scroll.requests.has_keeps();
         let has_exits = !rt.scene.exiting().is_empty();
         let has_row_mask = !rt.paint.row_mask.is_empty();
@@ -189,11 +200,13 @@ impl ScanCtx {
             });
         let any_dynamic = has_ranged || has_row_mask || collapsed_caret.is_some()
             || has_reveals || has_loops || has_static_scales || has_retreating_shadows
+            || has_active_growth || has_active_rigid
             || has_keeps || has_exits;
         Self {
             has_dissolve, has_modal, has_versioned_shape,
             passive_shape_mode: rt.paint.passive_shape_mode,
             has_reveals, has_loops, has_static_scales, has_retreating_shadows,
+            has_active_growth, has_active_rigid,
             has_keeps, has_exits,
             has_lifted: rt.paint.keep.has_lifted,
             any_dynamic, plain_own, collapsed_caret,
@@ -305,7 +318,16 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, is_ranged: bool) -
             return false;
         }
     }
-    if ctx.has_keeps && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some() {
+    if (ctx.has_active_growth || ctx.has_active_rigid)
+        && rt.tree.nodes[i].growth.is_some()
+        && rt.growth_rigid_active(rt.tree.nodes[i].id)
+    {
+        return false;
+    }
+    if (ctx.has_keeps && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_some())
+        || (!rt.motion.fold_headers.is_empty()
+            && rt.motion.fold_headers.values().any(|p| p == &rt.tree.nodes[i].path))
+    {
         return false;
     }
     if ctx.has_exits && rt.subtree_exiting(i) {
@@ -338,6 +360,7 @@ pub(super) fn own_key(rt: &RuntimeCore, i: usize) -> u64 {
 pub(super) fn static_ok(n: &Node) -> bool {
     let node_cold_ok = n.cold.get().is_none_or(|c| {
         c.scroll.is_none()
+            && !c.scroll_axes.x()
             && c.looping.is_none()
             && c.material.is_none()
             && c.native_view.is_none()
@@ -388,7 +411,10 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
         && (rt.motion.loops_is_empty() || !rt.motion.has_loop(id))
         && (rt.paint.static_scales.is_empty() || !rt.paint.static_scales.contains_key(&id))
         && !rt.motion.has_retreating_shadows(id)
+        && (rt.tree.nodes[i].growth.is_none() || !rt.growth_rigid_active(id))
         && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
+        && (rt.motion.fold_headers.is_empty()
+            || !rt.motion.fold_headers.values().any(|p| p == &rt.tree.nodes[i].path))
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
 }
 
@@ -396,8 +422,12 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
 impl state::PaintState {
     #[inline]
     pub(in crate::runtime) fn idle_paint_state_ready(&self) -> bool {
+        self.keep.moved.is_empty() && self.idle_paint_state_ready_ignoring_moved()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
         !self.keep.off_once
-            && self.keep.moved.is_empty()
             && self.paint_rank.is_none()
             && self.element_shaders.is_empty() && self.layer_masks.is_empty() && self.layer_motion_blurs.is_empty() && self.layer_drop_shadows.is_empty() && self.backdrop_filters.is_empty()
             && self.scale_frame.is_none()
@@ -438,6 +468,7 @@ impl state::PaintState {
     #[inline] pub(in crate::runtime) fn clear_native_views(&mut self) { self.native_views.clear(); }
     #[inline] pub(crate) fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) { self.native_views.push(draw); }
     #[inline] pub(crate) fn native_views(&self) -> &[crate::native_view::NativeViewDraw] { &self.native_views }
+    #[inline] pub(in crate::runtime) fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw] { &mut self.native_views }
 
     pub(in crate::runtime) fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
         if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
@@ -456,7 +487,7 @@ impl state::PaintState {
 }
 
 #[path = "build/upload_prefix.rs"]
-mod upload_prefix;
+pub(super) mod upload_prefix;
 
 #[cfg(test)]
 #[path = "keep_scan_tests.rs"]

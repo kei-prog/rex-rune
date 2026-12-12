@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// Direction or cause when keyboard focus exits a Rune surface back to the host page under
+/// [`App::preserve_host_focus`] or [`crate::WebIsland::preserve_host_focus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FocusExit {
+    /// `Tab` reached the end of Rune's focusable controls and is advancing to the next host element.
+    Forward,
+    /// `Shift+Tab` reached the start of Rune's focusable controls and is returning to the previous host element.
+    Backward,
+    /// An unhandled `Escape` released Rune focus back to the host page.
+    Escape,
+}
+
 /// Which stage of a web app's GPU lifecycle permanently fell back off the GPU.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,6 +101,7 @@ const RESERVED_TEST_ID_ATTRS: &[&str] = &[
     "autocorrect",
     "autocapitalize",
     "inputmode",
+    "enterkeyhint",
     "spellcheck",
     "dir",
     "lang",
@@ -268,6 +281,43 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// On web, runs when keyboard focus exits this Rune surface back to the host page under
+    /// [`Self::preserve_host_focus`] (`Tab` past the last reachable control, `Shift+Tab` before
+    /// the first reachable control, or an unhandled `Escape`).
+    ///
+    /// Calling [`Tx::focus`](crate::Tx::focus) inside this callback (or inside a blurring element's
+    /// [`El::on_focus_change`](crate::El::on_focus_change) handler) redirects focus back inside
+    /// Rune, keeping keyboard focus on the canvas and consuming the key. Otherwise Rune completes
+    /// the blur and lets the browser move DOM focus natively to the adjacent host control. Ignored
+    /// on native platforms.
+    pub fn on_focus_exit(mut self, f: fn(&mut S, FocusExit, &mut Tx)) -> Self {
+        self.runtime.on_focus_exit = Some(f);
+        self
+    }
+
+    /// On web, opts in (`true`) or out (`false`, the default) of the browser's native "Leave
+    /// site?" confirmation prompt (`beforeunload` with `preventDefault()` and
+    /// `returnValue = ""`) when the user closes, reloads, or navigates away from the tab.
+    ///
+    /// Rune attaches the `beforeunload` listener only while this guard is `true` (and detaches it
+    /// immediately when cleared or on app teardown) so clean tabs keep full browser back/forward
+    /// cache (bfcache) eligibility. Toggle it dynamically as unsaved edits appear or are saved with
+    /// [`Tx::set_confirm_leave`](crate::Tx::set_confirm_leave), and pair with
+    /// [`App::on_quit`](Self::on_quit) to flush state synchronously on `pagehide`. Ignored on
+    /// native, mobile, and headless runs.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Draft", (640.0, 480.0), || (), |_, _| el()))
+    ///     .confirm_leave(true)
+    ///     .run();
+    /// ```
+    pub fn confirm_leave(mut self, confirm: bool) -> Self {
+        self.confirm_leave = confirm;
+        self
+    }
+
     /// Add a font file (TrueType, OpenType, or WOFF2) to [`AppSpec::fonts`] by URL, so a web
     /// app shares one download with the page's own `@font-face`. On web the browser fetches
     /// it, relative to the page, while the GPU starts, and the first frame waits for it; WOFF2
@@ -300,12 +350,77 @@ impl<S: 'static> App<S> {
         self.font_url(url)
     }
 
+    /// Registers a font file (TrueType, OpenType, or WOFF2) for `family` to fetch on demand
+    /// on web without downloading at startup or after the first frame.
+    ///
+    /// The first time a shaped text run references `family`, Rune starts one deduplicated
+    /// fetch, decodes the face, installs it via `add_font`, advances `font_epoch()`, and wakes
+    /// active windows so text upgrades seamlessly. Failed or corrupt fetches are logged once and
+    /// never retried. Use [`Self::font_url_on_demand_with`] to add weight, italic, or
+    /// Unicode-range predicates. On native it behaves like [`Self::font_url`].
+    pub fn font_url_on_demand(self, family: &str, url: &str) -> Self {
+        self.font_url_on_demand_with(crate::text::LazyFont::for_family(family, url))
+    }
+
+    /// Registers a fallback font file (TrueType, OpenType, or WOFF2) to fetch on demand on web
+    /// the first time a shaped run contains a code point in `ranges` that no loaded SFNT face
+    /// covers (matching CSS `unicode-range`).
+    ///
+    /// Nothing downloads at startup or after frame 1 unless a run actually needs one of those
+    /// code points. Once loaded, the face registers additively (so multi-slice Unicode-range
+    /// fonts coexist), advances `font_epoch()`, and wakes active windows so text upgrades from
+    /// browser fallback cleanly. On native it behaves like [`Self::font_url`].
+    pub fn font_url_for(self, url: &str, ranges: &[std::ops::RangeInclusive<u32>]) -> Self {
+        self.font_url_on_demand_with(crate::text::LazyFont::for_ranges(
+            url,
+            ranges.iter().cloned(),
+        ))
+    }
+
+    /// Registers a configured [`LazyFont`](crate::LazyFont) (family, URL, optional weight,
+    /// italic, and Unicode-range predicates) for on-demand fetching on web. On native it
+    /// behaves like [`Self::font_url`].
+    pub fn font_url_on_demand_with(self, font: crate::text::LazyFont) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut app = self;
+            app.on_demand_fonts.push(font);
+            app
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let url = font.url.trim();
+            if url.is_empty() {
+                self
+            } else {
+                self.font_url(url)
+            }
+        }
+    }
+
     /// On web, routes [`Tx::open_url_same_tab`] links inside a single-page app: `route` gets the
     /// absolute URL of each link on the page's own origin and returns true when it handled it
     /// (`history.pushState` and a render), or false to let the browser load it with
     /// `location.assign`. Links to other origins always load. Ignored on native.
     pub fn same_tab_router(mut self, route: impl Fn(&str) -> bool + 'static) -> Self {
         self.same_tab_router = Some(Box::new(route));
+        self
+    }
+
+    /// On web, runs when the browser moves through history (`popstate`) or changes the URL
+    /// fragment (`hashchange`), delivering the new absolute URL (`window.location.href`) so a
+    /// single-page app stays synchronized with Back and Forward navigation.
+    ///
+    /// Consecutive identical URLs (such as a browser firing both `popstate` and `hashchange` for
+    /// one hash navigation) are deduplicated and delivered once. Programmatic updates via
+    /// [`Tx::push_url`](crate::Tx::push_url) and [`Tx::replace_url`](crate::Tx::replace_url)
+    /// update [`Cx::current_url`](crate::Cx::current_url) without re-firing this hook, matching
+    /// the browser History API. Read the initial deep-link URL before frame 1 with
+    /// [`Cx::current_url`](crate::Cx::current_url) or `rune::web::current_url()`. Ignored on
+    /// live native windows; testable in headless runs with
+    /// [`Runtime::notify_url_change`](crate::Runtime::notify_url_change).
+    pub fn on_url_change(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
+        self.runtime.on_url_change = Some(f);
         self
     }
 

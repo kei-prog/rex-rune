@@ -74,7 +74,10 @@ impl RuntimeCore {
             | Action::GrowthSettled(p)
             | Action::AnimComplete { path: Some(p), .. }
             | Action::FarFromBottom(p, _)
+            | Action::NearTop(p, _)
             | Action::VisibleRows(p, _)
+            | Action::FullyVisibleRows(p, _)
+            | Action::VisibleRowsDetail(p, _)
             | Action::Layout(p, _)
             | Action::ScreenLayout(p, _)
             | Action::DrawnLayout(p, ..)
@@ -86,6 +89,7 @@ impl RuntimeCore {
             | Action::Press(p, ..)
             | Action::DoublePress(p, ..)
             | Action::MiddlePress(p, _)
+            | Action::ModifiedPress(p, ..)
             | Action::AnyPress(p, ..)
             | Action::Link(p, ..)
             | Action::LinkSecondary(p, ..)
@@ -106,6 +110,9 @@ impl RuntimeCore {
             }
             Action::GestureArena(ev) => self.path_local_only(&ev.path),
             Action::HandleDrag(..) => self.focused_input_local_only(),
+            Action::TextDrag(d) => {
+                self.path_local_only(&d.source_path) && self.path_local_only(&d.target_path)
+            }
             _ => false,
         }
     }
@@ -168,11 +175,14 @@ impl Action {
             | Action::Visible(..)
             | Action::Intersection(..)
             | Action::VisibleRows(..)
+            | Action::FullyVisibleRows(..)
+            | Action::VisibleRowsDetail(..)
             | Action::AtBottom(..)
             | Action::ScrollSnap(..)
             | Action::GrowthSettled(..)
             | Action::AnimComplete { .. }
             | Action::FarFromBottom(..)
+            | Action::NearTop(..)
             | Action::SelectionChange(..)
             | Action::WindowFocus(_)
             | Action::FinishIme { reset_ime: true }
@@ -200,6 +210,7 @@ impl Action {
             | Action::Press(..)
             | Action::DoublePress(..)
             | Action::MiddlePress(..)
+            | Action::ModifiedPress(..)
             | Action::AnyPress(..)
             | Action::Link(..)
             | Action::LinkSecondary(..)
@@ -234,7 +245,9 @@ impl Action {
             | Action::Focus(..)
             | Action::FieldMenu(..)
             | Action::HandleDrag(..)
+            | Action::TextDrag(..)
             | Action::Blur
+            | Action::HostBlur(_)
             | Action::A11y(..) => true,
         }
     }
@@ -288,7 +301,10 @@ impl ActionQueue {
         mods: crate::Mods,
         key_modifier_state: crate::KeyModifierState,
     ) {
-        let snap = ModifiersSnapshot { mods, key_modifier_state };
+        let snap = ModifiersSnapshot {
+            mods,
+            key_modifier_state,
+        };
         for q in &mut self.items {
             q.mods_snapshot.get_or_insert(snap);
         }
@@ -327,7 +343,9 @@ impl ActionQueue {
     pub(in crate::runtime) fn into_deque(self) -> std::collections::VecDeque<Queued> {
         std::collections::VecDeque::from(self.items)
     }
-    pub(in crate::runtime) fn iter(&self) -> impl DoubleEndedIterator<Item = &Action> + ExactSizeIterator {
+    pub(in crate::runtime) fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &Action> + ExactSizeIterator {
         self.items.iter().map(|q| &q.action)
     }
     pub(in crate::runtime) fn last_mut(&mut self) -> Option<&mut Action> {
@@ -372,7 +390,9 @@ impl ActionQueue {
     /// Updates pending `Action::PressingChange` entries whose held press shifted paths during a commit.
     pub(in crate::runtime) fn rebind_pressing_change(&mut self, id: u64, next: &str) {
         for q in &mut self.items {
-            if let Action::PressingChange(path, _, qid) = &mut q.action && *qid == id {
+            if let Action::PressingChange(path, _, qid) = &mut q.action
+                && *qid == id
+            {
                 *path = next.to_owned();
             }
         }
@@ -450,6 +470,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Press(..) => "on_press",
         Action::DoublePress(..) => "on_double_press",
         Action::MiddlePress(..) => "on_middle_press",
+        Action::ModifiedPress(..) => "on_press_with",
         Action::AnyPress(..) => "on_any_press",
         Action::Link(..) => "on_link",
         Action::LinkSecondary(..) => "on_link_secondary",
@@ -488,7 +509,6 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
     })
 }
 
-#[cfg(debug_assertions)]
 pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
     match action {
         Action::PointerMove(path, _)
@@ -503,6 +523,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::Press(path, ..)
         | Action::DoublePress(path, ..)
         | Action::MiddlePress(path, ..)
+        | Action::ModifiedPress(path, ..)
         | Action::AnyPress(path, ..)
         | Action::Link(path, ..)
         | Action::LinkSecondary(path, ..)
@@ -517,7 +538,11 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::EdgeDrag(path, _)
         | Action::Visible(path, _)
         | Action::Intersection(path, _) => Some(path),
-        Action::Wheel(w) => w.chain.as_deref().and_then(|c| c.first()).map(String::as_str),
+        Action::Wheel(w) => w
+            .chain
+            .as_deref()
+            .and_then(|c| c.first())
+            .map(String::as_str),
         Action::Gesture(chain, _) => chain.first().map(String::as_str),
         Action::AnimComplete { path, .. } => path.as_deref(),
         Action::Touch(ev) => ev.path(),
@@ -531,7 +556,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
 pub(super) fn handler_name(action: &Action) -> &'static str {
     live_only_handler(action).unwrap_or(match action {
         Action::Physical(..) => "on_key",
-        Action::FocusControl(_) | Action::HoverFocus(_) | Action::Focus(..) | Action::Blur => {
+        Action::FocusControl(_) | Action::HoverFocus(_) | Action::Focus(..) | Action::Blur | Action::HostBlur(_) => {
             "a focus change"
         }
         Action::Dismiss(_) | Action::ScrimWheelDismiss(_) => "a modal's dismiss",
@@ -540,7 +565,10 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::ScrollSnap(..) => "on_scroll_snap",
         Action::GrowthSettled(..) => "on_growth_settled",
         Action::FarFromBottom(..) => "on_far_from_bottom",
+        Action::NearTop(..) => "on_near_top",
         Action::VisibleRows(..) => "on_visible_rows",
+        Action::FullyVisibleRows(..) => "on_fully_visible_rows",
+        Action::VisibleRowsDetail(..) => "on_visible_rows_detail",
         Action::Files(_) => "on_drop_files",
         Action::AppDrag(_) => "on_payload_drop",
         Action::Ime(_)
@@ -564,6 +592,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::SubtreeCapture(..) => "a `capture_subtree` callback",
         Action::FieldMenu(..) => "a field menu",
         Action::HandleDrag(..) => "a selection handle drag",
+        Action::TextDrag(..) => "a text selection drag",
         Action::A11y(..) => "an accessibility action",
         Action::WindowFocus(_)
         | Action::DrawnLayout(..)
@@ -580,6 +609,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::Press(..)
         | Action::DoublePress(..)
         | Action::MiddlePress(..)
+        | Action::ModifiedPress(..)
         | Action::AnimComplete { .. }
         | Action::AnyPress(..)
         | Action::Link(..)
@@ -613,7 +643,10 @@ pub(super) fn stall_path(action: &Action) -> Option<&str> {
         | Action::ScrollSnap(path, _)
         | Action::GrowthSettled(path)
         | Action::FarFromBottom(path, _)
+        | Action::NearTop(path, _)
         | Action::VisibleRows(path, _)
+        | Action::FullyVisibleRows(path, _)
+        | Action::VisibleRowsDetail(path, _)
         | Action::Layout(path, _)
         | Action::ScreenLayout(path, _)
         | Action::Focus(path, ..)

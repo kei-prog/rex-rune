@@ -11,12 +11,16 @@ pub(crate) mod gpu_recovery;
 pub(crate) mod handover_machine;
 pub(crate) mod in_canvas;
 pub(crate) mod islands;
+pub(crate) mod lifecycle;
 pub(crate) mod page_fonts;
+pub(crate) mod panic;
 pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
+pub(crate) mod raf_wake;
 pub(crate) mod startup;
 pub(crate) mod viewport_keyboard;
+pub(crate) mod wasm_worker;
 
 #[allow(unused_imports)]
 pub(crate) use startup::{
@@ -501,17 +505,36 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     let dev_state = app.dev_state.take();
     let transparent = app.window_options.transparent;
     let color_scheme = app.color_scheme;
+    let confirm_leave = app.confirm_leave;
+    let preserve_host_focus = focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, app.web_document);
     let compositor = app.compositor.take();
     let on_frame_drawn = app.on_frame_drawn.take();
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
     let spec_fonts = app.spec.fonts;
     let (spec, mut state, shared, runtime) = app.into_parts(None);
     if let (Some(ds), Some(bytes)) = (&dev_state, restored_dev_state) {
-        ds.restore(&mut state, bytes);
+        if let Some(scope) = runtime.turn_scope {
+            struct ScopeGuard<'a, S: 'static> {
+                state: &'a mut S,
+                scope: crate::app::TurnScope<S>,
+            }
+            impl<S: 'static> Drop for ScopeGuard<'_, S> {
+                fn drop(&mut self) {
+                    self.scope.leave(self.state, None);
+                }
+            }
+            scope.enter(&mut *state, None);
+            let guard = ScopeGuard { state: &mut *state, scope };
+            ds.restore(guard.state, bytes);
+        } else {
+            ds.restore(&mut state, bytes);
+        }
     }
     let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
     rt.core_mut().transparent = transparent;
+    rt.core_mut().set_preserve_host_focus(preserve_host_focus);
     rt.core_mut().host.set_color_scheme(color_scheme);
+    rt.core_mut().host.confirm_leave.seed(confirm_leave);
     // Live values wake on their own lane so a value already drawn in the frame that published
     // it does not trigger Wake::App's invalidate and redundant redraw.
     rt.set_live_waker(live_wake);
@@ -540,6 +563,8 @@ pub(crate) fn start_web_runtime<S: 'static>(
     {
         let transparent = app.window_options.transparent;
         let color_scheme = app.color_scheme;
+        let confirm_leave = app.confirm_leave;
+        let preserve_host_focus = focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, app.web_document);
         let compositor = app.compositor.take();
         let on_frame_drawn = app.on_frame_drawn.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
@@ -547,7 +572,9 @@ pub(crate) fn start_web_runtime<S: 'static>(
         let (spec, state, shared, runtime) = app.into_parts(None);
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
         rt.core_mut().transparent = transparent;
+        rt.core_mut().set_preserve_host_focus(preserve_host_focus);
         rt.core_mut().host.set_color_scheme(color_scheme);
+        rt.core_mut().host.confirm_leave.seed(confirm_leave);
         // Live values wake on their own lane so a value already drawn in the frame that published
         // it does not trigger Wake::App's invalidate and redundant redraw.
         rt.set_live_waker(live_wake);
@@ -559,6 +586,41 @@ pub(crate) fn start_web_runtime<S: 'static>(
         rt.track_marks = compositor.is_some();
         (*rt, shared, compositor, on_frame_drawn, spec_fonts)
     }
+}
+
+/// Drains all queued `AppHandle::update` / `update_if` closures from `shared` into `rt`,
+/// returning whether any updates were present.
+pub(crate) fn drain_runtime_updates<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+) -> bool {
+    let updates = shared.take_updates();
+    let had_updates = !updates.is_empty();
+    for update in updates {
+        rt.update_if(update);
+    }
+    had_updates
+}
+
+/// Drains pre-start shortcut jobs and queued `AppHandle::update` / `update_if` closures on
+/// `target` under `shortcuts.receiving()`, then latches any pending `Tx::wake_after` /
+/// `Tx::wake_at` deadlines onto the runtime clock so they arm `ControlFlow::WaitUntil` before
+/// Frame 0 commits (matching native `Host::resume`'s `drain_startup`).
+pub(crate) fn drain_web_startup_updates<T: ?Sized>(
+    shortcuts: &crate::shortcuts::Guard,
+    target: &mut T,
+    drain_updates: impl FnOnce(&mut T) -> bool,
+    schedule_pending_wakes: impl FnOnce(&mut T),
+) -> bool {
+    shortcuts.drain();
+    let had_updates = {
+        let _receiving = shortcuts.receiving();
+        drain_updates(target)
+    };
+    if had_updates {
+        schedule_pending_wakes(target);
+    }
+    had_updates
 }
 
 /// Chooses the web touch hold policy from whether the browser dispatches live touch

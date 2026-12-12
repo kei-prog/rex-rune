@@ -12,23 +12,31 @@ use super::emit::{ListPlan, Plan};
 use super::*;
 
 mod overlay;
+mod reads;
 mod solve;
 mod validation;
 pub(super) use solve::dirty_boundary_ancestors_to_root;
 pub(super) use validation::validate_interior_subtree;
 
 /// Runtime-level cross-boundary state captured before `Measurement` borrows `RuntimeCore`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::runtime) struct RemountBoundaryEnv {
     pub(in crate::runtime) has_active_selection: bool,
     pub(in crate::runtime) has_focus_or_ime_pending: bool,
     pub(in crate::runtime) has_active_flights: bool,
     pub(in crate::runtime) has_above_fit_styles: bool,
-    pub(in crate::runtime) has_spine_motion: bool,
+    pub(in crate::runtime) spine_motion_scrolls: Vec<NodeId>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_solve: bool,
     #[cfg(test)]
     pub(in crate::runtime) inject_mid_pass_epoch_bump: bool,
+}
+
+impl RemountBoundaryEnv {
+    #[inline]
+    pub(super) fn has_spine_motion_for(&self, scroll_id: NodeId) -> bool {
+        self.spine_motion_scrolls.contains(&scroll_id)
+    }
 }
 
 /// Concrete reason a `CommitKind::Remount` pass fell back from `LayoutBoundary` to full-root `solve`.
@@ -39,8 +47,34 @@ pub(super) enum RemountBoundaryBlocker {
     Scrollport,
     BoundaryStyle,
     InteriorHazard,
-    CrossBoundary,
+    CrossBoundary(CrossBoundarySubreason),
     PostCheck,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CrossBoundarySubreason {
+    LayoutRead,
+    ScrollportState,
+    ExteriorHazard,
+    InteriorHazard,
+    AncestorHazard,
+    OverlayPortal,
+    ShadowCheck,
+}
+
+impl CrossBoundarySubreason {
+    fn record(self, counts: &mut types::CrossBoundaryCounts) {
+        let count = match self {
+            Self::LayoutRead => &mut counts.layout_read,
+            Self::ScrollportState => &mut counts.scrollport_state,
+            Self::ExteriorHazard => &mut counts.exterior_hazard,
+            Self::InteriorHazard => &mut counts.interior_hazard,
+            Self::AncestorHazard => &mut counts.ancestor_hazard,
+            Self::OverlayPortal => &mut counts.overlay_portal,
+            Self::ShadowCheck => &mut counts.shadow_check,
+        };
+        *count += 1;
+    }
 }
 
 impl RemountBoundaryBlocker {
@@ -52,7 +86,10 @@ impl RemountBoundaryBlocker {
             Self::Scrollport => stats.remount_blocked_scrollport += 1,
             Self::BoundaryStyle => stats.remount_blocked_boundary_style += 1,
             Self::InteriorHazard => stats.remount_blocked_interior_hazard += 1,
-            Self::CrossBoundary => stats.remount_blocked_cross_boundary += 1,
+            Self::CrossBoundary(reason) => {
+                stats.remount_blocked_cross_boundary += 1;
+                reason.record(&mut stats.remount_cross_boundary_reasons);
+            }
             Self::PostCheck => stats.remount_blocked_post_check += 1,
         }
     }
@@ -66,6 +103,7 @@ pub(super) struct BoundaryCandidate {
     pub(super) start_text_epoch: u64,
     pub(super) scale_bits: u32,
     pub(super) exterior_overlay_targets: Vec<overlay::ExteriorOverlayTarget>,
+    layout_reads: reads::BoundaryReads,
 }
 
 /// Linear exterior scanner and ancestor-dirtying stopper active during `EmitCtx::emit_range`.
@@ -81,6 +119,7 @@ pub(super) struct EmitBoundary {
     pub(super) any_kept_exterior_text: bool,
     pub(super) exterior_relayout_text: Vec<usize>,
     pub(super) exterior_overlay_targets: Vec<overlay::ExteriorOverlayTarget>,
+    layout_reads: reads::BoundaryReads,
 }
 
 impl EmitBoundary {
@@ -97,6 +136,7 @@ impl EmitBoundary {
             any_kept_exterior_text: false,
             exterior_relayout_text: Vec::new(),
             exterior_overlay_targets: c.exterior_overlay_targets,
+            layout_reads: c.layout_reads,
         }
     }
 
@@ -138,11 +178,15 @@ impl EmitBoundary {
                 n,
             )
         {
-            self.set_blocker(RemountBoundaryBlocker::CrossBoundary);
+            self.set_blocker(RemountBoundaryBlocker::CrossBoundary(
+                CrossBoundarySubreason::OverlayPortal,
+            ));
             return;
         }
-        if n.ime_cursor() || n.is_secure() || node_has_boundary_hazard(n) {
-            self.set_blocker(RemountBoundaryBlocker::CrossBoundary);
+        if n.is_secure() || node_has_boundary_hazard(n) {
+            self.set_blocker(RemountBoundaryBlocker::CrossBoundary(
+                CrossBoundarySubreason::ExteriorHazard,
+            ));
             return;
         }
         if n.cold.get().is_some_and(|c| c.pixel_aspect.is_some()) {
@@ -151,16 +195,20 @@ impl EmitBoundary {
         }
         if let Some(spec) = n.text_spec() {
             if text_layout::needs_inline_placement(spec) {
-                self.set_blocker(RemountBoundaryBlocker::CrossBoundary);
+                self.set_blocker(RemountBoundaryBlocker::CrossBoundary(
+                    CrossBoundarySubreason::ExteriorHazard,
+                ));
                 return;
             }
             if n.text_epoch() != self.start_text_epoch {
                 self.set_blocker(RemountBoundaryBlocker::SizingOrEpoch);
                 return;
             }
-            if n.input.is_some() {
+            if n.input.is_some() || spec.cold.advance_in.is_some() {
                 if spec.redacted {
-                    self.set_blocker(RemountBoundaryBlocker::CrossBoundary);
+                    self.set_blocker(RemountBoundaryBlocker::CrossBoundary(
+                        CrossBoundarySubreason::ExteriorHazard,
+                    ));
                 } else {
                     self.exterior_relayout_text.push(new_idx);
                 }
@@ -192,18 +240,17 @@ fn path_eq_or_under(path: &str, ancestor: &str) -> bool {
 }
 
 #[inline]
+pub(super) fn has_live_size(live: &[crate::live::Bound]) -> bool {
+    live.iter().any(|b| b.property.is_layout_size())
+}
+
+#[inline]
 fn node_has_boundary_hazard(n: &Node) -> bool {
-    if n.vis.cold.get().is_some_and(|vc| vc.hold_landing) {
-        return true;
-    }
     n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
         r.above.is_some()
             || r.span_y_of.is_some()
             || r.aspect_fit.is_some()
-            || r.sticky.is_some()
-            || r.matched.is_some()
-            || r.glide.is_some()
-            || !r.live.is_empty()
+            || has_live_size(&r.live)
     })
 }
 
@@ -262,24 +309,16 @@ impl Measurement<'_> {
     pub(super) fn admit_pre_emit(
         &self,
         plans: &[Plan],
-        skipped_virtuals: &[String],
-        skipped_items: &[String],
         skipped_indices: &[usize],
         on_spine: &[bool],
         start_text_epoch: u64,
-        env: RemountBoundaryEnv,
+        env: &RemountBoundaryEnv,
     ) -> Result<BoundaryCandidate, Option<RemountBoundaryBlocker>> {
         #[cfg(test)]
         if env.force_full_solve {
             return Err(None);
         }
-        if plans.len() != 1
-            || self.virtuals.len() != 1
-            || !self.virtual_items.is_empty()
-            || !skipped_virtuals.is_empty()
-            || !skipped_items.is_empty()
-            || !skipped_indices.is_empty()
-        {
+        if plans.len() != 1 {
             return Err(Some(RemountBoundaryBlocker::MultiOrItems));
         }
         let Plan::List(ListPlan {
@@ -337,6 +376,12 @@ impl Measurement<'_> {
         if *old_list_idx <= old_scroll_idx || *list_subtree_end > old_scroll_end {
             return Err(Some(RemountBoundaryBlocker::Scrollport));
         }
+        if skipped_indices
+            .iter()
+            .any(|&idx| (old_scroll_idx..old_scroll_end).contains(&idx))
+        {
+            return Err(Some(RemountBoundaryBlocker::MultiOrItems));
+        }
         let mut cur_anc = self.nodes[*old_list_idx].parent();
         let mut reached_scroll = false;
         while let Some(p) = cur_anc {
@@ -383,8 +428,7 @@ impl Measurement<'_> {
         if pinned_header.is_some() || v.sticky_headers.is_some() || scroll_node.has_portal_state() {
             return Err(Some(RemountBoundaryBlocker::InteriorHazard));
         }
-        if !self.layout_reads.is_empty()
-            || self.caret_read
+        if self.caret_read
             || focused.is_some()
             || !pinned.is_empty()
             || !v.selection.pins.rows().is_empty()
@@ -394,14 +438,25 @@ impl Measurement<'_> {
             || env.has_focus_or_ime_pending
             || env.has_active_flights
             || env.has_above_fit_styles
-            || env.has_spine_motion
+            || env.has_spine_motion_for(scroll_id)
             || self
                 .focused
                 .is_some_and(|f| path_eq_or_under(f, &v.scroll_path))
             || node_has_boundary_hazard(scroll_node)
         {
-            return Err(Some(RemountBoundaryBlocker::CrossBoundary));
+            return Err(Some(RemountBoundaryBlocker::CrossBoundary(
+                CrossBoundarySubreason::ScrollportState,
+            )));
         }
+        let layout_reads = reads::validate_layout_reads(
+            self.nodes,
+            &self.layout_reads,
+            &self.layout_seen,
+            old_scroll_idx,
+            old_scroll_end,
+            *old_list_idx,
+        )
+        .map_err(Some)?;
         validation::validate_boundary_style_and_spine(self.layout, self.nodes, old_scroll_idx)
             .map_err(Some)?;
         let has_portal_warnings = self
@@ -426,6 +481,7 @@ impl Measurement<'_> {
             start_text_epoch,
             scale_bits: self.env.scale.to_bits(),
             exterior_overlay_targets,
+            layout_reads,
         })
     }
 }

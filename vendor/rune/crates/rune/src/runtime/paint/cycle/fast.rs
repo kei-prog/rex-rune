@@ -398,7 +398,7 @@ impl RuntimeCore {
         if !info.eligible || self.reduced_motion || self.paint.keep.cycles.open.is_some()
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
             || self.paint.node_animated_icon || self.paint.keep.cycles.icons.len() != info.icon_start
-            || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || presented_rotate_y(&self.scene, n) != 0.0
+            || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || has_presented_3d(&self.scene, n)
             || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id) || n.vis.outline.is_some() || n.vis.has_shape()
             || n.vis.grid.is_some() || n.input.is_some() || node_blocks_cycle(n)
             || n.text_spec().is_some_and(|t| t.positioned().is_some())
@@ -457,11 +457,19 @@ impl RuntimeCore {
         self.paint.keep.cycles.track_slots.iter().any(|s| s.source == OpacitySource::LiveTween)
     }
 
+    pub(super) fn waiting_work_for_loop_step(&self, allow_live_slots: bool) -> Option<&'static str> {
+        match self.waiting_work() {
+            Some("a live value") if allow_live_slots => self.waiting_work_after_live(),
+            Some("a native surface") if !self.has_pull_video_surface() => self.waiting_work_after_live(),
+            other => other,
+        }
+    }
+
     pub(super) fn waiting_work_after_live(&self) -> Option<&'static str> {
         if self.has_pending_after_presented() { Some("an after_presented callback") }
         else if self.text.async_fallbacks_ready() { Some("async system font fallbacks") }
-        else if !self.surfaces.is_empty() { Some("a native surface") }
-        else if self.frame.next_wake_deadline().is_some_and(|t| t <= self.clock) { Some("a poll that steps every frame") }
+        else if self.has_pull_video_surface() { Some("a native surface") }
+        else if self.frame.next_wake_deadline(self.clock).is_some_and(|t| t <= self.clock) { Some("a poll that steps every frame") }
         else if self.reveal_fps() > 0.0 && self.time_scale > 0.0 && self.motion.has_fading_reveals(&self.scene) { Some("a reveal") }
         else { None }
     }

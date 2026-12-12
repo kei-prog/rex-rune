@@ -20,6 +20,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) shadow: Option<crate::platform::macos::window_shape::Shadow>,
     /// Holds `NSWindow.contentAspectRatio` across AppKit live-resize notifications.
     pub(in crate::window) aspect_ratio: crate::platform::macos::AspectRatio,
+    /// Active AppKit `NSApplication` user-attention request ID, cancelled on replacement,
+    /// `request_attention(None)` / `flash(false)`, hide, or drop.
+    pub(in crate::window) attention: crate::platform::macos::attention::UserAttention,
     /// Last opaque `NSWindow.backgroundColor` synced from `RuntimeCore::clear_color()`.
     pub(in crate::window) background_color: crate::platform::macos::background::WindowBackgroundSync,
     pub(in crate::window) panel: Option<crate::platform::macos::Panel>,
@@ -54,10 +57,14 @@ pub(in crate::window) struct Native {
     pub(in crate::window) slot_wake: super::MetalSlotWake,
     /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
     pub(in crate::window) mode: crate::window::macos::SurfaceMode,
+    /// Whether its accessibility adapter waits past Frame 1 flush (`finish_macos_post_frame_setup`).
+    pub(in crate::window) a11y_start: A11yStart,
     /// Forgets the window's traffic-light spot.
     pub(in crate::window) _spot: crate::platform::macos::traffic_lights::Spot,
     /// Forgets the window's drag-destination state.
     pub(in crate::window) _drop: Option<crate::platform::macos::drop::DropTarget>,
+    /// Keeps `NativeWindow::minimized` synchronized via AppKit miniaturize notifications.
+    pub(in crate::window) _miniaturize: Option<crate::platform::macos::MiniaturizeObserver>,
 }
 
 /// Whether a frame may presume the window on screen before AppKit says so: `Host::try_create`'s
@@ -120,6 +127,9 @@ pub(in crate::window) struct Native {
     #[cfg(x11)]
     #[allow(dead_code)]
     pub(in crate::window) x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
+    /// Hosted `El::native_view` containers (X11 child windows or Wayland subsurfaces), dropped
+    /// strictly before `window` and its `wl_surface`.
+    pub(in crate::window) native_views: crate::native_view::linux::NativeViews,
     /// Per-surface Wayland behind-window blur controller, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
@@ -211,6 +221,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) drop_target: Option<crate::platform::win32::drop_target::DropTarget>,
     /// Per-window `IDirectManipulation` controller for Precision Touchpad scroll inertia and pinch.
     pub(in crate::window) direct_manipulation: Option<crate::platform::win32::direct_manipulation::DirectManipulation>,
+    /// Per-window `IFrameworkInputPane` observer and `ITipInvocation` touch-keyboard bridge.
+    pub(in crate::window) input_pane: crate::platform::win32::input_pane::InputPaneSlot,
     /// Cached DWM system backdrop state for this live `HWND` (`platform::win32::backdrop`).
     pub(in crate::window) backdrop: crate::platform::win32::backdrop::BackdropTracker,
     /// Last observed maximized state, so maximize/unmaximize transitions re-apply an active DWM
@@ -218,10 +230,10 @@ pub(in crate::window) struct Native {
     pub(in crate::window) last_maximized: bool,
 }
 
-/// When a window's accessibility adapter is made: with the window (Windows, a screen reader is
-/// running), or in the loop's first turn after the first frame. Linux always waits: AT-SPI's
-/// adapter spawns a D-Bus thread and connects to the session bus, which launch must not carry.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+/// When a window's accessibility adapter is made: with the window (Windows / macOS when an
+/// assistive client is active), or after the first frame (Windows/Linux on the next turn; macOS
+/// right after `flush_launch_transaction()` in the same startup turn).
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::window) enum A11yStart {
     #[default]
@@ -229,9 +241,10 @@ pub(in crate::window) enum A11yStart {
     AfterFirstFrame,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 impl A11yStart {
     /// Whether the adapter is still owed, given whether the first frame is up.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(in crate::window) fn owed(self, first_frame_ready: bool) -> bool {
         self == Self::AfterFirstFrame && first_frame_ready
     }

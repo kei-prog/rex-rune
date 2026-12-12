@@ -160,10 +160,66 @@ fn mouse_back_and_forward_revisit_tabs_without_branching_history() {
 }
 
 #[test]
+fn ctrl_tab_skips_settle_only_for_an_open_attachment_on_the_destination_host() {
+    let (seed, _) = tabbed_workspace("split");
+    for (attached, background, immediate) in [
+        (true, false, true),
+        (false, false, false),
+        (false, true, false),
+        (true, true, false),
+    ] {
+        // Identical ids on two hosts. The source's attachment says nothing about the target.
+        let mut ws = workspace_hosts(2);
+        for host in &mut ws.hosts {
+            host.model = seed.hosts[0].model.clone();
+        }
+        ws.hosts[0].model.attached.insert("s".into());
+        let target = &mut ws.hosts[1].model;
+        if attached {
+            target.attached.insert("s".into());
+        }
+        if background {
+            target.background_views.insert("s".into());
+        }
+        let _source = capture_host(&mut ws, 0);
+        let destination = capture_host(&mut ws, 1);
+        let mut rt = runtime(ws);
+        cycle(&mut rt, false);
+        let pending = rt.state.navigation.pending.as_ref().unwrap();
+        assert_eq!(pending.visit.host, rt.state.hosts[1].id);
+        assert_eq!(pending.dispatch_at.is_none(), immediate);
+        assert_eq!(rt.state.active, usize::from(immediate));
+        if immediate {
+            assert_eq!(requests(&destination)[0].2["window_id"], "single");
+        } else {
+            assert!(requests(&destination).is_empty());
+        }
+    }
+}
+
+#[test]
+fn ctrl_tab_to_another_attached_session_on_this_host_dispatches_immediately() {
+    let (mut ws, rx) = tabbed_workspace("split");
+    let model = &mut ws.hosts[0].model;
+    let mut view = model.views["s"].clone();
+    view.session_id = Some("other".into());
+    model.sessions.push(session("other"));
+    model.views.insert("other".into(), view);
+    model.attached.insert("other".into());
+    let mut rt = runtime(ws);
+    cycle(&mut rt, false);
+    assert!(rx.try_iter().any(|c| matches!(c, HostCommand::Navigate {
+        session, window: Some(window), ..
+    } if session == "other" && window == "single")));
+}
+
+#[test]
 fn ctrl_tab_crosses_sidebar_order_but_only_attaches_the_settled_session() {
     let (seed, _) = tabbed_workspace("split");
     let mut ws = workspace_hosts(3);
     ws.hosts[0].model = seed.hosts[0].model.clone();
+    // Wrapping back to this open session during a repeat must keep the pending delay.
+    ws.hosts[0].model.attached.insert("s".into());
     let mut view = seed.hosts[0].model.views["s"].clone();
     view.session_id = Some("t".into());
     view.active_window_id = Some("t1".into());
@@ -601,43 +657,4 @@ fn navigation_keys_and_mouse_buttons_do_not_leak_to_a_tracking_terminal() {
         "Alt Ctrl Shift Tab is not a workspace shortcut"
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
-}
-
-#[test]
-fn ctrl_tab_switches_attached_hosts_immediately_without_settle_delay() {
-    let (seed, _) = tabbed_workspace("split");
-    let mut ws = workspace_hosts(2);
-    ws.hosts[0].model = seed.hosts[0].model.clone();
-    ws.hosts[0].model.attached.insert("s".into());
-
-    let mut other_view = seed.hosts[0].model.views["s"].clone();
-    other_view.session_id = Some("u".into());
-    other_view.active_window_id = Some("u1".into());
-    for (w, id) in other_view.windows.iter_mut().zip(["u1", "u2"]) {
-        w.window_id = Some(id.into());
-    }
-    ws.hosts[1].model.connected = true;
-    ws.hosts[1].model.sessions = vec![session("u")];
-    ws.hosts[1].model.selected = Some("u".into());
-    ws.hosts[1].model.attached.insert("u".into());
-    ws.hosts[1].model.views.insert("u".into(), other_view);
-
-    let _rx0 = capture_host(&mut ws, 0);
-    let rx1 = capture_host(&mut ws, 1);
-    let mut rt = runtime(ws);
-
-    cycle(&mut rt, false);
-    assert_eq!(
-        rt.state.active, 1,
-        "already-attached host switches immediately"
-    );
-    assert!(
-        rt.state
-            .navigation
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.dispatch_at.is_none()),
-        "attached cross-host Ctrl+Tab must not wait 150ms settle"
-    );
-    assert_eq!(requests(&rx1)[0].2["window_id"], "u1");
 }

@@ -4,7 +4,9 @@
 use super::*;
 
 mod deadlines;
+mod wall;
 use deadlines::KeyedWakeDeadline;
+use wall::WallWakeState;
 
 /// Frame loop, timer wake deadlines, action queue, pending transaction, live value latch,
 /// tracing and hot-reload session state owned by [`RuntimeCore`]. Under `#[repr(C)]`, the
@@ -60,6 +62,7 @@ pub(crate) struct FrameState {
     pub(super) live_only_check: bool,
     wake_deadlines: Vec<f64>,
     keyed_wakes: Vec<KeyedWakeDeadline>,
+    wall_wakes: WallWakeState,
     #[cfg(test)]
     keyed_wake_mutations: u64,
     timer_wake: TimerWake,
@@ -68,6 +71,10 @@ pub(crate) struct FrameState {
     /// One-shot redraw requested by `Compositor::render` (`Frame::request_redraw`); cleared at
     /// the start of the follow-up compositor render so the window returns to idle automatically.
     compositor_redraw: bool,
+    /// One-shot latch set when `prepare_window_render` runs default-UI `prepare_ui` inside
+    /// `FrameStage::Upload`, consumed once by `draw_default_ui` so quiet compositors skip
+    /// duplicate uploads.
+    default_ui_prepared: DefaultUiPrepared,
     pub(in crate::runtime) queue: ActionQueue,
     pub(in crate::runtime) live: live_latch::LiveLane,
 }
@@ -82,11 +89,13 @@ impl FrameState {
             pending: Tx::default(),
             wake_deadlines: Vec::new(),
             keyed_wakes: Vec::new(),
+            wall_wakes: WallWakeState::default(),
             #[cfg(test)]
             keyed_wake_mutations: 0,
             timer_wake: Default::default(),
             poll_capped: false,
             compositor_redraw: false,
+            default_ui_prepared: DefaultUiPrepared::None,
             cache_counts: crate::FrameCacheCounts::default(),
             last_damage: crate::runtime::elements::LastDamage::default(),
             idle_meter: Default::default(),
@@ -168,6 +177,87 @@ impl FrameState {
     #[inline]
     pub(crate) fn compositor_redraw_requested(&self) -> bool {
         self.compositor_redraw
+    }
+
+    /// Latches that default-UI `prepare_ui` ran inside `FrameStage::Upload` with
+    /// `Baseline::Shadow` intact for `(prepare_seq, viewport, clear, fade_stops, srgb_blend,
+    /// paint, len)`. Never armed for non-shadow (`Hashes`) frames.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn latch_default_ui_prepared(
+        &mut self,
+        prepare_seq: u64,
+        viewport: (u32, u32),
+        clear: [f32; 4],
+        fade_stops: [f32; 2],
+        srgb_blend: bool,
+        paint: u64,
+        len: usize,
+    ) {
+        self.default_ui_prepared = DefaultUiPrepared::Shadow {
+            prepare_seq,
+            viewport,
+            clear_bits: clear.map(norm_f32_bits),
+            fade_bits: fade_stops.map(norm_f32_bits),
+            srgb_blend,
+            paint,
+            len,
+        };
+    }
+
+    #[inline]
+    pub(crate) fn clear_default_ui_prepared(&mut self) {
+        self.default_ui_prepared = DefaultUiPrepared::None;
+    }
+
+    /// Consumes the one-shot pre-encode `prepare_ui` latch, verifying target (`viewport`, `clear`)
+    /// and upload (`prepare_seq`, `fade_stops`, `srgb_blend`, `paint`, `len`, `shadow_matches`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn take_default_ui_prepared(
+        &mut self,
+        prepare_seq: u64,
+        viewport: (u32, u32),
+        clear: [f32; 4],
+        fade_stops: [f32; 2],
+        srgb_blend: bool,
+        paint: u64,
+        len: usize,
+        shadow_matches: bool,
+    ) -> PreparedUiConsume {
+        match std::mem::take(&mut self.default_ui_prepared) {
+            DefaultUiPrepared::None => PreparedUiConsume::NotPrepared,
+            DefaultUiPrepared::Shadow {
+                prepare_seq: seq,
+                viewport: vp,
+                clear_bits,
+                fade_bits,
+                srgb_blend: srgb,
+                paint: p,
+                len: l,
+            } => {
+                if vp != viewport || clear_bits != clear.map(norm_f32_bits) {
+                    PreparedUiConsume::TargetMismatch
+                } else if seq == prepare_seq
+                    && fade_bits == fade_stops.map(norm_f32_bits)
+                    && srgb == srgb_blend
+                    && p == paint
+                    && l == len
+                    && shadow_matches
+                {
+                    PreparedUiConsume::Ready
+                } else {
+                    PreparedUiConsume::UploadChanged
+                }
+            }
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn default_ui_prepared(&self) -> bool {
+        self.default_ui_prepared != DefaultUiPrepared::None
     }
 
     #[cfg(test)]
@@ -329,6 +419,49 @@ impl FrameState {
     }
 }
 
+#[inline]
+fn norm_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// One-shot pre-encode `prepare_ui` latch carried on [`FrameState`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DefaultUiPrepared {
+    #[default]
+    None,
+    /// Pre-encoded with `Baseline::Shadow` held for this paint; every field is re-verified
+    /// before `draw_default_ui` skips `prepare_ui`.
+    Shadow {
+        prepare_seq: u64,
+        viewport: (u32, u32),
+        clear_bits: [u32; 4],
+        fade_bits: [u32; 2],
+        srgb_blend: bool,
+        paint: u64,
+        len: usize,
+    },
+}
+
+/// Outcome of consuming [`FrameState`]'s one-shot pre-encode `prepare_ui` latch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreparedUiConsume {
+    /// No pre-encode latch was armed for this frame.
+    NotPrepared,
+    /// Pre-encoded UI matches every renderer and target invariant; caller may encode `draw()`.
+    Ready,
+    /// Pre-encoded UI was armed, but target `viewport` or `clear` diverged; caller must disarm
+    /// stale armed damage before running `prepare_ui`.
+    TargetMismatch,
+    /// Pre-encoded UI was invalidated by an intervening upload, renderer setting change, or
+    /// runtime paint; caller must run full `prepare_ui`.
+    UploadChanged,
+}
+
 /// A resting window's timer poll, and the frame it asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::runtime) enum TimerWake {
@@ -407,7 +540,7 @@ impl RuntimeCore {
     /// its drawable: its timers count from it, and nothing polls again unless another came due.
     pub(crate) fn poll_hidden(&mut self, app: &mut dyn AppDriver) -> bool {
         let now = self.now_clock();
-        if self.frame.timer_wake.asked() && self.frame.next_wake_deadline().is_none_or(|t| t > now) {
+        if self.frame.timer_wake.asked() && self.frame.next_wake_deadline(now).is_none_or(|t| t > now) {
             self.cancel_timer_frame();
             return self.needs_commit();
         }
@@ -421,7 +554,7 @@ impl RuntimeCore {
     /// `(stale, true)`. Otherwise schedules the poll's wakes and reports `(stale, false)`.
     pub(crate) fn poll_hidden_or_arm_follow_up(&mut self, app: &mut dyn AppDriver) -> (bool, bool) {
         let now = self.now_clock();
-        if self.frame.timer_wake.asked() && self.frame.next_wake_deadline().is_none_or(|t| t > now) {
+        if self.frame.timer_wake.asked() && self.frame.next_wake_deadline(now).is_none_or(|t| t > now) {
             self.cancel_timer_frame();
             return (self.needs_commit(), self.has_pending_input() || self.drag_ends_pending());
         }
@@ -443,13 +576,16 @@ impl RuntimeCore {
         self.frame.schedule_pending_wakes_from(self.clock);
         // Due timers are spent with or without a poll, as a frame spends them; one left due
         // would wake the host again every frame interval.
-        self.frame.drain_due_wakes_at(self.clock);
+        let view_wall_due = self.frame.drain_due_wakes_at(self.clock);
+        if view_wall_due {
+            self.commit.dirty = true;
+        }
         // A glyph mask cache write that came due while nothing draws (`mask_cache`).
-        let _ = self.text.mask_cache_frame(false);
+        _ = self.text.mask_cache_frame(false);
         let patched = self.patch_pending();
         let has_poll = app.has_poll() && !self.is_panicked();
         let has_playground = app.playground().is_some_and(|p| p.polls());
-        if !has_poll && !has_playground { return patched; }
+        if !has_poll && !has_playground { return patched || view_wall_due; }
         let queued = self.frame.queue.len();
         let mut one = self.transaction(app);
         let mut shared_changed = false;
@@ -499,7 +635,7 @@ impl RuntimeCore {
         } else {
             false
         };
-        let stale = changed || (!dirty_before && self.commit.dirty) || self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before || one.frame_work() || patched || asks_frame || recheck_armed || self.frame.queue.len() > queued;
+        let stale = changed || view_wall_due || (!dirty_before && self.commit.dirty) || self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before || one.frame_work() || patched || asks_frame || recheck_armed || self.frame.queue.len() > queued;
         if std::mem::take(&mut one.request_poll) {
             one.wakes.push(std::time::Duration::ZERO);
         }
@@ -517,7 +653,7 @@ impl RuntimeCore {
     pub(crate) fn resting_wake(&mut self, app: &mut dyn AppDriver) -> Option<bool> {
         if !self.rests() { return None; }
         let stale = self.poll_alone(app);
-        let steps = self.frame.pending.has_immediate_wake(self.clock);
+        let steps = self.frame.pending.has_immediate_wake_at(self.clock, self.frame.wall_now_ns(self.clock));
         // A starved fill's wake draws the frame that resumes it; the poll alone never does.
         Some(stale || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || steps || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
     }
@@ -569,7 +705,7 @@ impl RuntimeCore {
         #[cfg(feature = "hot")]
         if self.frame.has_hot() { return Some("live edit"); }
         if self.stale() { Some("a commit or input") }
-        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() { Some("a settle or window frame") }
+        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || self.host.keyboard_inset_animating() { Some("a settle or window frame") }
         else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }
@@ -584,7 +720,7 @@ impl RuntimeCore {
     /// The last poll asked for the next frame (`wake_after(ZERO)`, due at once): it steps
     /// something every frame.
     fn steps_frames(&self) -> bool {
-        self.frame.next_wake_deadline().is_some_and(|t| t <= self.clock)
+        self.frame.next_wake_deadline(self.clock).is_some_and(|t| t <= self.clock)
     }
 }
 

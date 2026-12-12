@@ -30,16 +30,16 @@ fn scrolled(old: &Instance, dy: i32) -> Instance {
 #[test]
 fn a_box_moved_with_its_clip_or_under_a_still_one_counts_as_moved() {
     let old = Instance { radii: [3.0; 4], ..at(KIND_RECT) };
-    assert!(moved_by(&scrolled(&old, -24), &old, -24));
+    assert!(moved_by(&scrolled(&old, -24), &old, 0, -24));
     let kept_clip = Instance { rect: [8.0, 16.0, 30.0, 12.0], ..old };
-    assert!(moved_by(&kept_clip, &old, -24), "a clip that stayed put is the caller's to judge");
-    assert!(!moved_by(&scrolled(&old, -24), &old, -23));
+    assert!(moved_by(&kept_clip, &old, 0, -24), "a clip that stayed put is the caller's to judge");
+    assert!(!moved_by(&scrolled(&old, -24), &old, 0, -23));
     let mut recoloured = scrolled(&old, -24);
     recoloured.fill[0] = 0.5;
-    assert!(!moved_by(&recoloured, &old, -24));
+    assert!(!moved_by(&recoloured, &old, 0, -24));
     let mut slid = scrolled(&old, -24);
     slid.rect[0] += 1.0;
-    assert!(!moved_by(&slid, &old, -24));
+    assert!(!moved_by(&slid, &old, 0, -24));
 }
 
 #[test]
@@ -51,13 +51,13 @@ fn points_outside_the_rect_move_with_it() {
     let cutout = Instance { radii: [20.0, 46.0, 3.0, 5.0], ..at(KIND_LAYER) };
     for (name, old) in [("segment", segment), ("triangle", triangle), ("wrapped image", wrapped), ("outline glyph", outline), ("cutout layer", cutout)] {
         assert!(movable(old.kind()), "{name}");
-        assert!(moved_by(&scrolled(&old, 48), &old, 48), "{name}");
+        assert!(moved_by(&scrolled(&old, 48), &old, 0, 48), "{name}");
         // Its rect moved but a point it draws from didn't: that draws something else.
         let mut stale = old;
         stale.rect[1] += 48.0;
         stale.clip[1] += 48.0;
         stale.clip[3] += 48.0;
-        assert!(!moved_by(&stale, &old, 48), "{name} with a stale point");
+        assert!(!moved_by(&stale, &old, 0, 48), "{name} with a stale point");
     }
 }
 
@@ -102,7 +102,7 @@ fn rect_and_atlas_glyph_scroll_votes_stay_unchanged() {
     let old_scene = Scene::new(&old_insts, &atlas, &images, size, [0.0; 4]);
     let mut image_hashes = Vec::new();
     Prev::collect_image_hashes(&old_scene, &ImageStamps::default(), &mut image_hashes);
-    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes };
+    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes, atlas_resets: 0 };
     for i in &prev.instances {
         let mut moved = *i;
         moved.translate_geometry(0.0, -24.0);
@@ -179,7 +179,7 @@ fn outline_glyphs_vote_for_a_vertical_scroll_shift() {
     let old_scene = Scene::new(&old_insts, &atlas, &images, size, [0.0; 4]);
     let mut image_hashes = Vec::new();
     Prev::collect_image_hashes(&old_scene, &ImageStamps::default(), &mut image_hashes);
-    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes };
+    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes, atlas_resets: 0 };
 
     let new_insts = build(-24.0);
     let new_scene = Scene::new(&new_insts, &atlas, &images, size, [0.0; 4]);
@@ -349,9 +349,9 @@ fn scroll_blit_validation_rejects_empty_zero_shift_oob_and_overflow() {
     assert!(!ScrollBlit { width: 385, ..ok }.is_valid_for(size));
     assert!(!ScrollBlit { src_y: 65, ..ok }.is_valid_for(size));
     assert!(!ScrollBlit { src_y: u32::MAX, height: 2, ..ok }.is_valid_for(size));
-    assert_eq!(blit_for(Some(([0, 16, 384, 304], 0)), size), None);
-    assert_eq!(blit_for(Some(([0, 16, 384, 304], 32)), size), None);
-    assert_eq!(blit_for(Some(([0, 16, 400, 304], -16)), size), None);
+    assert_eq!(blit_for(Some(([0, 16, 384, 304], (0, 0))), size), None);
+    assert_eq!(blit_for(Some(([0, 16, 384, 304], (0, 32))), size), None);
+    assert_eq!(blit_for(Some(([0, 16, 400, 304], (0, -16))), size), None);
 }
 
 #[test]
@@ -451,20 +451,33 @@ fn sticky_header_and_floating_overlay_scroll_plan_parity() {
 }
 
 #[test]
-fn backdrop_blur_overlapping_scroll_falls_back_cleanly_while_disjoint_blur_keeps_blit() {
+fn backdrop_blur_overlapping_scroll_preserves_blit_and_matches_full_repaint() {
     let size = (384u32, 320u32);
     let stride = size.0 as usize * 4;
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());
 
-    // 1. Overlapping BackdropBlur in the middle of the scroll viewport -> must fall back to
-    // normal dirty rects (blit == None) both while present and on the transition frame after removal.
+    // 1. Overlapping BackdropBlur in the middle of the scroll viewport: `shift_dirty` marks every
+    // current blur region dirty (`bins.quiet` + `propagate_blur_damage`) and `!movable(BackdropBlur)`
+    // marks any tile whose shifted source overlapped the prior blur dirty (`!s.clean`), so
+    // `ScrollBlit` + dirty `uploads` stays pixel-exact across small steps (|dy| < reach), large
+    // steps (|dy| > reach), removal, and reappearance.
     let clip_full = [0.0, 32.0, 384.0, 320.0];
     let mut painter = CpuPainter::new(2);
     let mut cpu_buf = vec![0u8; stride * size.1 as usize];
     let mut blit_surface = vec![0u8; stride * size.1 as usize];
     let mut present_surface = vec![0u8; stride * size.1 as usize];
 
-    for (idx, (sy, has_blur)) in [(180.0f32, true), (196.0, true), (212.0, false), (228.0, false)].into_iter().enumerate() {
+    for (idx, (sy, has_blur)) in [
+        (180.0f32, true),
+        (196.0, true),  // small -16px scroll with overlapping blur
+        (244.0, true),  // large -48px scroll (> blur reach=20) shifting old blur outside quiet region
+        (260.0, false), // blur removal transition frame
+        (276.0, false), // steady scroll without blur
+        (292.0, true),  // blur reappearance transition frame
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut insts = parity_list_scene(size, clip_full, sy);
         if has_blur {
             insts.push(blur_inst([112.0, 120.0, 160.0, 80.0], 6.0, 0.9));
@@ -474,13 +487,20 @@ fn backdrop_blur_overlapping_scroll_falls_back_cleanly_while_disjoint_blur_keeps
             .paint(&Scene::new(&insts, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
             .expect("blur scroll paint");
         let plan = painter.upload_plan_for(&p, size, stride);
-        if idx <= 2 {
-            assert!(plan.blit.is_none(), "frame {idx} (has_blur={has_blur}) must fall back without scroll blit");
+        if idx == 0 {
+            assert!(plan.blit.is_none(), "initial frame must not emit scroll blit");
             assert_eq!(plan.uploads, plan.present_rects);
         } else {
-            assert!(plan.blit.is_some(), "frame {idx} after blur cleared should resume scroll blit");
+            assert!(plan.blit.is_some(), "frame {idx} (has_blur={has_blur}) should preserve scroll blit");
         }
-        apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        let uploaded = apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        if idx > 0 {
+            assert!(
+                uploaded < area_of(plan.present_rects),
+                "frame {idx}: scroll blit should upload fewer pixels ({uploaded}) than full present footprint ({})",
+                area_of(plan.present_rects),
+            );
+        }
         apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan.present_rects);
         let expected = reference_frame(&insts, size, stride);
         assert_eq!(cpu_buf, expected, "overlap blur frame {idx}: cpu_buf mismatch");
@@ -787,7 +807,7 @@ fn scroll_scratch_reuses_buffers_shrinks_with_hysteresis_and_releases_on_rest() 
     let burst_prev = Prev {
         bins: Bins::of(&Scene::new(&burst_old, &atlas, &images, size, [0.0; 4])),
         instances: burst_old,
-        image_hashes: Vec::new(),
+        image_hashes: Vec::new(), atlas_resets: 0,
     };
     let burst_new = build(240, -16.0);
     let burst_scene = Scene::new(&burst_new, &atlas, &images, size, [0.0; 4]);
@@ -799,7 +819,7 @@ fn scroll_scratch_reuses_buffers_shrinks_with_hysteresis_and_releases_on_rest() 
     let got_burst =
         plan(&burst_prev, &burst_scene, &burst_bins, &stamps, &Spawn(1), &mut scratch)
             .expect("reused burst scroll shift");
-    assert_eq!((got_burst.rect, got_burst.dy), (expected_burst.rect, expected_burst.dy));
+    assert_eq!((got_burst.rect, got_burst.dx, got_burst.dy), (expected_burst.rect, expected_burst.dx, expected_burst.dy));
     assert_eq!(got_burst.clean, expected_burst.clean);
     let burst_caps = scratch.capacities();
     assert!(burst_caps.0 >= 240);
@@ -814,7 +834,7 @@ fn scroll_scratch_reuses_buffers_shrinks_with_hysteresis_and_releases_on_rest() 
     let small_prev = Prev {
         bins: Bins::of(&Scene::new(&small_old, &atlas, &images, size, [0.0; 4])),
         instances: small_old,
-        image_hashes: Vec::new(),
+        image_hashes: Vec::new(), atlas_resets: 0,
     };
     let small_new = build(24, -16.0);
     let small_scene = Scene::new(&small_new, &atlas, &images, size, [0.0; 4]);
@@ -827,7 +847,7 @@ fn scroll_scratch_reuses_buffers_shrinks_with_hysteresis_and_releases_on_rest() 
                 .expect("fresh small scroll");
         let got = plan(&small_prev, &small_scene, &small_bins, &stamps, &Spawn(1), &mut scratch)
             .expect("reused small scroll");
-        assert_eq!((got.rect, got.dy), (expected.rect, expected.dy));
+        assert_eq!((got.rect, got.dx, got.dy), (expected.rect, expected.dx, expected.dy));
         assert_eq!(got.clean, expected.clean);
     }
     assert_eq!(scratch.capacities(), caps_before, "steady scrolls must not grow scratch capacity");

@@ -14,7 +14,7 @@ extern "C" {
     fn sync_click_through(handle: &JsValue, capture: bool, rects: &[f32]);
     #[wasm_bindgen(js_name = syncRuneFocus)]
     fn sync_rune_focus(handle: &JsValue, focused: bool);
-    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool);
+    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool, enter_key_hint: &str);
     #[wasm_bindgen(js_name = syncCopy)]
     pub(super) fn sync_copy(handle: &JsValue, text: &str);
     #[wasm_bindgen(js_name = syncA11y)]
@@ -47,14 +47,18 @@ extern "C" {
     pub(super) fn sync_keep_awake(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncWheel)]
     pub(super) fn sync_wheel(handle: &JsValue, used: bool);
+    #[wasm_bindgen(js_name = takeWheelMeta)]
+    fn take_wheel_meta(handle: &JsValue, expected_dx: f64, expected_dy: f64, out: &mut [f64]) -> bool;
     #[wasm_bindgen(js_name = syncGesture)]
     fn sync_gesture(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = syncKey)]
     pub(super) fn sync_key(handle: &JsValue, used: bool);
+    #[wasm_bindgen(js_name = syncTabExit)]
+    pub(super) fn sync_tab_exit(handle: &JsValue);
     #[wasm_bindgen(js_name = syncCaret)]
     pub(super) fn sync_caret(handle: &JsValue, x: f32, y: f32, w: f32, h: f32);
     #[wasm_bindgen(js_name = syncVisualViewport)]
-    fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32);
+    fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32, app_handles_keyboard: bool);
     #[wasm_bindgen(js_name = cancelIme)]
     pub(super) fn cancel_ime(handle: &JsValue);
     #[wasm_bindgen(js_name = syncFamilies)]
@@ -108,8 +112,8 @@ pub(super) struct Bridge {
     scroll_x: Vec<(String, f32, bool)>,
     /// The IME area the page's text field was last put at.
     pub(super) caret: Option<[f32; 4]>,
-    /// Latest unzoomed visual viewport band `[top, bottom, layout_h]`, last synced value, and keyboard tracker.
-    visual_viewport: Option<[f32; 3]>, visual_viewport_sent: Option<[f32; 3]>,
+    /// Latest resolved visual viewport sample, last synced unzoomed bridge band, and keyboard tracker.
+    visual_viewport: Option<web_math::viewport_keyboard::WebVisualViewport>, visual_viewport_sent: Option<[f32; 3]>, app_handles_keyboard_sent: bool,
     embedded_viewport: bool, viewport_kb: web_math::viewport_keyboard::WebViewportKeyboard,
     /// `Tx::announce`'s calls the page's live regions have said.
     announced: u32,
@@ -123,6 +127,19 @@ pub(super) struct Bridge {
     pub(super) click_through: web_math::click_through::ClickThroughSync,
 }
 
+/// Consumes the raw browser `WheelEvent` metadata queued in `bridge.js` whose logical
+/// `(-deltaX, -deltaY)` matches `(expected_dx, expected_dy)`.
+pub(super) fn take_web_wheel_meta(
+    handle: &JsValue,
+    expected_dx: f64,
+    expected_dy: f64,
+) -> Option<crate::input::host_events::WebWheelMeta> {
+    let mut buf = [f64::NAN; 5];
+    take_wheel_meta(handle, expected_dx, expected_dy, &mut buf)
+        .then(|| crate::input::host_events::decode_web_wheel_meta(&buf))
+        .flatten()
+}
+
 /// Reads the pasted image bytes from the page's clipboard bridge.
 pub(super) fn pasted_image_promise(handle: &JsValue) -> js_sys::Promise {
     pasted_image(handle, crate::clipboard::MAX_IMAGE_BYTES as u32)
@@ -134,12 +151,14 @@ impl Bridge {
         mode: Mode<'_>) -> Self {
         let Mode { embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus } = mode;
         let callback = Closure::new(move |event: String| {
+            if super::panic_hook::is_panicked() { return; }
             let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
             if let Ok(mut event) = serde_json::from_str(&event) {
                 // A DOM event fired synchronously by page JavaScript Rune called mid-frame (a
                 // same-tab router tearing the route down) is dropped rather than re-entering.
                 let Ok(mut running) = running.try_borrow_mut() else { return };
+                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
                 if let Some(r) = &mut *running && r.input_event(&mut event, &window) { window.request_redraw(); }
             }
         });
@@ -151,7 +170,7 @@ impl Bridge {
         let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
-            visual_viewport: None, visual_viewport_sent: None, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
+            visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty) }
     }
@@ -167,7 +186,7 @@ impl Bridge {
     pub(super) fn sync_mirror(&self) {
         let m = &self.mirror;
         let (pk, ps, pa, pt) = m.peer.as_ref().map_or(("", false, "", ""), |p| (p.key.as_str(), p.secure, p.autofill, p.html_type));
-        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime);
+        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime, m.enter_key_hint.map_or("", crate::EnterKeyHint::as_html));
     }
     pub(super) fn sync_rune_focus_state(&mut self, focused: bool) {
         if self.preserve_host_focus && self.rune_focused != focused { self.rune_focused = focused; sync_rune_focus(&self.handle, focused); }
@@ -234,10 +253,15 @@ impl Running {
         }
         let autoscroll = rt.autoscroll_active();
         if self.input.autoscroll != autoscroll { self.input.autoscroll = autoscroll; sync_autoscroll(&self.input.handle, autoscroll); }
-        if self.input.visual_viewport != self.input.visual_viewport_sent {
-            self.input.visual_viewport_sent = self.input.visual_viewport;
-            let [top, bottom, layout_h] = self.input.visual_viewport.unwrap_or([0.0; 3]);
-            sync_visual_viewport(&self.input.handle, top, bottom, layout_h);
+        let bridge_band = self.input.visual_viewport.filter(|v| !v.zoomed).map(|v| v.band);
+        let app_handles_keyboard = rt.keyboard_inset_read();
+        if bridge_band != self.input.visual_viewport_sent
+            || self.input.app_handles_keyboard_sent != app_handles_keyboard
+        {
+            self.input.visual_viewport_sent = bridge_band;
+            self.input.app_handles_keyboard_sent = app_handles_keyboard;
+            let [top, bottom, layout_h] = bridge_band.unwrap_or([0.0; 3]);
+            sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard);
         }
         let (sans, mono) = rt.font_families();
         if !self.input.document && (self.input.families.0 != sans || self.input.families.1 != mono) {
@@ -278,7 +302,9 @@ impl Running {
             }
             self.input.scroll_x = next;
         }
-        if focus { activate(&self.input.handle); }
+        if focus && !matches!(self.app.rt().native_view_focus_owner(), crate::native_view::focus::KeyboardOwner::Hosted { .. }) {
+            activate(&self.input.handle);
+        }
         self.sync_pointer_lock();
     }
 

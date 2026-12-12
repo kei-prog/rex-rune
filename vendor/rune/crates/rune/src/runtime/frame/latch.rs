@@ -18,7 +18,12 @@ impl RuntimeCore {
     /// stall timer right before the app callback runs.
     pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
         // Its wakes count from now (`schedule_pending_wakes`), so its clock reads now too.
-        let one = Tx { clock: self.now_clock(), ..self.transaction(app) };
+        let now = self.now_clock();
+        let one = Tx {
+            clock: now,
+            wall_time_ns: Some(self.frame.wall_now_ns(now)),
+            ..self.transaction(app)
+        };
         (one, crate::tooling::perf_warn::Stall::start())
     }
 
@@ -153,6 +158,9 @@ impl RuntimeCore {
             self.kbd.access_keys.clear_saved_focus();
         }
         let had_explicit = tx.blur || tx.cold().is_some_and(|cold| cold.focus_to.is_some());
+        if had_explicit || matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
+            self.kbd.pending_virtual_focus = None;
+        }
         if std::mem::take(&mut tx.blur) {
             if self.kbd.focus.path().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
@@ -165,12 +173,12 @@ impl RuntimeCore {
             self.kbd.focus.step(focus_machine::FocusEvent::Dropped);
             self.kbd.focus.step(focus_machine::FocusEvent::Settled);
         }
-        if let Some((key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
-            self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(key, ring, ask));
+        if let Some((scope, key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
+            self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(scope, key, ring, ask));
             self.commit.dirty = true;
         } else if !had_explicit && matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
             if let Some(saved) = self.kbd.access_keys.take_saved_focus() {
-                self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(saved, true, crate::el::FocusAsk::Return));
+                self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(None, saved, true, crate::el::FocusAsk::Return));
                 self.commit.dirty = true;
             } else if self.kbd.focus.path().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
@@ -192,9 +200,11 @@ impl RuntimeCore {
             if self.memory_clipboard().is_some() {
                 crate::clipboard::flush_memory(self);
             }
+            self.sync_live_page_url();
             return;
         }
         self.latch_after_picks_cold(app, tx);
+        self.sync_live_page_url();
     }
 
     #[cold]
@@ -230,6 +240,8 @@ impl RuntimeCore {
         }
         let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
         if !open_urls.is_empty() { self.open_urls(open_urls); }
+        let history_urls = tx.take_cold(|cold| &mut cold.history_urls);
+        if !history_urls.is_empty() { self.apply_history_urls(history_urls); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
         if !open_paths.is_empty() { self.open_paths(open_paths); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
@@ -381,6 +393,8 @@ impl RuntimeCore {
         if let Some(map) = tx.take_cold(|cold| &mut cold.script_fallbacks) { self.set_script_fallback_map(map); }
         let script_updates = tx.take_cold(|cold| &mut cold.script_fallback_updates);
         for (tag, fam) in script_updates { self.set_script_fallback(tag, fam.as_deref()); }
+        let family_feature_updates = tx.take_cold(|cold| &mut cold.family_feature_updates);
+        for (family, feats) in family_feature_updates { self.set_family_feature_list(&family, feats); }
         if let Some(srgb) = tx.take_cold(|cold| &mut cold.srgb_blend) { self.set_srgb_blend(srgb); }
         if let Some(depth) = tx.take_cold(|cold| &mut cold.wide_color_depth) { self.set_wide_color_depth(depth); }
         if let Some(paused) = tx.take_cold(|cold| &mut cold.animated_images_paused) { self.set_animated_images_paused(paused); }
@@ -414,6 +428,15 @@ impl RuntimeCore {
 
         if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
         if let Some(edited) = tx.take_cold(|cold| &mut cold.document_edited) { self.host.document_edited.set(edited); }
+        if let Some(confirm) = tx.take_cold(|cold| &mut cold.confirm_leave) { self.host.confirm_leave.set(confirm); }
+        if let Some(chrome) = tx.take_cold(|cold| &mut cold.system_chrome) {
+            if self.host.system_chrome == crate::runtime::window_requests::Latched::Unset && chrome == crate::SystemChrome::default() {
+                self.host.system_chrome.seed(chrome);
+            } else {
+                self.host.system_chrome.set(chrome);
+            }
+            self.host.system_chrome_cell.set(self.system_chrome());
+        }
         let announcements = tx.take_cold(|cold| &mut cold.announcements);
         if !announcements.is_empty() {
             let a11y_active = self.host.a11y().is_some();
@@ -451,6 +474,16 @@ impl RuntimeCore {
 
     pub fn tracing(&self) -> bool { self.frame.tracing_channels() || self.scene.tracing() }
 
+    /// Attaches or replaces the scene's motion-lint trace writer.
+    pub fn set_trace(&mut self, trace: Option<rune_motion::MotionTrace>) {
+        self.scene.set_trace(trace);
+    }
+
+    /// Detaches and returns the scene's motion-lint trace writer, if any.
+    pub fn take_trace(&mut self) -> Option<rune_motion::MotionTrace> {
+        self.scene.take_trace()
+    }
+
     /// Refreshes the focus snapshot fields on `tx` together so [`Tx::focused`],
     /// [`Tx::focused_path`], [`Tx::text_focused`], and [`Tx::focus_within`] stay consistent.
     pub(in crate::runtime) fn refresh_tx_focus(&self, tx: &mut Tx) {
@@ -467,7 +500,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
         let (selection, virtual_selection) = self.selection_state_snapshot(app);
         let mut tx = Tx { system_dark: Some(self.env.system_dark), mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, key_platform: Some(self.kbd.key_platform), selection,
-            input_time: crate::input::time::current(), clock: self.polled_at(), t: self.t, scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
+            input_time: crate::input::time::current(), clock: self.polled_at(), wall_time_ns: Some(self.frame.wall_now_ns(self.polled_at())), t: self.t, scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
             hover: self.hover_snapshot(),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
         self.refresh_tx_focus(&mut tx);

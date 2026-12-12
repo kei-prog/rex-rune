@@ -1,4 +1,4 @@
-//! HTML `inputmode` and `autocomplete` hints, captured model flags, line geometry, and [`InputSpec`].
+//! HTML `inputmode`, `enterkeyhint`, and `autocomplete` hints, captured model flags, line geometry, and [`InputSpec`].
 
 use super::*;
 
@@ -112,6 +112,37 @@ html_token_enum! {
         StreetAddress => "street-address",
         /// Postal or ZIP code (`autocomplete="postal-code"`).
         PostalCode => "postal-code",
+    }
+
+    /// Action label hint for the virtual keyboard's Enter / Return key ([`El::enter_key_hint`]),
+    /// following HTML's `enterkeyhint` attribute.
+    ///
+    /// Defaults to `None`. On the web, [`InputMode::Search`] implies `enterkeyhint="search"` when
+    /// no explicit hint is set, while an explicit `enter_key_hint` overrides it (on both plain and
+    /// [`secure`](El::secure) fields).
+    ///
+    /// ```
+    /// # use rune::{EnterKeyHint, TextEdit, TextStyle, text_input};
+    /// # let edit = TextEdit::default();
+    /// let composer = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .enter_key_hint(EnterKeyHint::Send);
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum EnterKeyHint ("The corresponding HTML `enterkeyhint` attribute value.") {
+        /// Inserts a new line (`enterkeyhint="enter"`).
+        Enter => "enter",
+        /// Finishes editing and closes the virtual keyboard (`enterkeyhint="done"`).
+        Done => "done",
+        /// Navigates to the entered target or URL (`enterkeyhint="go"`).
+        Go => "go",
+        /// Moves focus to the next field (`enterkeyhint="next"`).
+        Next => "next",
+        /// Moves focus to the previous field (`enterkeyhint="previous"`).
+        Previous => "previous",
+        /// Submits a search query (`enterkeyhint="search"`).
+        Search => "search",
+        /// Delivers the text to its target, such as a chat message (`enterkeyhint="send"`).
+        Send => "send",
     }
 }
 
@@ -287,6 +318,9 @@ pub struct InputSpec {
     pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::text_decoration`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_lines: Vec<crate::text::TextDecoration>,
+    /// [`El::text_highlight`] ranges and collapsed caret markers over `edit.text`, shifted across
+    /// concealed ranges and active IME preedit.
+    pub(crate) highlights: Vec<crate::text::TextHighlight>,
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
     /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.
@@ -295,6 +329,8 @@ pub struct InputSpec {
     pub(crate) line_layouts: Vec<crate::text::LineLayout>,
     /// [`El::no_wrap_range`] / [`El::no_wrap_ranges`] ranges over `edit.text`, mapped onto the drawn text.
     pub(crate) no_wrap_ranges: Vec<(u32, u32)>,
+    /// [`El::span_family`] / [`El::span_style`] overrides over `edit.text`, mapped onto the drawn text.
+    pub(crate) span_styles: Vec<crate::text::SpanStyle>,
     pub(crate) rich_style: crate::edit::RichStyle,
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,
@@ -325,6 +361,8 @@ pub struct InputSpec {
     pub(crate) reveal_caret_on_focus: bool,
     /// [`El::select_all_on_focus`]: select all text on keyboard, autofocus, or programmatic focus.
     pub(crate) select_all_on_focus: bool,
+    /// [`El::drag_selection`]: dragging a non-empty selection moves/copies text or starts an OS text drag.
+    pub(crate) drag_selection: bool,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
@@ -333,13 +371,34 @@ pub struct InputSpec {
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
     pub(crate) input_mode: InputMode,
+    /// [`El::enter_key_hint`]: virtual keyboard Enter/Return key action hint (HTML `enterkeyhint`).
+    pub(crate) enter_key_hint: Option<EnterKeyHint>,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
     pub(crate) autofill: Option<Autofill>,
+    /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
+    /// [`El::text_replacement`]: explicit text-substitution settings (`None` leaves the model's
+    /// own `TextEdit::substitutions` untouched, off by default).
+    pub(crate) substitutions_override: Option<crate::edit::TextSubstitutions>,
+    /// Optional per-field text replacement entries applied ahead of system text replacements.
+    pub(crate) text_replacements: Option<std::sync::Arc<[crate::edit::TextReplacement]>>,
     /// [`El::text_geometry`]: where the app draws the field's characters.
     pub(crate) geometry: Option<std::sync::Arc<[TextGeometryLine]>>,
 }
 
 impl InputSpec {
+    /// Effective text-substitution flags after enforcing automatic suppression on secure/password
+    /// fields and non-prose input modes (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
+    #[inline]
+    pub(crate) fn effective_substitutions(
+        &self,
+        model: crate::edit::TextSubstitutions,
+    ) -> crate::edit::TextSubstitutions {
+        if self.edit.is_secure() || !matches!(self.input_mode, InputMode::Text | InputMode::Search) {
+            return crate::edit::TextSubstitutions::NONE;
+        }
+        self.substitutions_override.unwrap_or(model)
+    }
+
     #[inline]
     pub(crate) fn has_pixel_closures(&self) -> bool {
         self.pill_image.is_some() || self.pill_inline_image.is_some()

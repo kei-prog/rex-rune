@@ -11,6 +11,9 @@ use crate::El;
 mod builders;
 mod erased;
 mod estimates;
+mod sections;
+
+pub use sections::{GridSection, GridSectionItem};
 
 type RowHeightFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> Option<f32>;
 
@@ -83,6 +86,43 @@ impl RowSetPos {
 impl std::fmt::Debug for RowSetPos {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RowSetPos(..)")
+    }
+}
+
+type RowLabelFn = dyn for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>;
+
+/// Callback from [`El::virtual_row_labels`](crate::El::virtual_row_labels), supplying a
+/// searchable label per item index from window state for type-select across unmounted rows.
+#[derive(Clone)]
+pub(crate) struct RowLabels(pub(crate) Rc<RowLabelFn>);
+
+impl RowLabels {
+    pub(crate) fn new<S: 'static>(
+        f: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+    ) -> Self {
+        Self(Rc::new(key_fn(move |s, i| f(state::<S>(s), i))))
+    }
+
+    pub(crate) fn new_erased(
+        f: impl for<'a> Fn(crate::states::StateRef<'a>, usize) -> Cow<'a, str> + 'static,
+    ) -> Self {
+        Self(Rc::new(key_fn(move |s, i| f(crate::states::StateRef::new(s), i))))
+    }
+
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline]
+    pub(crate) fn get<'a>(&self, state: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str> {
+        (self.0)(state, index)
+    }
+}
+
+impl std::fmt::Debug for RowLabels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowLabels(..)")
     }
 }
 
@@ -310,6 +350,22 @@ pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el
 /// / `stuck_reveal` on the row), and when `pinned_out_of_window` is `Some((top, pad_left, pad_right))`,
 /// places it out of flow at its exact logical `top` inside the virtual list so `v.range` layout,
 /// `v.before` padding and flex gaps remain unchanged.
+/// Prepares an in-flow full-width row inside a 2D [`El::virtual_grid`] (from
+/// [`El::virtual_grid_full_rows`] or [`El::virtual_grid_sections`]): spans all explicit grid
+/// columns (`grid-column: 1 / -1`) with `grid-row: auto` so any preceding partial tile row ends
+/// cleanly and the following tile begins a new row. When `full_row_width > 0.0` (container inner
+/// width exceeds the fixed column tracks), expands auto/`w_full` rows to span the full container
+/// inner width.
+pub(crate) fn prepare_grid_full_row(row: &mut El, full_row_width: f32) {
+    row.style.set_grid_column_full();
+    if full_row_width > 0.0 {
+        let w = row.style.size().width;
+        if w == taffy::style::Dimension::auto() || w == taffy::style::Dimension::percent(1.0) {
+            row.style.set_width(taffy::style::Dimension::length(full_row_width));
+        }
+    }
+}
+
 pub(crate) fn prepare_sticky_row(row: &mut El, pinned_out_of_window: Option<(f32, f32, f32)>) {
     let sticky = row.cold_mut().sticky.get_or_insert_with(Default::default);
     sticky.ensure_top();

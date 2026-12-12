@@ -24,6 +24,7 @@ pub mod embed;
 pub(crate) mod embed_frame;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod gl_links;
+pub(crate) mod hour_cycle;
 pub(crate) mod idle_inhibit;
 pub(crate) mod ime;
 #[cfg(target_os = "ios")]
@@ -37,8 +38,14 @@ pub(crate) mod layer_shell;
 pub(crate) mod layer_shell_machine;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod linux_color_scheme;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod memory_pressure;
+pub(crate) mod network;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/attention.rs"]
+pub(crate) mod macos_attention;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/background.rs"]
 pub(crate) mod macos_background;
@@ -74,6 +81,8 @@ pub(crate) mod text_scale;
 pub(crate) mod wayland;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
+#[path = "platform/web_math/history.rs"]
+pub(crate) mod web_history;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod web_math;
 #[cfg(target_os = "windows")]
@@ -94,6 +103,9 @@ pub(crate) mod win32_direct_manipulation;
 #[path = "platform/win32/drop_target/session.rs"]
 pub(crate) mod win32_drop_target_session;
 #[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/input_pane.rs"]
+pub(crate) mod win32_input_pane;
+#[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/layered.rs"]
 pub(crate) mod win32_layered;
 #[cfg(all(test, not(target_os = "windows")))]
@@ -113,3 +125,16 @@ pub(crate) mod win32_popup {
 pub(crate) mod win32_winrt;
 #[cfg(any(test, x11))]
 pub(crate) mod x11;
+
+/// Promotes the launching process and main thread onto high-performance scheduling
+/// (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE` on macOS) as early as line 1
+/// of `main()`, before storage, logging, or `EventLoop::build()` runs.
+///
+/// Safe to call multiple times (idempotent) and a no-op on non-macOS targets, bare executables,
+/// non-graphic sessions, or off the main thread. When the event loop starts, inactive launches
+/// (`open -g`, `open -j`, `App::open_inactive()`, or `App::accessory()`) automatically restore
+/// the prior task role and main-thread QoS after launch settles.
+pub fn promote_launch_qos() {
+    #[cfg(target_os = "macos")]
+    macos::launch::promote_launch_qos();
+}

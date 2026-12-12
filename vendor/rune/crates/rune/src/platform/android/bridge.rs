@@ -253,19 +253,30 @@ fn jni_bool(value: bool) -> jni_sys::jboolean {
     if value { JNI_TRUE } else { JNI_FALSE }
 }
 
-unsafe fn call_void_a(env: *mut JNIEnv, obj: jobject, method: jmethodID, args: *const jvalue) {
+unsafe fn call_void_a(
+    env: *mut JNIEnv,
+    obj: jobject,
+    method: jmethodID,
+    args: *const jvalue,
+) -> bool {
+    if env.is_null() || obj.is_null() || method.is_null() {
+        return false;
+    }
     // SAFETY: caller guarantees `env`, `obj`, `method`, and `args` match the Java method signature.
     unsafe {
-        if let Some(call) = (**env).CallVoidMethodA {
-            call(env, obj, method, args);
-            jni_clear_exception(env);
-        }
+        let Some(call) = (**env).CallVoidMethodA else {
+            return false;
+        };
+        call(env, obj, method, args);
+        !jni_clear_exception(env)
     }
 }
 
 pub(super) unsafe fn call_void_0(env: *mut JNIEnv, obj: jobject, method: jmethodID) {
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `()V` method.
-    unsafe { call_void_a(env, obj, method, ptr::null()) };
+    unsafe {
+        call_void_a(env, obj, method, ptr::null());
+    }
 }
 
 pub(super) unsafe fn call_float_0(env: *mut JNIEnv, obj: jobject, method: jmethodID) -> Option<f32> {
@@ -280,19 +291,45 @@ pub(super) unsafe fn call_float_0(env: *mut JNIEnv, obj: jobject, method: jmetho
 pub(super) unsafe fn call_void_long(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: jlong) {
     let arg = jvalue { j: value };
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(J)V` method.
+    unsafe {
+        call_void_a(env, obj, method, &arg);
+    }
+}
+
+pub(super) unsafe fn call_void_int(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: jint) {
+    let arg = jvalue { i: value };
+    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(I)V` method.
     unsafe { call_void_a(env, obj, method, &arg) };
 }
 
 pub(super) unsafe fn call_void_bool(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: bool) {
     let arg = jvalue { z: jni_bool(value) };
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(Z)V` method.
-    unsafe { call_void_a(env, obj, method, &arg) };
+    unsafe {
+        call_void_a(env, obj, method, &arg);
+    }
+}
+
+/// Invokes `RuneView.setExcludeFromCapture(boolean)` and returns `true` only when the JNI call
+/// succeeded without a missing handle/method or a thrown Java exception (clearing any pending
+/// exception before returning `false`).
+pub(super) unsafe fn set_exclude_from_capture(
+    env: *mut JNIEnv,
+    obj: jobject,
+    method: jmethodID,
+    exclude: bool,
+) -> bool {
+    let arg = jvalue { z: jni_bool(exclude) };
+    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for `setExcludeFromCapture(Z)V`.
+    unsafe { call_void_a(env, obj, method, &arg) }
 }
 
 pub(super) unsafe fn call_void_4_ints(env: *mut JNIEnv, obj: jobject, method: jmethodID, a: jint, b: jint, c: jint, d: jint) {
     let args = [jvalue { i: a }, jvalue { i: b }, jvalue { i: c }, jvalue { i: d }];
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(IIII)V` method.
-    unsafe { call_void_a(env, obj, method, args.as_ptr()) };
+    unsafe {
+        call_void_a(env, obj, method, args.as_ptr());
+    }
 }
 
 unsafe fn jni_delete_local_ref(env: *mut JNIEnv, obj: jobject) {
@@ -408,7 +445,7 @@ pub(super) unsafe fn to_jint_array(env: *mut JNIEnv, values: &[jint]) -> Option<
     }
 }
 
-unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<LocalRef> {
+pub(super) unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<LocalRef> {
     let len = jsize::try_from(bytes.len()).ok()?;
     // SAFETY: `env` is valid; `SetByteArrayRegion` copies `len` bytes when non-empty.
     unsafe {
@@ -427,18 +464,29 @@ unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<LocalRef> {
     }
 }
 
-/// Decodes a Java `byte[]` into its bytes, or `None` when the array is null or unreadable.
-unsafe fn from_jbyte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>> {
+/// Decodes a Java `byte[]` into its bytes, returning `None` when the array is null, unreadable,
+/// or larger than `max_bytes` (checked before allocation).
+pub(super) unsafe fn from_jbyte_array_bounded(
+    env: *mut JNIEnv,
+    arr: jbyteArray,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     if arr.is_null() {
         return None;
     }
     // SAFETY: `env` and `arr` are valid JNI handles; `GetByteArrayRegion` writes `len` bytes.
     unsafe {
         let len = (**env).GetArrayLength?(env, arr);
+        if jni_clear_exception(env) {
+            return None;
+        }
         if len <= 0 {
             return Some(Vec::new());
         }
         let len_usize = usize::try_from(len).ok()?;
+        if len_usize > max_bytes {
+            return None;
+        }
         let mut buf = vec![0u8; len_usize];
         let get_region = (**env).GetByteArrayRegion?;
         get_region(env, arr, 0, len, buf.as_mut_ptr().cast::<jbyte>());
@@ -447,6 +495,12 @@ unsafe fn from_jbyte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>>
         }
         Some(buf)
     }
+}
+
+/// Decodes a Java `byte[]` into its bytes, or `None` when the array is null or unreadable.
+unsafe fn from_jbyte_array(env: *mut JNIEnv, arr: jbyteArray) -> Option<Vec<u8>> {
+    // SAFETY: caller upholds `from_jbyte_array_bounded` invariants on `env` and `arr`.
+    unsafe { from_jbyte_array_bounded(env, arr, usize::MAX) }
 }
 
 unsafe extern "system" fn native_on_revision_changed(

@@ -344,6 +344,7 @@ impl El {
             && inp.line_widgets.is_empty()
             && inp.line_layouts.is_empty()
             && inp.no_wrap_ranges.is_empty()
+            && inp.span_styles.is_empty()
         {
             // A plain field lays out and draws exactly as before rich editing existed.
             t.spans.clear();
@@ -359,9 +360,14 @@ impl El {
                 t.cold.no_wrap_ranges.clear();
                 t.clear_shape();
             }
+            if t.cold.get().is_some_and(|c| !c.span_styles.is_empty()) {
+                t.cold.span_styles.clear();
+                t.clear_shape();
+            }
             t.cold.blocks.clear();
             t.cold.soft_breaks.clear();
             t.cold.pills.clear();
+            self.sync_input_highlights();
             return;
         }
         let (mut base_spans, mut strikes, rich_links, blocks) =
@@ -374,7 +380,8 @@ impl El {
                 || !inp.decoration_overlines.is_empty()
                 || !inp.decoration_lines.is_empty()
                 || !inp.line_fills.is_empty()
-                || !inp.no_wrap_ranges.is_empty());
+                || !inp.no_wrap_ranges.is_empty()
+                || !inp.span_styles.is_empty());
         let needs_widget_map = !inp.line_widgets.is_empty()
             && !inp.edit.is_secure()
             && !inp.single_line
@@ -386,6 +393,7 @@ impl El {
         let mut text_decorations = Vec::new();
         let mut line_fills = Vec::new();
         let mut no_wrap_ranges = Vec::new();
+        let mut span_styles = Vec::new();
         if has_mapped_ranges && let Some(map) = dmap.as_deref() {
             for d in &inp.decorations {
                 inp.edit.for_each_display_range_in(
@@ -464,6 +472,17 @@ impl El {
                     no_wrap_ranges.push((ds, de));
                 });
             }
+            span_styles.reserve(inp.span_styles.len());
+            for s in &inp.span_styles {
+                inp.edit.for_each_display_range_in(
+                    map,
+                    s.start() as usize,
+                    s.end() as usize,
+                    |ds, de| {
+                        span_styles.push(s.with_range(ds, de));
+                    },
+                );
+            }
         }
         let pill_fg = t.cold.pill_colors.and_then(|(_, fg)| fg);
         base_spans.extend(t.cold.pills.iter().filter(|p| p.bare.is_none()).filter_map(|p| {
@@ -511,9 +530,50 @@ impl El {
             t.cold.no_wrap_ranges = no_wrap_ranges;
             t.clear_shape();
         }
+        if t.cold.span_styles != span_styles {
+            t.cold.span_styles = span_styles;
+            t.clear_shape();
+        }
         t.cold.blocks = blocks;
         t.cold.soft_breaks = inp.edit.display_soft_breaks();
         // Replace links generated from `Mark::Link` while keeping any explicit `.link(...)` calls.
         t.cold.links = rich_links;
+        self.sync_input_highlights();
+    }
+
+    pub(crate) fn sync_input_highlights(&mut self) {
+        let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
+        if inp.highlights.is_empty() || inp.edit.is_masked() {
+            if t.cold.get().is_some_and(|c| !c.highlights.is_empty()) {
+                t.cold.highlights.clear();
+            }
+            return;
+        }
+        if !inp.edit.has_display_transforms() && inp.edit.preedit().is_none() {
+            t.cold.highlights.clone_from(&inp.highlights);
+            return;
+        }
+        let dmap = inp.edit.display_map_cow();
+        let map = dmap.as_ref();
+        let mut highlights = Vec::with_capacity(inp.highlights.len());
+        for h in &inp.highlights {
+            if h.is_caret() {
+                let model_at = inp.edit.text.floor_char_boundary((h.start as usize).min(inp.edit.text.len()));
+                let disp = map.model_to_display(model_at) as u32;
+                // Keep `authored_start..authored_end` via `..h.clone()` so carets inside concealed
+                // or replaced spans preserve their exact authored byte offset on readback.
+                highlights.push(crate::text::TextHighlight { start: disp, end: disp, ..h.clone() });
+            } else {
+                inp.edit.for_each_display_range_in(
+                    map,
+                    h.start as usize,
+                    h.end as usize,
+                    |ds, de| {
+                        highlights.push(crate::text::TextHighlight { start: ds, end: de, ..h.clone() });
+                    },
+                );
+            }
+        }
+        t.cold.highlights = highlights;
     }
 }

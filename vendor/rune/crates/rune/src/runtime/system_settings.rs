@@ -103,6 +103,7 @@ impl window_requests::HostState {
         set_titlebar_inset(f32) => titlebar_inset;
         set_maximized(bool) => maximized;
         set_full_screen(bool) => full_screen;
+        set_has_native_menubar(bool) => has_native_menubar;
         set_window_backdrop(crate::WindowBackdrop) => window_backdrop;
         set_window_backdrop_supported_mask(u8) => window_backdrop_supported;
         set_renderer_kind(crate::RendererKind) => renderer_kind;
@@ -120,6 +121,11 @@ impl window_requests::HostState {
     host_settings! { @set_gen
         set_primary_pointer(cx::PrimaryPointer) => primary_pointer;
         set_render_tier(Option<crate::RenderTier>) => render_tier;
+        set_bold_text(bool) => system_bold_text;
+        set_button_shapes(bool) => system_button_shapes;
+        set_differentiate_without_color(bool) => system_differentiate_without_color;
+        set_invert_colors(bool) => system_invert_colors;
+        set_large_content_viewer_enabled(bool) => large_content_viewer_enabled;
     }
 
     host_settings! { @set_scroll
@@ -141,7 +147,8 @@ impl window_requests::HostState {
         system_caret_blink -> Option<crate::platform::caret_blink::CaretBlinkTiming> => system_caret_blink;
         /// Host system text-size scale factor; `1.0` by default in a headless runtime.
         system_text_scale -> f32 => system_text_scale;
-        keyboard_inset -> f32 => keyboard_inset;
+        /// Whether iOS Large Content Viewer is active (`false` off iOS and in headless runs).
+        large_content_viewer_enabled -> bool => large_content_viewer_enabled;
         system_scroll_bars_state -> crate::platform::scroll_bars::SystemScrollBars => scroll_bars.state;
         system_scroll_bars -> crate::ScrollBars => scroll_bars.state.bars;
         system_scroller_overlay -> bool => scroll_bars.state.scroller_overlay;
@@ -179,7 +186,7 @@ impl window_requests::HostState {
 
     /// Updates OS-derived languages without marking an explicit override, comparing against the
     /// effective list (including the lazy platform cache) so unchanged lists keep the runtime idle.
-    #[cfg(any(test, target_os = "windows"))]
+    #[cfg(any(test, target_os = "windows", target_os = "android"))]
     pub(super) fn set_os_languages(&mut self, languages: Vec<String>) -> bool {
         if self.system_languages_override { return false; }
         let normalized = crate::platform::languages::normalize(languages);
@@ -189,6 +196,46 @@ impl window_requests::HostState {
         };
         if same { return false; }
         self.system_languages = Some(Rc::from(normalized));
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn system_hour_cycle(&self) -> crate::HourCycle {
+        self.system_hour_cycle.unwrap_or_else(crate::platform::hour_cycle::cached)
+    }
+
+    pub(super) fn set_system_hour_cycle(&mut self, cycle: crate::HourCycle) -> bool {
+        self.system_hour_cycle_override = true;
+        if self.system_hour_cycle == Some(cycle) { return false; }
+        self.system_hour_cycle = Some(cycle);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    /// Updates the OS-derived 12/24-hour preference without marking an explicit override,
+    /// comparing against the effective value so unchanged preferences keep the runtime idle.
+    pub(super) fn set_os_hour_cycle(&mut self, cycle: crate::HourCycle) -> bool {
+        if self.system_hour_cycle_override { return false; }
+        let same = match self.system_hour_cycle {
+            Some(prev) => prev == cycle,
+            None => crate::platform::hour_cycle::is_cached()
+                && crate::platform::hour_cycle::cached() == cycle,
+        };
+        self.system_hour_cycle = Some(cycle);
+        if same { return false; }
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    /// Applies a live OS hour-cycle change event (such as browser `languagechange`) without
+    /// marking an explicit override and without trusting a shared platform cache when this
+    /// runtime has not yet recorded its own hour cycle.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn set_os_hour_cycle_event(&mut self, cycle: crate::HourCycle) -> bool {
+        if self.system_hour_cycle_override { return false; }
+        if self.system_hour_cycle == Some(cycle) { return false; }
+        self.system_hour_cycle = Some(cycle);
         self.languages_gen = self.languages_gen.wrapping_add(1);
         true
     }
@@ -207,12 +254,67 @@ impl window_requests::HostState {
         true
     }
 
+    #[inline]
+    pub(crate) fn keyboard_inset(&self) -> f32 { self.keyboard_inset.current() }
+
+    #[inline]
+    pub(crate) fn keyboard_inset_target(&self) -> f32 { self.keyboard_inset.target() }
+
+    #[inline]
+    pub(crate) fn keyboard_inset_animating(&self) -> bool { self.keyboard_inset.is_animating() }
+
     pub(super) fn set_keyboard_inset(&mut self, points: f32) -> bool {
-        let clean = if points.is_finite() { points.max(0.0) } else { 0.0 };
-        if self.keyboard_inset == clean { return false; }
-        self.keyboard_inset = clean;
+        if !self.keyboard_inset.set_immediate(points) { return false; }
         self.languages_gen = self.languages_gen.wrapping_add(1);
         true
+    }
+
+    pub(in crate::runtime) fn animate_keyboard_inset(
+        &mut self,
+        target: f32,
+        duration_secs: f32,
+        curve: crate::KeyboardCurve,
+        reduced_motion: bool,
+    ) -> bool {
+        if !self.keyboard_inset.animate_to(target, duration_secs, curve, reduced_motion) {
+            return false;
+        }
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    pub(in crate::runtime) fn step_keyboard_inset(&mut self, dt_secs: f64, reduced_motion: bool) -> (bool, bool) {
+        let (changed, landed_positive) = self.keyboard_inset.step(dt_secs, reduced_motion);
+        if changed {
+            self.languages_gen = self.languages_gen.wrapping_add(1);
+        }
+        (changed, landed_positive)
+    }
+
+    pub(in crate::runtime) fn update_interactive_keyboard_inset(
+        &mut self,
+        y: f32,
+        time: f64,
+        view_h: f32,
+        zoom: f32,
+    ) -> bool {
+        if !self.keyboard_inset.update_interactive(y, time, view_h, zoom) {
+            return false;
+        }
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    pub(in crate::runtime) fn end_interactive_keyboard_inset(
+        &mut self,
+        cancelled: bool,
+        reduced_motion: bool,
+    ) -> cx::keyboard_inset::InteractiveEndOutcome {
+        let outcome = self.keyboard_inset.end_interactive(cancelled, reduced_motion);
+        if outcome != cx::keyboard_inset::InteractiveEndOutcome::None {
+            self.languages_gen = self.languages_gen.wrapping_add(1);
+        }
+        outcome
     }
 
     #[inline]
@@ -242,6 +344,25 @@ impl window_requests::HostState {
         self.languages_gen = self.languages_gen.wrapping_add(1);
         true
     }
+
+    #[inline]
+    pub(crate) fn current_url(&self) -> Option<&str> { self.current_url.as_deref() }
+
+    pub(in crate::runtime) fn set_current_url(&mut self, url: Option<&str>) -> bool {
+        let clean = url.filter(|u| !u.is_empty());
+        if self.current_url.as_deref() == clean { return false; }
+        self.current_url = clean.map(Rc::from);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    pub(in crate::runtime) fn set_current_url_rc(&mut self, url: Option<Rc<str>>) -> bool {
+        let clean = url.filter(|u| !u.is_empty());
+        if self.current_url.as_deref() == clean.as_deref() { return false; }
+        self.current_url = clean;
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
 }
 
 impl RuntimeCore {
@@ -249,14 +370,23 @@ impl RuntimeCore {
         /// The key of the window hosting this runtime, reported by [`Cx::window_key`] and
         /// [`Tx::window_key`].
         pub fn window_key -> Option<&str>;
+        /// The current browser page URL reported by [`Cx::current_url`], or `None` on native
+        /// unless set via [`Self::set_current_url`].
+        pub fn current_url -> Option<&str>;
         pub(crate) fn system_accent -> crate::SystemAccent;
         /// What [`Cx::system_text_scale`] currently reports (`1.0` by default in a headless runtime).
         pub(crate) fn system_text_scale -> f32;
+        /// What [`Cx::system_hour_cycle`] currently reports.
+        pub(crate) fn system_hour_cycle -> crate::HourCycle;
+        /// What [`Cx::large_content_viewer_enabled`] currently reports (`false` by default).
+        pub(crate) fn large_content_viewer_enabled -> bool;
         /// Current safe-area insets `[top, right, bottom, left]` in logical points: the host override
         /// set via [`Self::set_safe_area`], else browser insets on `wasm32`, else `[0.0; 4]`.
         pub(crate) fn safe_area -> [f32; 4];
         /// Current on-screen software keyboard bottom overlap in logical points (`0.0` when closed).
-        pub(crate) fn keyboard_inset -> f32;
+        pub fn keyboard_inset -> f32;
+        /// Settled target of `keyboard_inset` while a keyboard animation is in flight.
+        pub fn keyboard_inset_target -> f32;
         pub(crate) fn display_features -> &[crate::DisplayFeature];
         pub(crate) fn system_scroll_bars_state -> crate::platform::scroll_bars::SystemScrollBars;
     }
@@ -278,6 +408,14 @@ impl RuntimeCore {
         pub(crate) fn system_contrast -> Option<crate::SystemContrast> => system_contrast;
         /// What [`Cx::system_increased_contrast`] currently reports.
         pub(crate) fn system_increased_contrast -> bool => system_increased_contrast;
+        /// What [`Cx::bold_text`] currently reports.
+        pub(crate) fn bold_text -> bool => system_bold_text;
+        /// What [`Cx::button_shapes`] currently reports.
+        pub(crate) fn button_shapes -> bool => system_button_shapes;
+        /// What [`Cx::differentiate_without_color`] currently reports.
+        pub(crate) fn differentiate_without_color -> bool => system_differentiate_without_color;
+        /// What [`Cx::invert_colors`] currently reports.
+        pub(crate) fn invert_colors -> bool => system_invert_colors;
         /// The last stored [`crate::WindowManagerState`].
         #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
         pub(crate) fn window_manager_state -> crate::WindowManagerState => wm_state;
@@ -287,6 +425,9 @@ impl RuntimeCore {
         /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report; a change re-runs the view
         /// and its memos.
         pub fn set_window_key(key: Option<&str>);
+        /// Sets what [`Cx::current_url`] and [`Self::current_url`] report; a change re-runs the
+        /// view and its memos. Empty strings normalize to `None`.
+        pub fn set_current_url(url: Option<&str>);
         /// What [`Cx::titlebar_inset`] reports. Native macOS windows set it from AppKit's buttons on
         /// every resize, full screen included; a change re-runs the view.
         pub fn set_titlebar_inset(points: f32);
@@ -298,6 +439,8 @@ impl RuntimeCore {
         /// and Linux it updates from confirmed OS window state; on web it updates from
         /// `fullscreenchange`. A change re-runs the view and its memos.
         pub fn set_full_screen(full_screen: bool);
+        /// What [`Cx::has_native_menubar`] reports; a change re-runs the view and its memos.
+        pub fn set_has_native_menubar(has_native_menubar: bool);
         /// What [`Cx::window_backdrop`] reports. Native hosts set it only after the OS confirms the
         /// backdrop is active; a change re-runs the view and its memos.
         pub fn set_window_backdrop(backdrop: crate::WindowBackdrop);
@@ -334,6 +477,55 @@ impl RuntimeCore {
         pub fn set_system_scroller_jumps(jumps: bool);
     }
 
+    /// Opts this live web runtime into mirroring the shared thread-local live page URL cell and
+    /// immediately seeds `current_url` from it when present.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn enable_live_page_url(&mut self) {
+        self.host.syncs_live_page_url = true;
+        self.host.live_url_gen = crate::platform::web_history::live_page_url_gen().wrapping_sub(1);
+        self.sync_live_page_url();
+    }
+
+    /// Synchronizes `host.current_url` from the shared live browser page URL cell when a
+    /// programmatic `web::push_url` / `web::replace_url` (including reentrant calls inside a
+    /// handler while `Running` is borrowed) advanced the thread-local generation.
+    #[inline]
+    pub(crate) fn sync_live_page_url(&mut self) -> bool {
+        if !self.host.syncs_live_page_url {
+            return false;
+        }
+        let url_gen = crate::platform::web_history::live_page_url_gen();
+        if self.host.live_url_gen == url_gen {
+            return false;
+        }
+        self.host.live_url_gen = url_gen;
+        let Some(live) = crate::platform::web_history::live_page_url() else {
+            return false;
+        };
+        if self.host.set_current_url_rc(Some(live)) {
+            self.commit.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Synchronizes `host.current_url` to a programmatic URL update (`href`) and advances
+    /// `live_url_gen` when `href` matches the shared live URL cell. Returns `true` when
+    /// `current_url` changed.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn sync_programmatic_url(&mut self, href: &str) -> bool {
+        let changed = self.host.set_current_url(Some(href));
+        if self.host.syncs_live_page_url
+            && crate::platform::web_history::live_page_url().as_deref() == Some(href)
+        {
+            self.host.live_url_gen = crate::platform::web_history::live_page_url_gen();
+        }
+        if changed {
+            self.commit.dirty = true;
+        }
+        changed
+    }
+
     core_host_settings! { @dirty_bool
         /// What [`Cx::system_contrast`] reports. Native Windows windows set it from the system's
         /// contrast theme as they open and when it changes; headless runs keep None.
@@ -349,15 +541,32 @@ impl RuntimeCore {
         pub fn set_system_reduced_transparency(reduced: bool);
         /// Returns whether the stored reduced-motion preference changed.
         pub fn set_system_reduced_motion(reduced: bool);
+        /// Sets what [`Cx::bold_text`] reports; a change marks the view dirty and invalidates memos.
+        pub fn set_bold_text(enabled: bool);
+        /// Sets what [`Cx::button_shapes`] reports; a change marks the view dirty and invalidates memos.
+        pub fn set_button_shapes(enabled: bool);
+        /// Sets what [`Cx::differentiate_without_color`] reports; a change marks the view dirty and invalidates memos.
+        pub fn set_differentiate_without_color(enabled: bool);
+        /// Sets what [`Cx::invert_colors`] reports; a change marks the view dirty and invalidates memos.
+        pub fn set_invert_colors(enabled: bool);
         /// What [`Cx::system_text_scale`] reports. Native and web hosts set it from the OS or
         /// browser's text-size preference and update it when that setting changes; a change re-runs
         /// the view and its memos. Non-finite or non-positive values fall back to `1.0`; positive
         /// values clamp to `0.25..=5.0`. Returns whether the stored scale changed.
         pub fn set_system_text_scale(scale: f32);
+        /// What [`Cx::large_content_viewer_enabled`] reports. Live on iOS from
+        /// `UILargeContentViewerInteraction.isEnabled`; `false` on non-iOS platforms and
+        /// headless runs unless set here. A change re-runs the view and its memos.
+        /// Returns whether the stored value changed.
+        pub fn set_large_content_viewer_enabled(enabled: bool);
         /// Sets the preferred language list reported by [`Cx::system_languages`] and [`Cx::locale`],
         /// as BCP 47 tags in preference order. Empty and duplicate tags are dropped. A change re-runs
         /// the view and its memos. Returns whether the normalized language list changed.
         pub fn set_languages(languages: Vec<String>);
+        /// Overrides the 12/24-hour clock preference reported by [`Cx::system_hour_cycle`] and
+        /// [`Cx::uses_24_hour_time`]. A change re-runs the view and its memos. Returns whether the
+        /// stored hour cycle changed.
+        pub fn set_system_hour_cycle(cycle: crate::HourCycle);
         /// Sets the window-scoped settled rendering tier reported by [`Cx::render_tier`] and
         /// [`Self::render_tier`] (`None` while pending or unclassified). A real transition marks the
         /// view dirty and bumps memo environment inputs once; re-setting the same value is a no-op.
@@ -375,6 +584,35 @@ impl RuntimeCore {
         self.host.keep_awake = keep_awake;
         self.commit.dirty = true;
         true
+    }
+
+    /// Current per-screen mobile system chrome preferences ([`SystemChrome::default()`] until configured).
+    #[inline]
+    pub(crate) fn system_chrome(&self) -> crate::SystemChrome {
+        self.host.system_chrome.current().copied().unwrap_or_default()
+    }
+
+    /// Seeds initial [`SystemChrome`] preferences at host creation without queueing a change.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
+    pub(crate) fn seed_system_chrome(&mut self, chrome: crate::SystemChrome) {
+        self.host.system_chrome.seed(chrome);
+        self.host.system_chrome_cell.set(self.system_chrome());
+    }
+
+    /// Updates [`Cx::system_chrome`] and latches the pending host update; returns `true` when
+    /// the stored preferences changed.
+    pub(crate) fn set_system_chrome(&mut self, chrome: crate::SystemChrome) -> bool {
+        if self.system_chrome() == chrome { return false; }
+        self.host.system_chrome.set(chrome);
+        self.host.system_chrome_cell.set(chrome);
+        self.commit.dirty = true;
+        true
+    }
+
+    /// Takes a pending [`SystemChrome`] change queued via `Tx` or `set_system_chrome`, if any.
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome> {
+        self.host.system_chrome.take_change().copied()
     }
 
     pub fn set_system_dark(&mut self, dark: bool) {
@@ -430,7 +668,12 @@ impl RuntimeCore {
             self.commit.dirty = true;
             self.text.atlas.resident_caches.clear();
         }
-        self.images.set_backing(if kind.is_cpu() { crate::pixels::Backing::Cpu } else { crate::pixels::Backing::Gpu });
+        if kind.is_cpu() {
+            self.images.set_gpu_device_key(None);
+            self.images.set_backing(crate::pixels::Backing::Cpu);
+        } else {
+            self.images.set_backing(crate::pixels::Backing::Gpu);
+        }
     }
 
     /// Tab visits every control when on, else only text fields and lists, like macOS with
@@ -490,12 +733,58 @@ impl RuntimeCore {
         self.sync_os_languages_with(crate::platform::languages::system_languages)
     }
 
-    #[cfg(any(test, target_os = "windows"))]
+    #[cfg(any(test, target_os = "windows", target_os = "android"))]
     pub(crate) fn sync_os_languages_with(&mut self, read: impl FnOnce() -> Vec<String>) -> bool {
         if self.host.system_languages_override { return false; }
         let changed = self.host.set_os_languages(read());
         if changed { self.commit.dirty = true; }
         changed
+    }
+
+    /// Updates the OS-derived 12/24-hour preference unless overridden via
+    /// [`Self::set_system_hour_cycle`]. Marks the runtime dirty only when the effective value
+    /// changed.
+    #[inline]
+    pub(crate) fn sync_os_hour_cycle(&mut self, cycle: crate::HourCycle) -> bool {
+        if self.host.system_hour_cycle_override { return false; }
+        let changed = self.host.set_os_hour_cycle(cycle);
+        if changed { self.commit.dirty = true; }
+        changed
+    }
+
+    /// Applies a live OS hour-cycle change event (such as browser `languagechange`) unless
+    /// overridden via [`Self::set_system_hour_cycle`]. Unlike [`Self::sync_os_hour_cycle`], an
+    /// unseeded runtime always treats the first delivered event as a transition so updating a
+    /// process-wide cache can never swallow it.
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[inline]
+    pub(crate) fn apply_os_hour_cycle_event(&mut self, cycle: crate::HourCycle) -> bool {
+        if self.host.system_hour_cycle_override { return false; }
+        let changed = self.host.set_os_hour_cycle_event(cycle);
+        if changed { self.commit.dirty = true; }
+        changed
+    }
+
+    /// Samples Windows' 12/24-hour time format and records the current `WM_SETTINGCHANGE`
+    /// (`"Intl"`) generation.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(crate) fn sync_windows_hour_cycle(&mut self) -> bool {
+        self.host.hour_cycle_setting_gen = crate::platform::hour_cycle::setting_generation();
+        if self.host.system_hour_cycle_override { return false; }
+        self.sync_os_hour_cycle(crate::platform::hour_cycle::current())
+    }
+
+    /// Re-samples Windows' 12/24-hour time format only when `WM_SETTINGCHANGE` (`"Intl"`)
+    /// bumped the generation and no explicit [`Self::set_system_hour_cycle`] override is active.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(crate) fn sync_windows_hour_cycle_if_changed(&mut self) -> bool {
+        let current_gen = crate::platform::hour_cycle::setting_generation();
+        if current_gen == self.host.hour_cycle_setting_gen { return false; }
+        self.host.hour_cycle_setting_gen = current_gen;
+        if self.host.system_hour_cycle_override { return false; }
+        self.sync_os_hour_cycle(crate::platform::hour_cycle::current())
     }
 
     /// Sets the bottom overlap of an on-screen software keyboard in logical points reported by

@@ -115,7 +115,7 @@ impl RuntimeCore {
         let mut released_layouts = Vec::new();
         let mut panic = panic_recovery::PanicRecovery::default();
         panic.set_enabled(self.commit.panic.enabled());
-        let m = measurement!(self, {
+        let mut m = measurement!(self, {
             app,
             a11y_active: false,
             a11y_view: None,
@@ -132,6 +132,9 @@ impl RuntimeCore {
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
             edr_headroom_read: false,
+            shader_status_reads: Vec::new(),
+            network_status_read: false,
+            view_wall_wake: None,
             app_drag_pointer: None,
             app_drag_read: 0,
             // The rects the window last laid out, as its next frame reads them, so a view that
@@ -170,6 +173,7 @@ impl RuntimeCore {
             panic: &mut panic,
             frozen_texts: None,
         });
+        m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         drop(m.finish(&mut self.text, &Tx::default()));
         self.text.keep_prepared(&before, PREPARE_BYTES)
     }

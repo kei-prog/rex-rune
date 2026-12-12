@@ -15,10 +15,13 @@ subscribes, attaches, acknowledges activity or asks for titles, processes
 or layouts. Only the ordinary Sidebar position requests session-tree prefetch.
 
 The tab keeps its explicit label or the cached title the toolbar would use.
-In place of a default label without a title it shows `<session> tab <n>`.
+For a default label without a title, keep `<session> tab <n>` searchable.
+Prefix it with the focused pane's chosen label, otherwise the app behind the
+displayed activity. Ignore path-like app names and Shell. Muting a tab or
+turning off Activity in tabs also suppresses the app prefix. The glyph still
+describes the focused pane, even when a different pane reports trouble.
 The finder matches this name, the machine and the first line of the displayed
-message. It never inspects a terminal buffer. Additional metadata for unopened
-sessions is a [separate decision](https://github.com/shuv1337/rex-rune/issues/342).
+message. It never inspects a terminal buffer. See the [unopened tab measurements](#unopened-tab-measurements).
 
 ## Order and selection
 
@@ -77,6 +80,9 @@ For each capture use a fresh directory and a separate invocation. `REX_276`
 is `rail`, `reading`, `machines`, `finder`, `filtered` or `settings`, followed by `-dark`
 or `-light`, optionally `-min` for 640×480 with toolbar buttons hidden
 instead of 1024×700. The fixture has eight machines, two offline.
+Use `unopened-dark` or `finder-unopened-light-min` to include cached names.
+A long name can truncate beside a state word on the rail. Hover for the
+full name or search for the location in the finder.
 
 ```sh
 xvfb-run -a env -u RUNE_GPU_BACKEND \
@@ -84,3 +90,63 @@ xvfb-run -a env -u RUNE_GPU_BACKEND \
   REX_276=rail-dark REX_TEST_SNAP_DIR="$(mktemp -d)" \
   cargo test --locked --all-features --bin rex-rune by_state_draw -- --ignored --nocapture
 ```
+
+## Unopened tab measurements
+
+For [#342](https://github.com/shuv1337/rex-rune/issues/342), keep the extra
+background request budget at **zero**. Cached names halved the number of
+location-only rows in this fixture. They also let the finder match the
+reporter even when its status message omits the app name.
+
+On 2026-12-11 PST a private Rex server (API 37 negotiated) ran 12 sessions,
+five tabs each, with 1, 1, 1, 2 and 3 shell panes. One session was selected.
+Each of the other 11 had a shell, a program setting only an OSC 2 title,
+a blocked agent, a split and a tab named Release reporting an error.
+Six splits had a focused pane named DB checks. In the other five, the
+unfocused pane reported work. Python stand-ins emitted OSC 2 and OSC 7501
+before connection. The reports named claude, codex or buildbot and included
+messages. These are fixture rates, not estimates of user workloads.
+
+We scored both rules on the same layouts and status replies, including
+folded rows and using the default single icon. A generic name means only a location
+in By state, or Shell or a generated window ID elsewhere.
+
+| Surface | Generic name before → after | Shell glyph before → after |
+| --- | --- | --- |
+| By state and finder | 44/55 → 22/55 | 44/55 → 44/55 |
+| Sidebar tab rows when expanded | 44/55 → 44/55 | 44/55 → 44/55 |
+| Activity (blocked, working or error) | 16/27 → 16/27 | 16/27 → 16/27 |
+
+The locations were unique but gave no task clue. Six pane labels and 16
+reporters supplied one. Rows with both a generic name and Shell fell from
+33 to 22 in By state. The remainder were the shells and title-only programs.
+Only the 11 focused claude reporters had a recognized glyph. Ports are on demand and absent here. Notifications have no cold-sweep denominator. Queried
+status is silent. For an eligible live transition, the summary already
+prefers the reporter, available on all 27 records, then focused program,
+then tab name. No live desktop notifications were exercised here.
+
+A scratch variant of `scripts/status-sweep-private.py --bench 12` used the
+fixture above and the unchanged `status_sweep_probe`. Match IDs in the
+proxy trace to the initial layouts. Across five fresh connections per
+condition, each pass had 11 background views and 88 background status reads,
+matching #276. All attaches, eight bootstrap tickets and eight each of
+status, title and process reads outside that count belonged to the selected
+session. Views were unchanged. UI tests separately check empty command
+queues and unchanged unseen completions.
+
+Median hello to selected bootstrap reply was 2.7 ms locally and about 44 ms
+with 20 ms added per incoming frame (including the final simulated delay).
+The background pass ran afterward, taking 2.93 s and 3.47 s respectively.
+These measure protocol attachment, not first paint. The UI change adds no
+round trips. No speculative reads were run. Copying the selected batch
+would add two calls per pane, 176 here. At the sweep's 25 ms cadence that
+would use about 4.4 s of extra slots. Blocking attachment on such a pass
+would put that delay on the startup path.
+
+Titles can contain paths or secrets. Process replies can expose working
+directories and executable paths. If real usage justifies a separate trial, require
+per-host opt-in, after first attachment and the status sweep, only for
+visible unresolved rows. Limit it to one title per focused pane, at most
+eight per host per connection, one in flight, no retries or process reads.
+Keep results in memory for that connection only, out of logs, settings and
+notifications. Preserve zero background attaches, tickets and read receipts.

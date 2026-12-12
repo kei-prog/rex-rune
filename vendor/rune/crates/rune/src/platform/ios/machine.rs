@@ -10,6 +10,7 @@
 use crate::machine::{Attempt, Effects, Seq};
 use crate::{KeyModifierState, Mods, SystemAccent};
 
+use super::hover;
 use super::insets;
 use super::keys::{HeldKeys, RepeatState};
 use super::lifecycle;
@@ -63,7 +64,13 @@ pub(crate) struct SystemPrefs {
     pub(crate) reduced_motion: bool,
     pub(crate) increased_contrast: bool,
     pub(crate) reduced_transparency: bool,
+    pub(crate) bold_text: bool,
+    pub(crate) button_shapes: bool,
+    pub(crate) differentiate_without_color: bool,
+    pub(crate) invert_colors: bool,
     pub(crate) text_scale: f32,
+    pub(crate) hour_cycle: Option<crate::HourCycle>,
+    pub(crate) large_content_viewer_enabled: bool,
     /// Hardware safe-area insets `[top, right, bottom, left]` in logical points.
     pub(crate) safe_area: [f32; 4],
     /// Software keyboard bottom overlap in logical points, separate from `safe_area`.
@@ -78,7 +85,13 @@ impl Default for SystemPrefs {
             reduced_motion: false,
             increased_contrast: false,
             reduced_transparency: false,
+            bold_text: false,
+            button_shapes: false,
+            differentiate_without_color: false,
+            invert_colors: false,
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
+            hour_cycle: None,
+            large_content_viewer_enabled: false,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
         }
@@ -95,7 +108,15 @@ impl SystemPrefs {
         out.push(Effect::SetReduceMotion(self.reduced_motion));
         out.push(Effect::SetIncreasedContrast(self.increased_contrast));
         out.push(Effect::SetReducedTransparency(self.reduced_transparency));
+        out.push(Effect::SetBoldText(self.bold_text));
+        out.push(Effect::SetButtonShapes(self.button_shapes));
+        out.push(Effect::SetDifferentiateWithoutColor(self.differentiate_without_color));
+        out.push(Effect::SetInvertColors(self.invert_colors));
         out.push(Effect::SetTextScale(self.text_scale));
+        if let Some(cycle) = self.hour_cycle {
+            out.push(Effect::SetHourCycle(cycle));
+        }
+        out.push(Effect::SetLargeContentViewerEnabled(self.large_content_viewer_enabled));
         out.push(Effect::SetSafeArea(self.safe_area));
         out.push(Effect::SetKeyboardInset(self.keyboard_inset));
     }
@@ -114,8 +135,11 @@ pub(crate) struct State {
     pub(crate) wake_timer: Option<Attempt>,
     wake_seq: Seq,
     pub(crate) prefs: SystemPrefs,
+    pub(crate) keyboard_inset_animating: bool,
     pub(crate) display_features: Vec<crate::DisplayFeature>,
+    pub(crate) network_status: Option<crate::NetworkStatus>,
     pub(crate) touches: TouchTracker,
+    pub(crate) hovering: bool,
     pub(crate) key_repeat: RepeatState,
     repeat_seq: Seq,
     pub(crate) held_keys: HeldKeys,
@@ -138,8 +162,11 @@ impl Default for State {
             wake_timer: None,
             wake_seq: Seq::default(),
             prefs: SystemPrefs::default(),
+            keyboard_inset_animating: false,
             display_features: Vec::new(),
+            network_status: None,
             touches: TouchTracker::default(),
+            hovering: false,
             key_repeat: RepeatState::default(),
             repeat_seq: Seq::default(),
             held_keys: HeldKeys::default(),
@@ -211,7 +238,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                             state.surface = Surface::Attached { viewport: vp, scale };
                             effects.push(Effect::ResizeSurface { viewport: vp, scale });
                         }
+                        state.keyboard_inset_animating = false;
                         state.prefs.push_env(&mut effects);
+                        if let Some(status) = state.network_status {
+                            effects.push(Effect::SetNetworkStatus(status));
+                        }
                         if state.foreground && !state.visible {
                             state.visible = true;
                             effects.push(Effect::SetVisible(true));
@@ -277,6 +308,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 memory_warning: true,
             });
         }
+        Event::ClockChanged(kind) => {
+            effects.push(Effect::ClockChanged(kind));
+        }
         Event::WillTerminate => {
             if !state.terminated {
                 state.terminated = true;
@@ -320,7 +354,28 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         Event::KeyboardInsetChanged(raw) => {
             let v = insets::sanitize_keyboard_inset(raw);
-            if replace_ne(&mut state.prefs.keyboard_inset, v) { state.emit_pref(&mut effects, Effect::SetKeyboardInset(v)); }
+            let target_changed = replace_ne(&mut state.prefs.keyboard_inset, v);
+            let was_animating = std::mem::replace(&mut state.keyboard_inset_animating, false);
+            if target_changed || was_animating {
+                state.emit_pref(&mut effects, Effect::SetKeyboardInset(v));
+            }
+        }
+        Event::KeyboardInsetAnimated { begin, end, duration_secs, curve } => {
+            let begin = insets::sanitize_keyboard_inset(begin);
+            let end = insets::sanitize_keyboard_inset(end);
+            let duration_secs = super::keyboard::sanitize_animation_duration(f64::from(duration_secs));
+            let target_changed = replace_ne(&mut state.prefs.keyboard_inset, end);
+            let animate = duration_secs > 0.0 && !state.prefs.reduced_motion;
+            let snap_in_flight = !animate && state.keyboard_inset_animating;
+            if target_changed || snap_in_flight || (animate && begin != end) {
+                let effect = if animate {
+                    Effect::AnimateKeyboardInset { target: end, duration_secs, curve }
+                } else {
+                    Effect::SetKeyboardInset(end)
+                };
+                state.keyboard_inset_animating = animate && matches!(state.surface, Surface::Attached { .. });
+                state.emit_pref(&mut effects, effect);
+            }
         }
         Event::DisplayFeaturesChanged(mut raw) => {
             for f in &mut raw {
@@ -332,15 +387,38 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 if matches!(state.surface, Surface::Attached { .. }) { ensure_link_running(state, &mut effects); }
             }
         }
+        Event::NetworkStatusChanged(raw) => {
+            let clean = raw.sanitized();
+            if state.network_status != Some(clean) {
+                state.network_status = Some(clean);
+                effects.push(Effect::SetNetworkStatus(clean));
+                if matches!(state.surface, Surface::Attached { .. }) { ensure_link_running(state, &mut effects); }
+            }
+        }
         Event::TraitDarkChanged(v) => if replace_ne(&mut state.prefs.dark, v) { state.emit_pref(&mut effects, Effect::SetDark(v)); }
         Event::TintChanged(v) => if replace_ne(&mut state.prefs.accent, v) { state.emit_pref(&mut effects, Effect::SetAccent(v)); }
         Event::ReduceMotionChanged(v) => if replace_ne(&mut state.prefs.reduced_motion, v) { state.emit_pref(&mut effects, Effect::SetReduceMotion(v)); }
         Event::IncreasedContrastChanged(v) => if replace_ne(&mut state.prefs.increased_contrast, v) { state.emit_pref(&mut effects, Effect::SetIncreasedContrast(v)); }
         Event::ReducedTransparencyChanged(v) => if replace_ne(&mut state.prefs.reduced_transparency, v) { state.emit_pref(&mut effects, Effect::SetReducedTransparency(v)); }
+        Event::BoldTextChanged(v) => if replace_ne(&mut state.prefs.bold_text, v) { state.emit_pref(&mut effects, Effect::SetBoldText(v)); }
+        Event::ButtonShapesChanged(v) => if replace_ne(&mut state.prefs.button_shapes, v) { state.emit_pref(&mut effects, Effect::SetButtonShapes(v)); }
+        Event::DifferentiateWithoutColorChanged(v) => if replace_ne(&mut state.prefs.differentiate_without_color, v) { state.emit_pref(&mut effects, Effect::SetDifferentiateWithoutColor(v)); }
+        Event::InvertColorsChanged(v) => if replace_ne(&mut state.prefs.invert_colors, v) { state.emit_pref(&mut effects, Effect::SetInvertColors(v)); }
         Event::TextScaleChanged(raw) => {
             let v = lifecycle::sanitize_text_scale(raw);
             if std::mem::replace(&mut state.prefs.text_scale, v).to_bits() != v.to_bits() {
                 state.emit_pref(&mut effects, Effect::SetTextScale(v));
+            }
+        }
+        Event::HourCycleChanged(v) => {
+            if state.prefs.hour_cycle != Some(v) {
+                state.prefs.hour_cycle = Some(v);
+                state.emit_pref(&mut effects, Effect::SetHourCycle(v));
+            }
+        }
+        Event::LargeContentViewerEnabledChanged(v) => {
+            if replace_ne(&mut state.prefs.large_content_viewer_enabled, v) {
+                state.emit_pref(&mut effects, Effect::SetLargeContentViewerEnabled(v));
             }
         }
         Event::ScrollToTop => {
@@ -359,6 +437,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             animating,
             wake_after_secs,
         } => {
+            if !animating {
+                state.keyboard_inset_animating = false;
+            }
             if !state.can_draw() {
                 ensure_link_stopped(state, &mut effects);
                 return effects;
@@ -398,6 +479,34 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if !state.touches.record_with_kind(id, telemetry.kind, phase) { return effects; }
             effects.push(Effect::Touch { id, phase, x, y, time_secs: touch::sanitize_timestamp(time_secs), telemetry });
             ensure_link_running(state, &mut effects);
+        }
+        Event::Hover { raw_state, x, y, telemetry } => {
+            if !matches!(state.surface, Surface::Attached { .. }) { return effects; }
+            match hover::gesture_action_from_raw(raw_state) {
+                Some(hover::HoverGestureAction::Move) => {
+                    if !state.foreground { return effects; }
+                    let Some((x, y)) = touch::sanitize_point(x, y) else { return effects; };
+                    state.hovering = true;
+                    effects.push(Effect::PointerHover {
+                        x,
+                        y,
+                        telemetry: hover::raw_hover_to_pointer(telemetry),
+                    });
+                }
+                Some(hover::HoverGestureAction::Leave) => {
+                    if state.hovering {
+                        state.hovering = false;
+                        effects.push(Effect::PointerLeave);
+                    }
+                }
+                None => {}
+            }
+        }
+        Event::HoverLeave => {
+            if matches!(state.surface, Surface::Attached { .. }) && state.hovering {
+                state.hovering = false;
+                effects.push(Effect::PointerLeave);
+            }
         }
         event @ (Event::KeyDown(_) | Event::KeyChanged(_) | Event::KeyUp(_) | Event::KeyRepeatTimer(_)) => {
             key_step::step_key(state, event, &mut effects);

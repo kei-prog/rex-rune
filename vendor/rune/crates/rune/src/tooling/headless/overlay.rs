@@ -40,6 +40,7 @@ impl HeadlessApp for OverlayHeadlessApp {
     fn run_open_url(&mut self, _url: &str) {}
     fn run_open_files(&mut self, _paths: &[std::path::PathBuf]) {}
     fn run_service(&mut self, _message: &str, _input: &crate::ServiceInput) {}
+    fn run_share(&mut self, _content: &crate::SharedContent) {}
     fn drain_updates(&mut self, _menus: &mut crate::native_menu::MenuGuard) {}
     fn has_updates(&self) -> bool { self.overlay.pending() }
     fn has_pending_shared_windows(&self) -> bool { false }
@@ -194,6 +195,9 @@ impl HostedWindow {
             self.app.open_popup_headless();
         } else {
             self.app.cancel_popups();
+            self.app
+                .rt_mut()
+                .refuse_file_dialog_unsupported("cannot open a file dialog while the overlay is hidden");
         }
         Some(WindowChanges { front, keys, quit: false, place: None })
     }

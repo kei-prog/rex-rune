@@ -34,8 +34,13 @@ impl WindowFrame<'_> {
             let (nv_draws, _) = crate::native_view::present_draws(rt);
             let dc_draws = rt.paint.host_dot_cycles();
             let transparent = rt.transparent;
+            let color_space = self.host.macos_window.color_space;
             if let Some(l) = self.host.win.as_mut()
                 && l.surface.as_ref().is_some_and(|surface| {
+                    let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
+                        color_space,
+                        wide_color: crate::window::is_wide_color_config(&l.config),
+                    };
                     l.native
                         .materials
                         .update_draws(transparent, draws, scale, &l.window, surface)
@@ -44,7 +49,7 @@ impl WindowFrame<'_> {
                             .update_draws(nv_draws, scale, &l.window, surface)
                         | l.native
                             .dot_cycles
-                            .update_draws(dc_draws, scale, &l.window, surface)
+                            .update_draws(dc_draws, scale, dc_color, &l.window, surface)
                 })
             {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
@@ -314,6 +319,11 @@ impl WindowFrame<'_> {
         drawable: wgpu::SurfaceTexture,
         info: &mut StepInfo,
     ) -> RenderPrep<PreparedWindowFrame> {
+        #[cfg(feature = "media")]
+        Presented::capture_surface_revisions(
+            self.host.app.rt(),
+            &mut self.state.pre_prepare_surface_revs,
+        );
         let prep = prepare_window_render(
             self.host,
             drawable,
@@ -323,11 +333,14 @@ impl WindowFrame<'_> {
             &mut self.state.profile,
             info,
         );
-        let mut keep_pose_plan = false;
-        if let RenderPrep::Ready(ref p) = prep {
-            self.state.encoded_present_frame_id = p.encoded_present_frame_id;
-            keep_pose_plan = p.pose_only;
-        }
+        let keep_pose_plan = match prep {
+            RenderPrep::Ready(ref p) => {
+                self.state.encoded_present_frame_id = p.encoded_present_frame_id;
+                p.pose_only
+            }
+            #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
+            RenderPrep::Abort => false,
+        };
         if !keep_pose_plan {
             self.state.pose_plan = None;
             if self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly {

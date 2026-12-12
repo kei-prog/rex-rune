@@ -161,21 +161,12 @@ pub(crate) fn step(state: &mut Rest, event: RestEvent) -> Effects<RestEffect> {
     }
 }
 
-/// Whether the system says memory is low (Windows' low-memory resource notification).
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
+/// Whether the operating system currently reports low memory or memory pressure (macOS
+/// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, Linux `/proc/pressure/memory` & `/proc/meminfo` /
+/// cgroup v2 limits, and Windows `LowMemoryResourceNotification`).
 pub(crate) fn low_memory() -> bool {
-    use windows_sys::Win32::System::Memory::{CreateMemoryResourceNotification, LowMemoryResourceNotification, QueryMemoryResourceNotification};
-    static EVENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // SAFETY: the notification handle is made once and never closed; the query writes one BOOL.
-    let event = *EVENT.get_or_init(|| unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) } as usize);
-    let mut low = 0;
-    // SAFETY: as above.
-    event != 0 && unsafe { QueryMemoryResourceNotification(event as _, &mut low) } != 0 && low != 0
+    crate::platform::memory_pressure::low_memory()
 }
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn low_memory() -> bool { false }
 /// Whether `give_back(false)` (visible idle rest after [`REST_AFTER`]) should issue one
 /// non-blocking `Device::poll(Poll)` before trimming renderer caches.
 ///
@@ -186,6 +177,21 @@ pub(crate) fn low_memory() -> bool { false }
 /// chunks are in flight (avoiding the 4–9 ms Intel Iris Xe DX12 post-poll cost).
 pub(crate) const fn should_poll_on_idle_rest(is_macos: bool, oversized_in_flight: bool) -> bool {
     is_macos || oversized_in_flight
+}
+
+/// Whether `give_back(false)` or `trim_unused` should issue one non-blocking
+/// `Device::poll(Poll)` *after* trimming renderer caches so dropped GPU textures and buffers
+/// enter `wgpu-core`'s `LifetimeTracker::triage_submissions` immediately on Intel DX12 (where
+/// `EncoderPoll::Periodic` leaves drops unpolled between periodic ticks) without adding polls
+/// on Vulkan, non-Intel DX12, or empty rests / no-op trims.
+pub(crate) const fn should_poll_after_resource_drop(
+    backend: wgpu::Backend,
+    vendor: u32,
+    dropped_resources: bool,
+) -> bool {
+    matches!(backend, wgpu::Backend::Dx12)
+        && vendor == rune_gpu::present_policy::INTEL_VENDOR_ID
+        && dropped_resources
 }
 
 pub(crate) use super::heap_trim::{
@@ -457,5 +463,26 @@ mod tests {
             Some(pressed_at + PRESSED_AFTER),
             "low-memory deadline must remain exact",
         );
+    }
+
+    #[test]
+    fn should_poll_after_resource_drop_polls_only_when_intel_dx12_dropped_gpu_resources() {
+        use super::should_poll_after_resource_drop;
+        let intel = rune_gpu::present_policy::INTEL_VENDOR_ID;
+        assert!(should_poll_after_resource_drop(wgpu::Backend::Dx12, intel, true));
+        assert!(!should_poll_after_resource_drop(wgpu::Backend::Dx12, intel, false));
+        for vendor in [0x10DE_u32, 0x1002, 0x1414, 0] {
+            assert!(!should_poll_after_resource_drop(wgpu::Backend::Dx12, vendor, true));
+        }
+        for backend in [
+            wgpu::Backend::Vulkan,
+            wgpu::Backend::Metal,
+            wgpu::Backend::Gl,
+            wgpu::Backend::BrowserWebGpu,
+            wgpu::Backend::Noop,
+        ] {
+            assert!(!should_poll_after_resource_drop(backend, intel, true));
+            assert!(!should_poll_after_resource_drop(backend, 0x10DE, true));
+        }
     }
 }

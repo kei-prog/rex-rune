@@ -9,6 +9,7 @@ use crate::text::LinkPaint;
 #[derive(Default)]
 pub(in crate::runtime) struct LinkState {
     focus: Option<usize>,
+    reported: Option<Box<crate::runtime::input::focus::ReportedLinkFocus>>,
 }
 
 /// Where node `n`'s text starts inside its border box `rect` (points, x0 y0 x1 y1), its text
@@ -231,6 +232,9 @@ impl caret::TextInputState {
     /// Focuses link `k` of the text about to take focus, as Tab into it does.
     #[inline]
     pub(in crate::runtime) fn set_link_focus(&mut self, k: usize) { self.links.focus = Some(k); }
+
+    #[inline] pub(in crate::runtime) fn link_focus_reported(&self) -> Option<&crate::runtime::input::focus::ReportedLinkFocus> { self.links.reported.as_deref() }
+    #[inline] pub(in crate::runtime) fn link_focus_reported_mut(&mut self) -> &mut Option<Box<crate::runtime::input::focus::ReportedLinkFocus>> { &mut self.links.reported }
 
     /// Whether focused node `n` has a link focused, which takes Return.
     #[inline]
@@ -481,18 +485,39 @@ impl RuntimeCore {
         Some((self.tree.nodes[i].id, self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k))?))
     }
 
+    /// Link index of node `i` actively pressed by a pending touch contact still over that link.
+    fn touch_pressed_link_on(&self, i: usize) -> Option<usize> {
+        let path = &self.tree.nodes[i].path;
+        let k = self.pointer.press_held()
+            .filter(|h| h.touch && h.path == *path && h.inside() && !h.moved)
+            .and_then(|h| h.link)?;
+        let (fx, fy) = self.pointer.touch_pending_pos()?;
+        if !self.allowed(i) || self.subtree_exiting(i) { return None; }
+        let inside_hit = match self.has_node_hit_at(self.tree.nodes[i].id, fx, fy) {
+            Some(hit) => hit,
+            None if self.host.native_overlay => false,
+            None => true,
+        };
+        (inside_hit && self.link_at(i, fx, fy) == Some(k)).then_some(k)
+    }
+
     /// Which of node `i`'s links are hovered, pressed and keyboard-focused.
     pub(in crate::runtime) fn link_states(&self, i: usize) -> (Option<usize>, Option<usize>, Option<usize>) {
         let path = &self.tree.nodes[i].path;
         let hovered = self.pointer.pos.filter(|_| self.pointer.hovered.as_deref() == Some(path))
             .and_then(|(x, y)| self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k)));
-        let pressed = self.pointer.press_held().filter(|h| h.path == *path && h.inside() && !h.moved).and_then(|h| h.link).filter(|&k| hovered == Some(k));
+        let pressed = self.pointer.press_held()
+            .filter(|h| !h.touch && h.path == *path && h.inside() && !h.moved)
+            .and_then(|h| h.link)
+            .filter(|&k| hovered == Some(k))
+            .or_else(|| self.touch_pressed_link_on(i));
         let focused = self.edit.link_focus().filter(|_| self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(path));
         (hovered, pressed, focused)
     }
 
-    /// Up to two live `NodeId`s whose `link_fx` can be non-empty on this frame: the hovered
-    /// text-with-links node (subsuming any pressed link, since `pressed` requires `hovered`)
+    /// Up to two live `NodeId`s whose `link_fx` can be non-empty on this frame: the hovered or
+    /// touch-pressed text-with-links node (subsuming any mouse-pressed link, since mouse `pressed`
+    /// requires `hovered`, and mutually exclusive with touch press, since touch clears `hovered`)
     /// and the keyboard-focused text-with-links node.
     pub(in crate::runtime) fn active_link_nodes(&self) -> [Option<NodeId>; 2] {
         let link_id = |path: &str| {
@@ -500,11 +525,16 @@ impl RuntimeCore {
             self.tree.nodes[i].text().is_some_and(|t| !t.cold.links.is_empty()).then_some(self.tree.nodes[i].id)
         };
         let hovered = self.pointer.pos.and(self.pointer.hovered.as_deref()).and_then(link_id);
+        let pointer = hovered.or_else(|| {
+            self.pointer.press_held()
+                .filter(|h| h.touch && h.link.is_some() && h.inside() && !h.moved)
+                .and_then(|h| self.pointer.touch_pending_pos().and_then(|_| link_id(&h.path)))
+        });
         let focused = self.edit.link_focus()
             .filter(|_| self.kbd.focus.keyboard())
             .and_then(|_| self.kbd.focus.path())
             .and_then(link_id);
-        [hovered, focused.filter(|&id| Some(id) != hovered)]
+        [pointer, focused.filter(|&id| Some(id) != pointer)]
     }
 
     /// The paints node `i`'s links show this frame.
@@ -585,6 +615,17 @@ impl RuntimeCore {
         self.link_drawn_rect(i, k, None)
     }
 
+    /// First line box `[left, top, width, height]` in window points for link `k` of node `i` inside `rect` at scale `z`.
+    pub(in crate::runtime) fn link_first_rect_in_box(&self, i: usize, k: usize, rect: [f32; 4], z: f32, turn_idx: Option<usize>) -> Option<[f32; 4]> {
+        let n = &self.tree.nodes[i];
+        let l = n.text_spec().and_then(|spec| spec.cold.links.get(k))?;
+        let (_, r) = self.link_boxes_indexed(n, rect, z, std::iter::once((k, l.start, l.end))).into_iter().next()?;
+        let r = if let Some(ti) = turn_idx && !self.paint.turn_scratch.is_empty() && let Some(t) = self.turn_of(ti) {
+            let s = self.env.scale; t.bbox(r.map(|v| v * s)).map(|v| v / s)
+        } else { r };
+        Some([r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)])
+    }
+
     /// Runs the `on_link` handler of node `path` for link `k`.
     pub(in crate::runtime) fn press_link(&mut self, app: &mut dyn AppDriver, path: &str, k: usize, tx: &mut Tx) -> bool {
         let Some((i, f, id)) = self.node_index(path).and_then(|i| {
@@ -656,10 +697,6 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn link_focus(&self) -> Option<usize> { self.edit.link_focus() }
 
-    /// Focuses link `k` of the text about to take focus, as Tab into it does.
-    #[inline]
-    pub(crate) fn set_link_focus(&mut self, k: usize) { self.edit.set_link_focus(k); }
-
     /// The Menu key on focused node `i`'s focused link: its `on_link_secondary`, at the
     /// bottom-left of its first line box.
     pub(in crate::runtime) fn focused_link_menu(&mut self, app: &mut dyn AppDriver, i: usize, tx: &mut Tx) -> bool {
@@ -706,6 +743,7 @@ impl RuntimeCore {
                 let (x0, y0) = (r[0].max(v[0]), r[1].max(v[1]));
                 let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
                 let words = (!spec.redacted).then(|| spec.inner_source_slice_with(n.input.as_deref(), l.start, l.end).map(str::to_owned)).flatten();
+                let accessible_name = crate::a11y::node::inline_link_accessible_name(spec, n.input.as_deref(), l);
                 elements.push(ElementInfo {
                     backdrop_blur: 0.0, stuck: 0.0, stuck_xy: [0.0; 2],
                     material_fallback: false,
@@ -725,6 +763,7 @@ impl RuntimeCore {
                     test_id: None,
                     role: l.role,
                     label: l.label.clone().or_else(|| words.clone()),
+                    accessible_name,
                     text: words,
                     rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
                     target: [t[0], t[1], t[2] - t[0], t[3] - t[1]],
@@ -757,6 +796,11 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(super) fn note_span_box_query() {
+    SPAN_BOX_QUERIES.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
 pub(crate) fn count_span_box_queries<R>(f: impl FnOnce() -> R) -> (R, usize) {
     SPAN_BOX_QUERIES.with(|c| c.set(0));
     let out = f();
@@ -779,3 +823,7 @@ mod link_rect_tests;
 #[cfg(test)]
 #[path = "link_hover_tests.rs"]
 mod link_hover_tests;
+
+#[cfg(test)]
+#[path = "link_focus_tests.rs"]
+mod link_focus_tests;
