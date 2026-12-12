@@ -209,3 +209,47 @@ async fn disconnected_navigation_is_failed_by_id_not_replayed() {
             .contains("not sent while disconnected")
     );
 }
+
+#[tokio::test]
+async fn navigating_to_already_active_attached_window_skips_focus_and_view_rpcs() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 19).await;
+        let request = recv(&mut ws).await;
+        let mut boot_resp = boot();
+        let view = &mut boot_resp.selected_session.as_mut().unwrap().view;
+        view.active_window_id = Some("w1".into());
+        view.windows = vec![session::Window {
+            window_id: Some("w1".into()),
+            ..Default::default()
+        }];
+        reply(
+            &mut ws,
+            &request,
+            1,
+            serde_json::to_value(boot_resp).unwrap(),
+        )
+        .await;
+        // Must receive zero session.focus_window or session.view RPCs before close.
+        assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+    });
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    host.commands
+        .send(HostCommand::Navigate {
+            id: 41,
+            deadline: Instant::now() + Duration::from_secs(30),
+            session: SESSION.into(),
+            window: Some("w1".into()),
+        })
+        .unwrap();
+    assert!(navigation_result(&host, 41).await);
+    assert_eq!(
+        host.model.lock().unwrap().selected.as_deref(),
+        Some(SESSION)
+    );
+    drop(host);
+    server.await.unwrap();
+}

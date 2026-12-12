@@ -602,3 +602,42 @@ fn navigation_keys_and_mouse_buttons_do_not_leak_to_a_tracking_terminal() {
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
+
+#[test]
+fn ctrl_tab_switches_attached_hosts_immediately_without_settle_delay() {
+    let (seed, _) = tabbed_workspace("split");
+    let mut ws = workspace_hosts(2);
+    ws.hosts[0].model = seed.hosts[0].model.clone();
+    ws.hosts[0].model.attached.insert("s".into());
+
+    let mut other_view = seed.hosts[0].model.views["s"].clone();
+    other_view.session_id = Some("u".into());
+    other_view.active_window_id = Some("u1".into());
+    for (w, id) in other_view.windows.iter_mut().zip(["u1", "u2"]) {
+        w.window_id = Some(id.into());
+    }
+    ws.hosts[1].model.connected = true;
+    ws.hosts[1].model.sessions = vec![session("u")];
+    ws.hosts[1].model.selected = Some("u".into());
+    ws.hosts[1].model.attached.insert("u".into());
+    ws.hosts[1].model.views.insert("u".into(), other_view);
+
+    let _rx0 = capture_host(&mut ws, 0);
+    let rx1 = capture_host(&mut ws, 1);
+    let mut rt = runtime(ws);
+
+    cycle(&mut rt, false);
+    assert_eq!(
+        rt.state.active, 1,
+        "already-attached host switches immediately"
+    );
+    assert!(
+        rt.state
+            .navigation
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.dispatch_at.is_none()),
+        "attached cross-host Ctrl+Tab must not wait 150ms settle"
+    );
+    assert_eq!(requests(&rx1)[0].2["window_id"], "u1");
+}

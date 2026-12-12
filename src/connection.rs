@@ -4774,7 +4774,21 @@ async fn handle_command(
             session, window, ..
         } => {
             state.attach_restored_selection = false;
-            let selected = shared.model.lock().expect("host model").selected.clone();
+            let (selected, already_active_window) = {
+                let m = shared.model.lock().expect("host model");
+                let already_active = window.as_deref().is_some_and(|w| {
+                    state.attached.contains(&session)
+                        && !m.background_views.contains(&session)
+                        && m.active_window_id(&session) == Some(w)
+                        && m.server_active_window_id(&session) == Some(w)
+                        && m.views.get(&session).is_some_and(|view| {
+                            view.windows
+                                .iter()
+                                .any(|win| win.window_id.as_deref() == Some(w))
+                        })
+                });
+                (m.selected.clone(), already_active)
+            };
             let api19 = control.welcome().api_revision >= FOCUS_HISTORY_MIN_API_REVISION;
             if selected.as_ref() != Some(&session) {
                 if !(api19 && state.attached.contains(&session)) {
@@ -4784,7 +4798,9 @@ async fn handle_command(
                     reselect(control, shared, state, sweep, &session, api19).await?;
                 }
             }
-            if let Some(window) = &window {
+            if let Some(window) = &window
+                && !already_active_window
+            {
                 request(
                     control,
                     "session.focus_window",
@@ -5470,7 +5486,7 @@ async fn run_data(
                                 }
                             }
                         },
-                        Ok(DataCommand::Visible(value)) => { if value && !visible { dirty = true; } else if !value && let Some(terminal) = &stream.terminal { selection.stop(terminal)?; } visible = value; }
+                        Ok(DataCommand::Visible(value)) => { if value && !visible { dirty = true; due = true; } else if !value && let Some(terminal) = &stream.terminal { selection.stop(terminal)?; } visible = value; }
                         Ok(DataCommand::Scroll(delta)) => if let Some(terminal) = &mut stream.terminal {
                             prompt_anchor = false;
                             pending_copy_search = None;
