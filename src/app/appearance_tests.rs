@@ -42,6 +42,31 @@ fn checked(rt: &Runtime<Workspace>) -> String {
 }
 
 #[test]
+fn omarchy_refreshes_chrome_and_terminal_only_on_change() {
+    let mut ws = workspace();
+    let rx = capture_host(&mut ws, 0);
+    let dir = ws.settings_path.with_extension("ghostty");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("Omarchy");
+    ws.theme_dirs = ThemeDirs {
+        user: Some(dir),
+        system: vec![],
+    };
+    ws.settings.chrome_theme = ChromeTheme::from_id("ghostty:Omarchy");
+    ws.settings.terminal_theme = TerminalThemeChoice::FollowChrome;
+    let mut rt = runtime(ws);
+    let now = std::time::Instant::now();
+    for (i, bg) in ["101010", "101010", "ffffff"].iter().enumerate() {
+        fs::write(&file, format!("background = #{bg}\nforeground = #777777\n")).unwrap();
+        rt.update(|s, tx| {
+            s.poll_omarchy(now + std::time::Duration::from_secs(i as u64 + 2), tx);
+        });
+        assert_eq!(rt.state.chrome.palette.dark, i != 2);
+        assert_eq!(theme_messages(&rx).len(), usize::from(i != 1));
+    }
+}
+
+#[test]
 fn chrome_picker_refreshes_both_file_sources_and_follows_their_terminal_colours() {
     let mut ws = workspace();
     let rx = capture_host(&mut ws, 0);

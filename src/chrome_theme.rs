@@ -135,6 +135,25 @@ static RESOLVED_BUILTINS: LazyLock<Vec<ResolvedTheme>> = LazyLock::new(|| {
 pub struct ThemeLibrary(Vec<(ChromeTheme, ResolvedTheme)>);
 
 impl ThemeLibrary {
+    /// Keep the previous palette while the theme file is being replaced.
+    pub fn refresh_ghostty(&mut self, id: &ChromeTheme, dirs: &ThemeDirs) -> bool {
+        let Some(name) = id.id().strip_prefix("ghostty:") else {
+            return false;
+        };
+        let Ok(term) = dirs.load(name) else {
+            return false;
+        };
+        if let Some((_, current)) = self.0.iter_mut().find(|(key, _)| key == id) {
+            if current.terminal == term {
+                return false;
+            }
+            *current = ghostty_theme(name, term);
+        } else {
+            self.0.push((id.clone(), ghostty_theme(name, term)));
+        }
+        true
+    }
+
     pub fn selected(dir: &Path, ghostty: &ThemeDirs, ids: &[&ChromeTheme]) -> Self {
         let mut themes = Self::default();
         for &id in ids {
