@@ -462,12 +462,18 @@ fn collect_osc8_spans(frame: &Frame) -> Vec<Osc8Span> {
     out
 }
 
-fn collect_concealed_spans(frame: &Frame, rendered_body_bg: Option<u32>) -> Vec<RowCellSpan> {
+fn collect_concealed_spans_in_rows(
+    frame: &Frame,
+    rows: Range<usize>,
+    rendered_body_bg: Option<u32>,
+) -> Vec<RowCellSpan> {
     let body_u32 = rendered_body_bg.unwrap_or(frame.bg);
     let tint = |c: u32| if c == frame.bg { body_u32 } else { c };
     let mut concealed_spans: Vec<RowCellSpan> = Vec::new();
+    let end = rows.end.min(frame.cells.len());
 
-    for (row_idx, cells) in frame.cells.iter().enumerate() {
+    for row_idx in rows.start..end {
+        let cells = &frame.cells[row_idx];
         let row = row_idx as u32;
         let mut active_concealed: Option<(u16, u16)> = None;
 
@@ -715,7 +721,8 @@ pub fn build_viewport_snapshot_with_body_bg(
     }
 
     let osc8_spans = collect_osc8_spans(frame);
-    let concealed_spans = collect_concealed_spans(frame, rendered_body_bg);
+    let concealed_spans =
+        collect_concealed_spans_in_rows(frame, 0..frame.cells.len(), rendered_body_bg);
     let bg = include_bg.then(|| build_bg_snapshot(frame, concealed_spans.clone()));
 
     ViewportSnapshot {
@@ -725,4 +732,46 @@ pub fn build_viewport_snapshot_with_body_bg(
         concealed_spans,
         bg,
     }
+}
+
+/// Builds only the single TUI-stitched logical line (and its concealed spans) containing `row_idx`,
+/// so pointer hover detection stays O(1 logical line) instead of scanning the entire viewport.
+#[must_use]
+pub fn build_line_snapshot_at(
+    frame: &Frame,
+    row_idx: usize,
+    rendered_body_bg: Option<u32>,
+) -> Option<(UnwrappedLine, Vec<RowCellSpan>)> {
+    if frame.cols == 0 || row_idx >= frame.cells.len() {
+        return None;
+    }
+    let mut group = std::collections::VecDeque::new();
+    group.push_back(build_raw_row(frame, row_idx));
+
+    let mut first = row_idx;
+    while first > 0 {
+        let prev = build_raw_row(frame, first - 1);
+        if should_stitch_tui_rows(&prev, group.front()?, frame.cols) {
+            group.push_front(prev);
+            first -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut last = row_idx;
+    while last + 1 < frame.cells.len() {
+        let next = build_raw_row(frame, last + 1);
+        if should_stitch_tui_rows(group.back()?, &next, frame.cols) {
+            group.push_back(next);
+            last += 1;
+        } else {
+            break;
+        }
+    }
+
+    let rows: Vec<RawViewportRow> = group.into_iter().collect();
+    let line = stitch_row_group(&rows)?;
+    let concealed = collect_concealed_spans_in_rows(frame, first..last + 1, rendered_body_bg);
+    Some((line, concealed))
 }

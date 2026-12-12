@@ -118,6 +118,7 @@ pub struct Workspace {
     pub(super) rearrange: super::drag::State,
     pub copy_mode: Option<super::copy_mode::Session>,
     pub link_hints: Option<super::hints::Session>,
+    pub quick_preview: super::quick_preview::State,
     /// Keys whose press went to a terminal, with what that press sent.
     pub forwarded: HashMap<super::bindings::Identity, super::input::Forwarded>,
     pub bindings: super::bindings::State,
@@ -415,6 +416,7 @@ impl Workspace {
             rearrange: Default::default(),
             copy_mode: None,
             link_hints: None,
+            quick_preview: Default::default(),
             forwarded: HashMap::new(),
             bindings: Default::default(),
             local_keymap,

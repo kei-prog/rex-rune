@@ -28,6 +28,8 @@ mod hot_path_bench_tests;
 mod ports_tests;
 #[path = "program_resume_tests.rs"]
 mod program_resume_tests;
+#[path = "quick_preview_tests.rs"]
+mod quick_preview_tests;
 // These fixtures exercise Unix process identity and the POSIX download store.
 #[cfg(unix)]
 #[path = "downloads_tests.rs"]

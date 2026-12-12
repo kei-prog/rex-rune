@@ -80,8 +80,8 @@ pub struct Term {
     image_stamp: u64,
     /// The link under the pointer while Ctrl is held, with the cell the pointer is on.
     pub link: Option<(usize, Link)>,
-    /// The link a Ctrl+press went down on; releasing over the same link opens it.
-    pub pressed_link: Option<String>,
+    /// The link or file path a Ctrl+press went down on; releasing over the same target opens it.
+    pub pressed_link: Option<(String, rex_rune::hints::HintTarget)>,
     /// The search field over the grid, while this terminal is being searched.
     pub search: Option<TextEdit>,
     /// The last text searched here and the corner the find bar is in.
@@ -873,6 +873,7 @@ impl Term {
     }
 
     /// The openable link under a point in the grid's own coordinates, with its cell index.
+    #[cfg(test)]
     pub fn link_at(&self, x: f32, y: f32, cell: (f32, f32)) -> Option<(usize, Link)> {
         let index = self.index(x, y, cell);
         self.frame.as_ref()?.link_at(index).map(|l| (index, l))

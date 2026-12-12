@@ -401,6 +401,10 @@ pub struct Settings {
     pub activity_view: ActivityView,
     pub updates: UpdatesConfig,
     pub downloads: DownloadsConfig,
+    /// Optional external command argv (`[program, arg...]`) used to open terminal links and
+    /// files in a quick-preview window instead of the OS default handler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_preview_command: Vec<String>,
     #[serde(skip_serializing_if = "ssh::SshConfig::is_default")]
     pub ssh: ssh::SshConfig,
     /// Passed to `rex skill setup` as `--session-naming`, always explicitly.
@@ -557,6 +561,7 @@ impl Default for Settings {
             activity_view: ActivityView::default(),
             updates: UpdatesConfig::default(),
             downloads: DownloadsConfig::default(),
+            quick_preview_command: Vec::new(),
             ssh: ssh::SshConfig::default(),
             agent_session_naming: false,
             chrome_theme: ChromeTheme::default(),
@@ -583,6 +588,14 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// Configured quick-preview command argv when its program name is non-empty.
+    pub fn quick_preview_command(&self) -> Option<&[String]> {
+        self.quick_preview_command
+            .first()
+            .is_some_and(|p| !p.trim().is_empty())
+            .then_some(self.quick_preview_command.as_slice())
+    }
+
     pub fn tab_position(&self) -> TabPosition {
         match (self.vertical_tabs, self.tabs_by_state) {
             (false, _) => TabPosition::Top,
