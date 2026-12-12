@@ -84,11 +84,14 @@ fn panes_of<'a>(windows: impl Iterator<Item = &'a Window>) -> Option<Vec<&'a str
         .collect()
 }
 
-fn idle_shell(model: &HostModel, block: &str) -> bool {
+fn shell_in_front(model: &HostModel, block: &str) -> bool {
     let shell = model.places.get(block).and_then(|place| place.shell);
     let front = model.foreground.get(block).and_then(|chain| chain.first());
-    shell.is_some()
-        && front == shell.as_ref()
+    shell.is_some() && front == shell.as_ref()
+}
+
+fn idle_shell(model: &HostModel, block: &str) -> bool {
+    shell_in_front(model, block)
         // Program status read on this connection, so a missing record means none.
         && model.status_read.contains(block)
         && !model.activity.get(block).is_some_and(|records| {
@@ -147,6 +150,9 @@ pub fn block_matches_program(model: &HostModel, block: &str, programs: &[String]
             model
                 .activity
                 .get(block)
+                // OSC reports can outlive an interrupted program. Trust the process
+                // names, not a leftover report, once the shell owns the terminal again.
+                .filter(|_| !shell_in_front(model, block))
                 .into_iter()
                 .flat_map(|records| records.values().filter_map(|r| r.app.as_deref())),
         );
