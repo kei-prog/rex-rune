@@ -2548,7 +2548,16 @@ impl Workspace {
         }
         match self.settings.interface.close_confirm {
             CloseConfirm::Always => None,
-            CloseConfirm::Never => Some(Hold::default()),
+            CloseConfirm::Never => {
+                let protected = &self.settings.interface.close_confirm_programs;
+                if !protected.is_empty()
+                    && quiet_close::matches_program(&self.hosts[host].model, closing, protected)
+                {
+                    None
+                } else {
+                    Some(Hold::default())
+                }
+            }
             CloseConfirm::IfProgram => quiet_close::quiet(&self.hosts[host].model, closing)
                 .then_some(Hold {
                     epoch: Some(self.hosts[host].model.connection_epoch),
@@ -2557,10 +2566,30 @@ impl Workspace {
         }
     }
 
-    /// Closing a floating layer cannot be undone, so only Never skips its question.
-    pub(super) fn unasked_layer_close(&self) -> bool {
-        !self.force_close_confirmation
-            && self.settings.interface.close_confirm == CloseConfirm::Never
+    /// Closing a floating layer cannot be undone, so only Never skips its question (and still
+    /// asks when any pane in the layer runs a protected program from `close_confirm_programs`).
+    pub(super) fn unasked_layer_close(&self, target: &super::panel::LayerTarget) -> bool {
+        if self.force_close_confirmation
+            || self.settings.interface.close_confirm != CloseConfirm::Never
+        {
+            return false;
+        }
+        let protected = &self.settings.interface.close_confirm_programs;
+        if protected.is_empty() {
+            return true;
+        }
+        let Some(host) = self.layer_host(target) else {
+            return false;
+        };
+        let blocks: Vec<String> = target.panes.iter().map(|(id, _)| id.clone()).collect();
+        !quiet_close::matches_program(
+            &self.hosts[host].model,
+            Closing::Panes {
+                session: &target.session,
+                blocks: &blocks,
+            },
+            protected,
+        )
     }
 
     /// Whether any close might skip its question, before its target is settled.

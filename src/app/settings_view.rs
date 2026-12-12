@@ -432,15 +432,22 @@ fn interface(s: &Workspace) -> El {
                     .key("prompt-cool-down"),
             )])],
         ),
-        section(
-            "Closing",
+        section("Closing", {
+            let never_desc = if s.settings.interface.close_confirm_programs.is_empty() {
+                NO_UNDO_CLOSE_NOTE.to_owned()
+            } else {
+                format!(
+                    "Except when running: {}.",
+                    s.settings.interface.close_confirm_programs.join(", ")
+                )
+            };
             [card([select_row_with_notes(
                 "close-confirm",
                 "Ask before closing",
                 match s.settings.interface.close_confirm {
                     CloseConfirm::Always => "Panes, tabs, sessions and floating layers.",
                     CloseConfirm::IfProgram => "Unless every pane that closes is an idle shell.",
-                    CloseConfirm::Never => NO_UNDO_CLOSE_NOTE,
+                    CloseConfirm::Never => &never_desc,
                 },
                 &["Always", "If a program is running", "Never"],
                 &[None, Some(IF_PROGRAM_CLOSE_NOTE), Some(NO_UNDO_CLOSE_NOTE)],
@@ -458,8 +465,8 @@ fn interface(s: &Workspace) -> El {
             .chain(
                 (s.settings.interface.close_confirm == CloseConfirm::IfProgram)
                     .then(|| footnote(IF_PROGRAM_CLOSE_FOOTNOTE).key("close-confirm-footnote")),
-            ),
-        ),
+            )
+        }),
         section(
             "Downloads",
             [card([disclosure(

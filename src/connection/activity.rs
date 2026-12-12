@@ -182,6 +182,9 @@ pub enum BlockEvent {
         executable: Option<String>,
         /// The script `name` was taken from, as a whole path.
         script: Option<String>,
+        /// Program and executable names from ancestor/child processes (e.g. `zaly.ts` when an
+        /// editor is running underneath it).
+        ancestors: Vec<String>,
         pids: Vec<u64>,
         /// Foreground directory and the terminal's own shell, for display-only titles.
         place: Place,
@@ -256,10 +259,27 @@ pub fn parse_process(body: &Value) -> BlockEvent {
         .chain(body["ancestors"].as_array().into_iter().flatten())
         .filter_map(|p| p["pid"].as_u64())
         .collect();
+    let mut ancestors = Vec::new();
+    for proc in body["ancestors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(&body["child"]))
+    {
+        for candidate in [program_name(proc), executable_name(proc), script_path(proc)]
+            .into_iter()
+            .flatten()
+        {
+            if !ancestors.contains(&candidate) {
+                ancestors.push(candidate);
+            }
+        }
+    }
     BlockEvent::Process {
         name: program_name(foreground),
         executable: executable_name(foreground),
         script: script_path(foreground),
+        ancestors,
         pids,
         place: Place::parse(body),
     }

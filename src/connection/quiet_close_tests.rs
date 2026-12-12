@@ -223,3 +223,41 @@ fn targets_the_view_cannot_account_for_ask() {
     assert!(!quiet(&nameless, Closing::Session(SESSION)));
     assert!(quiet(&nameless, tabs(&ids(&["one"]))));
 }
+
+#[test]
+fn matches_program_detects_script_stem_ancestors_and_ignores_other_programs() {
+    let mut m = model();
+    // Simulate older Rex API 31 (where `quiet` is false) — protected program check still works.
+    m.protocol.api_revision = Some(31);
+    let patterns = vec!["zaly".to_owned()];
+
+    // Plain shell and unrelated programs do not match.
+    m.programs.insert("a".into(), "zsh".into());
+    m.programs.insert("b".into(), "vim".into());
+    assert!(!matches_program(&m, tabs(&ids(&["one"])), &patterns));
+    assert!(!matches_program(&m, panes(&ids(&["a", "b"])), &patterns));
+
+    // `bun .../bin/zaly.ts` sets program="zaly.ts", executable="bun", script=".../zaly.ts".
+    m.programs.insert("c".into(), "zaly.ts".into());
+    m.executables.insert("c".into(), "bun".into());
+    m.scripts.insert(
+        "c".into(),
+        "/home/kei/ghq/github.com/kei-prog/zaly/packages/cli/bin/zaly.ts".into(),
+    );
+    assert!(matches_program(&m, panes(&ids(&["c"])), &patterns));
+    assert!(matches_program(&m, tabs(&ids(&["two"])), &patterns));
+    assert!(matches_program(&m, Closing::Session(SESSION), &patterns));
+    assert!(!matches_program(&m, tabs(&ids(&["one"])), &patterns));
+
+    // Child editor (`nvim`) running inside `zaly.ts` still matches via ancestor chain.
+    m.programs.insert("c".into(), "nvim".into());
+    m.executables.insert("c".into(), "nvim".into());
+    m.scripts.remove("c");
+    m.process_ancestors
+        .insert("c".into(), vec!["zaly.ts".into(), "bun".into()]);
+    assert!(matches_program(&m, tabs(&ids(&["two"])), &patterns));
+
+    // Missing session view conservatively returns true when patterns are configured.
+    m.views.clear();
+    assert!(matches_program(&m, Closing::Session(SESSION), &patterns));
+}

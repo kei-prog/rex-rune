@@ -369,7 +369,7 @@ impl Workspace {
                     }),
                 );
             }
-            LayerAction::Close if self.unasked_layer_close() => {
+            LayerAction::Close if self.unasked_layer_close(&target) => {
                 self.confirmed_layer_close(&target);
             }
             LayerAction::Close => self.confirm_layer_close(target),

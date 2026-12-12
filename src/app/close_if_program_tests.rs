@@ -312,3 +312,51 @@ fn a_cached_view_this_connection_never_attached_asks() {
         assert!(rx.is_empty(), "{way:?}");
     }
 }
+
+#[test]
+fn close_confirm_never_skips_ordinary_programs_but_asks_when_listed_program_runs() {
+    // 1. Ordinary program (`vim`) closes without asking even on Rex API 31.
+    let (mut ws, rx) = idle(CloseConfirm::Never);
+    ws.hosts[0].model.protocol.api_revision = Some(31);
+    ws.settings.interface.close_confirm_programs = vec!["zaly".into()];
+    ws.hosts[0]
+        .model
+        .programs
+        .insert("block:a".into(), "vim".into());
+    ws.hosts[0]
+        .model
+        .programs
+        .insert("block:b".into(), "zsh".into());
+    close(&mut ws, Way::Tab);
+    assert!(
+        ws.panel.is_none(),
+        "ordinary programs must close without asking"
+    );
+    assert!(
+        closes(&rx)
+            .iter()
+            .any(|(method, _, _, _)| *method == "session.close_window"),
+        "tab close request sent immediately"
+    );
+
+    // 2. Protected program (`zaly.ts` under `bun`) triggers confirmation for pane, tab, and session.
+    for way in [Way::Pane, Way::Tab, Way::Session] {
+        let (mut ws, rx) = idle(CloseConfirm::Never);
+        ws.hosts[0].model.protocol.api_revision = Some(31);
+        ws.settings.interface.close_confirm_programs = vec!["zaly".into()];
+        ws.hosts[0]
+            .model
+            .programs
+            .insert("block:b".into(), "zaly.ts".into());
+        ws.hosts[0]
+            .model
+            .executables
+            .insert("block:b".into(), "bun".into());
+        close(&mut ws, way);
+        assert!(asks(&ws, way), "protected program must confirm on {way:?}");
+        assert!(
+            rx.is_empty(),
+            "must not close before confirmation on {way:?}"
+        );
+    }
+}

@@ -908,6 +908,7 @@ fn unknown_states_kinds_and_events_stay_quiet() {
                 name: None,
                 executable: None,
                 script: None,
+                ancestors: Vec::new(),
                 pids: Vec::new(),
                 place: Default::default()
             }
@@ -973,6 +974,7 @@ fn progress_reports_set_and_clear_a_blocks_progress() {
         name: name.map(str::to_owned),
         executable: name.map(str::to_owned),
         script: None,
+        ancestors: Vec::new(),
         pids: name.map(|_| vec![7]).unwrap_or_default(),
         place: Default::default(),
     };
@@ -1013,6 +1015,7 @@ fn progress_goes_when_another_process_of_the_same_name_takes_the_foreground() {
         name: Some("python".into()),
         executable: Some("python".into()),
         script: None,
+        ancestors: Vec::new(),
         pids,
         place: Default::default(),
     };
@@ -1040,6 +1043,7 @@ fn progress_goes_with_the_process_not_just_its_name() {
         name: Some("python".into()),
         executable: Some("python".into()),
         script: None,
+        ancestors: Vec::new(),
         pids: pids.to_vec(),
         place: Default::default(),
     };
