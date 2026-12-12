@@ -171,14 +171,12 @@ fn remote_file_hint_downloads_via_api13_and_launches_quick_preview() {
             _ => None,
         })
         .expect("HostCommand::Download emitted for remote quick preview");
-    struct CleanupDir(std::path::PathBuf);
-    impl Drop for CleanupDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _staging_guard = CleanupDir(download_req.directory.clone());
-
+    let fixture_root = std::fs::canonicalize(rt.state.settings_path.parent().unwrap()).unwrap();
+    assert!(
+        download_req.directory.starts_with(&fixture_root),
+        "test staging must stay inside the owned fixture folder, got {}",
+        download_req.directory.display()
+    );
     assert_eq!(download_req.path, "/Users/kei/docs/spec.md");
     assert_eq!(download_req.block, "block:b");
     let transfer_id = download_req.id;
@@ -224,6 +222,16 @@ fn remote_file_hint_downloads_via_api13_and_launches_quick_preview() {
         !rt.state
             .quick_preview
             .contains_pending(host_id, transfer_id)
+    );
+    let staged_dir = download_req.directory.clone();
+    assert!(
+        staged_dir.exists(),
+        "staging dir stays alive while retained for the preview window"
+    );
+    drop(rt);
+    assert!(
+        !staged_dir.exists(),
+        "retained staging dir must be removed automatically on workspace drop"
     );
 }
 
@@ -338,5 +346,71 @@ fn remote_quick_preview_failure_cleans_up_staging_directory() {
         !rt.state
             .quick_preview
             .contains_pending(host_id, download_req.id)
+    );
+}
+
+#[test]
+fn remote_quick_preview_opener_failure_drops_staging_directory_immediately() {
+    let (mut ws, host_rx) = tabbed_workspace("split");
+    ws.settings.hosts[0].endpoint = "https://macbook-pro-rex.tail78b167.ts.net".into();
+    ws.hosts[0].model.protocol.api_revision = Some(download::MIN_API_REVISION);
+    ws.settings.quick_preview_command = vec!["/usr/local/bin/quick-web-preview".into()];
+    ws.quick_preview.fail_spawn = true;
+    let _rx = attach_pane(
+        &mut ws,
+        "block:b",
+        100,
+        8,
+        "remote /Users/kei/docs/fail.md\r\n",
+    );
+    let mut rt = runtime_at(ws, (1024., 700.));
+    rt.frame(1. / 60.);
+
+    rt.update(|s, tx| s.enter_link_hints(&json!({}), tx));
+    rt.frame(1. / 60.);
+    rt.key(KeyEvent {
+        key: Key::Text("a".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1. / 60.);
+
+    let download_req = host_rx
+        .try_iter()
+        .find_map(|cmd| match cmd {
+            HostCommand::Download(req) => Some(req),
+            _ => None,
+        })
+        .expect("HostCommand::Download emitted");
+    let saved_file = download_req.directory.join("fail.md");
+    std::fs::write(&saved_file, "hello").unwrap();
+
+    rt.update(|s, tx| {
+        let mut transfer = Transfer::new(
+            download_req.id,
+            download_req.session.clone(),
+            download_req.block.clone(),
+            download_req.path.clone(),
+            download_req.directory.clone(),
+            s.hosts[0].model.connection_epoch,
+        );
+        assert!(transfer.apply(DownloadEvent::Begun {
+            resolved: download_req.path.clone(),
+            name: "fail.md".into(),
+            hint: 5,
+            confirmation: None,
+        }));
+        assert!(transfer.apply(DownloadEvent::Saved {
+            path: saved_file.clone(),
+            bytes: 5,
+            short_of: None,
+        }));
+        s.hosts[0].model.downloads.push(transfer);
+        s.process_downloads(0, tx);
+    });
+    rt.frame(1. / 60.);
+
+    assert!(
+        !download_req.directory.exists(),
+        "opener failure must delete staged file and directory immediately"
     );
 }

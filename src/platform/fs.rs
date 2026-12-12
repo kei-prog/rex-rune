@@ -128,6 +128,77 @@ pub fn download_probe_symlink(
     }
 }
 
+/// Creates an exclusively owned, owner-only (`0700`) temporary staging directory for remote
+/// quick-preview downloads.
+///
+/// When `parent_override` is `None`, prefers `$XDG_RUNTIME_DIR` only if it is a real, non-symlink
+/// directory owned by the current user with no group/other permissions, otherwise creates a
+/// random exclusive directory directly inside the canonical system temp directory (never adopting
+/// a shared predictable subdirectory).
+pub fn create_private_staging_dir(
+    parent_override: Option<&std::path::Path>,
+) -> io::Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = unsafe { libc::geteuid() };
+        let parent = match parent_override {
+            Some(dir) => {
+                let canonical = std::fs::canonicalize(dir)?;
+                let meta = std::fs::symlink_metadata(&canonical)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "staging parent is not a real directory",
+                    ));
+                }
+                canonical
+            }
+            None => {
+                let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| {
+                        p.is_absolute()
+                            && std::fs::symlink_metadata(p).is_ok_and(|meta| {
+                                !meta.file_type().is_symlink()
+                                    && meta.is_dir()
+                                    && meta.uid() == euid
+                                    && (meta.permissions().mode() & 0o077) == 0
+                            })
+                    });
+                match xdg {
+                    Some(dir) => dir,
+                    None => std::fs::canonicalize(std::env::temp_dir())?,
+                }
+            }
+        };
+        let dir = tempfile::Builder::new()
+            .prefix("rex-rune-qp-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&parent)?;
+        let meta = std::fs::symlink_metadata(dir.path())?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.uid() != euid
+            || (meta.permissions().mode() & 0o077) != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "staging directory failed ownership or permission verification",
+            ));
+        }
+        Ok(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent_override;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Private quick-preview staging directories are not available on this platform yet",
+        ))
+    }
+}
+
 // These tests use Unix directory descriptors.
 #[cfg(all(test, unix))]
 mod tests {
@@ -156,5 +227,19 @@ mod tests {
         rename_no_replace(dir.as_raw_fd(), &name("a"), &name("c")).unwrap();
         assert!(!temp.path().join("a").exists());
         assert_eq!(std::fs::read(temp.path().join("c")).unwrap(), b"a");
+    }
+
+    #[test]
+    fn private_staging_dir_is_exclusive_owner_only_and_removed_on_drop() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let parent = tempfile::tempdir().unwrap();
+        let staged = create_private_staging_dir(Some(parent.path())).unwrap();
+        let path = staged.path().to_path_buf();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        drop(staged);
+        assert!(!path.exists());
     }
 }

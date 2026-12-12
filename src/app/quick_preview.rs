@@ -6,19 +6,24 @@ use rex_rune::{
     download::{self, Failure, State as DownloadState, Transfer},
     hints::{HintTarget, detect_target_at},
     links::Link,
+    platform::fs::create_private_staging_dir,
     ports::HostLocality,
 };
 use rune::Tx;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+use tempfile::TempDir;
 
-#[derive(Clone, Debug)]
+/// Maximum number of completed remote quick-preview staging directories kept alive so an external
+/// preview window can keep reading recent files without unbounded disk growth.
+const MAX_RETAINED_STAGED: usize = 16;
+
 struct PendingDownload {
     remote_path: String,
-    staging_dir: PathBuf,
+    staging_dir: TempDir,
     line: Option<u32>,
     column: Option<u32>,
 }
@@ -36,6 +41,8 @@ pub struct SpawnRecord {
 #[derive(Default)]
 pub struct State {
     pending: HashMap<(HostId, u64), PendingDownload>,
+    /// Completed remote preview directories kept alive until evicted or workspace exit.
+    retained: VecDeque<TempDir>,
     #[cfg(test)]
     pub spawned: Vec<SpawnRecord>,
     #[cfg(test)]
@@ -45,6 +52,13 @@ pub struct State {
 impl State {
     pub fn contains_pending(&self, host_id: HostId, transfer_id: u64) -> bool {
         self.pending.contains_key(&(host_id, transfer_id))
+    }
+
+    fn retain_staged(&mut self, dir: TempDir) {
+        while self.retained.len() >= MAX_RETAINED_STAGED {
+            self.retained.pop_front();
+        }
+        self.retained.push_back(dir);
     }
 }
 
@@ -106,24 +120,6 @@ pub fn spawn_quick_preview_command(
             let _ = child.wait();
         });
     Ok(())
-}
-
-fn staging_directory(transfer_id: u64) -> std::io::Result<PathBuf> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
-    let base = std::fs::canonicalize(&base).unwrap_or(base);
-    let root = base.join("rex-rune-quick-preview");
-    let dir = root.join(format!("p{}-t-{transfer_id}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(dir)
 }
 
 fn session_for_block(model: &rex_rune::connection::HostModel, block: &str) -> Option<String> {
@@ -337,7 +333,11 @@ impl Workspace {
         }
         let session = session.unwrap();
         let transfer_id = download::next_id();
-        let staging_dir = match staging_directory(transfer_id) {
+        #[cfg(test)]
+        let parent_override = self.settings_path.parent();
+        #[cfg(not(test))]
+        let parent_override: Option<&Path> = None;
+        let staging_dir = match create_private_staging_dir(parent_override) {
             Ok(dir) => dir,
             Err(err) => {
                 self.notify(format!(
@@ -346,12 +346,13 @@ impl Workspace {
                 return;
             }
         };
+        let staging_path = staging_dir.path().to_path_buf();
 
         self.quick_preview.pending.insert(
             (pane_key.0, transfer_id),
             PendingDownload {
                 remote_path: remote_path.clone(),
-                staging_dir: staging_dir.clone(),
+                staging_dir,
                 line,
                 column: col,
             },
@@ -364,7 +365,7 @@ impl Workspace {
                 session,
                 pane_key.1,
                 remote_path,
-                staging_dir,
+                staging_path,
             ))),
         );
     }
@@ -386,7 +387,11 @@ impl Workspace {
                 let qp = self.quick_preview.pending.remove(&key).unwrap();
                 self.downloads.announced.insert(key);
                 let saved = path.display().to_string();
-                if !self.open_in_quick_preview(&saved, qp.line, qp.column) {
+                if self.open_in_quick_preview(&saved, qp.line, qp.column) {
+                    self.quick_preview.retain_staged(qp.staging_dir);
+                } else {
+                    // Dropping `qp.staging_dir` removes the downloaded file immediately.
+                    drop(qp.staging_dir);
                     self.notify(format!(
                         "Downloaded {} for quick preview, but opener failed.",
                         qp.remote_path
@@ -395,7 +400,7 @@ impl Workspace {
             }
             DownloadState::Failed(failure) => {
                 let qp = self.quick_preview.pending.remove(&key).unwrap();
-                let _ = std::fs::remove_dir_all(&qp.staging_dir);
+                drop(qp.staging_dir);
                 self.downloads.announced.insert(key);
                 let host = self.settings.hosts[host_index].label.clone();
                 let reason = match failure {
@@ -410,14 +415,12 @@ impl Workspace {
                 ));
             }
             DownloadState::Cancelled => {
-                if let Some(qp) = self.quick_preview.pending.remove(&key) {
-                    let _ = std::fs::remove_dir_all(&qp.staging_dir);
-                }
+                self.quick_preview.pending.remove(&key);
                 self.downloads.announced.insert(key);
             }
             DownloadState::AwaitingConfirmation(_) => {
                 let qp = self.quick_preview.pending.remove(&key).unwrap();
-                let _ = std::fs::remove_dir_all(&qp.staging_dir);
+                drop(qp.staging_dir);
                 self.downloads.announced.insert(key);
                 self.send(host_index, HostCommand::DownloadCancel(transfer.id));
                 self.notify(format!(
