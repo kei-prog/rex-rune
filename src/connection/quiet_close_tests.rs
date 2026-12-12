@@ -225,6 +225,22 @@ fn targets_the_view_cannot_account_for_ask() {
 }
 
 #[test]
+fn interrupted_program_report_stops_matching_when_shell_returns() {
+    let mut m = model();
+    let patterns = ids(&["zaly"]);
+    let windows = ids(&["one"]);
+    let mut reports = record(ProgramState::Working);
+    reports.get_mut("").unwrap().app = Some("zaly".into());
+    m.activity.insert("a".into(), reports);
+    m.foreground.insert("a".into(), vec![200, 100, 1]);
+    assert!(matches_program(&m, tabs(&windows), &patterns));
+
+    m.foreground.insert("a".into(), vec![100, 1]);
+    m.programs.insert("a".into(), "zsh".into());
+    assert!(!matches_program(&m, tabs(&windows), &patterns));
+}
+
+#[test]
 fn matches_program_detects_script_stem_ancestors_and_ignores_other_programs() {
     let mut m = model();
     // Simulate older Rex API 31 (where `quiet` is false) — protected program check still works.
