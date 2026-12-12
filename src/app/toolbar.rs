@@ -791,6 +791,29 @@ pub fn mode_chip(s: &Workspace) -> Option<El> {
 
 /// The mode chip with `floor` as the least it shrinks to.
 fn mode_chip_at(s: &Workspace, floor: f32) -> Option<El> {
+    if let Some(hint_label) = s.link_hints_chip_label() {
+        let words = row()
+            .key("mode-chip")
+            .role("status")
+            .h(28.)
+            .shrink()
+            .min_w(floor)
+            .max_w(150.)
+            .px(8.)
+            .gap(5.)
+            .center_y()
+            .label(format!("Link hints: {hint_label}"))
+            .help(format!("Link hints ({hint_label}) · Escape to cancel"));
+        return Some(chip(
+            words.child(
+                text(hint_label)
+                    .key("mode-name")
+                    .font(medium(11.5))
+                    .color(rgb(ink()))
+                    .truncate(),
+            ),
+        ));
+    }
     if let Some(copy_label) = s.copy_mode_chip_label() {
         let words = row()
             .key("mode-chip")

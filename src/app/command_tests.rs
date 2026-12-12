@@ -46,6 +46,8 @@ const IDS: &[&str] = &[
     "pane.paste",
     "pane.select_all",
     "pane.copy_mode",
+    "pane.hints",
+    "pane.hints.copy",
     "pane.search",
     "pane.find_next",
     "pane.find_previous",

@@ -61,7 +61,7 @@ impl Workspace {
     }
 
     pub fn drop_files(&mut self, block: &str, paths: &[PathBuf]) {
-        if self.panel.is_some() || self.in_copy_mode() || paths.is_empty() {
+        if self.panel.is_some() || self.in_copy_mode() || self.in_link_hints() || paths.is_empty() {
             return;
         }
         self.clear_focus_history_walk();
@@ -85,7 +85,7 @@ impl Workspace {
     /// (`while_focused`); a pane menu's names its pane, focused or not, and reaches it as long
     /// as it is still a pane of that session. Either way nothing is pasted under a dialog.
     pub fn paste_into(&mut self, block: &str, while_focused: bool, tx: &mut Tx) {
-        if self.in_copy_mode() {
+        if self.in_copy_mode() || self.in_link_hints() {
             return;
         }
         let asked = self.term_key(block);
@@ -150,7 +150,7 @@ impl Workspace {
                 self.target(&asked.1)
                     .is_some_and(|t| self.target_exists(&t))
             };
-        still && self.panel.is_none() && !self.in_copy_mode()
+        still && self.panel.is_none() && !self.in_copy_mode() && !self.in_link_hints()
     }
 }
 
