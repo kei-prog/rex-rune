@@ -257,6 +257,18 @@ fn matches_program_detects_script_stem_ancestors_and_ignores_other_programs() {
         .insert("c".into(), vec!["zaly.ts".into(), "bun".into()]);
     assert!(matches_program(&m, tabs(&ids(&["two"])), &patterns));
 
+    // Unvisited background view or missing process metadata conservatively requires confirmation.
+    let mut bg = model();
+    bg.background_views.insert(SESSION.into());
+    assert!(matches_program(&bg, Closing::Session(SESSION), &patterns));
+
+    let mut no_proc = model();
+    no_proc.foreground.remove("a");
+    no_proc.programs.remove("a");
+    no_proc.executables.remove("a");
+    no_proc.scripts.remove("a");
+    assert!(matches_program(&no_proc, tabs(&ids(&["one"])), &patterns));
+
     // Missing session view conservatively returns true when patterns are configured.
     m.views.clear();
     assert!(matches_program(&m, Closing::Session(SESSION), &patterns));

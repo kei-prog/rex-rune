@@ -101,7 +101,7 @@ fn idle_shell(model: &HostModel, block: &str) -> bool {
 /// True when any pane affected by `closing` appears to be running one of `programs` (matched
 /// against foreground program, executable, script basename/stem, ancestor processes, and activity
 /// app reports). Returns `true` conservatively when `programs` is non-empty and the session's
-/// layout is not loaded yet so an uninspected session is not closed silently.
+/// layout is unvisited/uncached or any affected pane has no observed process metadata yet.
 pub fn matches_program(model: &HostModel, closing: Closing, programs: &[String]) -> bool {
     if programs.is_empty() {
         return false;
@@ -109,9 +109,19 @@ pub fn matches_program(model: &HostModel, closing: Closing, programs: &[String])
     let Some(blocks) = affected_cached(model, closing) else {
         return true;
     };
-    blocks
-        .into_iter()
-        .any(|block| block_matches_program(model, block, programs))
+    blocks.into_iter().any(|block| {
+        !has_process_metadata(model, block) || block_matches_program(model, block, programs)
+    })
+}
+
+fn has_process_metadata(model: &HostModel, block: &str) -> bool {
+    model.programs.contains_key(block)
+        || model.executables.contains_key(block)
+        || model.scripts.contains_key(block)
+        || model
+            .foreground
+            .get(block)
+            .is_some_and(|pids| !pids.is_empty())
 }
 
 /// True when `block` appears to be running any program named in `programs`.
@@ -157,6 +167,9 @@ fn affected_cached<'a>(model: &'a HostModel, closing: Closing<'a>) -> Option<Vec
         | Closing::Tabs { session, .. }
         | Closing::Session(session) => session,
     };
+    if model.background_views.contains(session) {
+        return None;
+    }
     let view = model.views.get(session)?;
     match closing {
         Closing::Panes { blocks, .. } => Some(blocks.iter().map(String::as_str).collect()),
