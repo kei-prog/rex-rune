@@ -112,7 +112,7 @@ fn the_working_word_is_quiet_by_default_on_every_surface() {
 
 #[test]
 fn the_working_word_is_opt_in_on_pills_and_session_rows() {
-    use crate::app::theme::{muted, muted_on_pill, muted_on_rail, rgb};
+    use crate::app::theme::{muted, muted_on_rail, palette, rgb};
     let (mut ws, _rx) = fixture();
     ws.settings.notifications.show_working_in_tabs = true;
     working(&mut ws, "block:b");
@@ -120,7 +120,7 @@ fn the_working_word_is_opt_in_on_pills_and_session_rows() {
     let rt = runtime(ws);
     assert_eq!(
         word(&rt, "tab-word:split"),
-        Some(("Working".into(), Some(rgb(muted_on_pill()))))
+        Some(("Working".into(), Some(rgb(palette().muted_on_track))))
     );
     assert_eq!(
         element(&rt, "tab:split").and_then(|e| e.label),
@@ -307,7 +307,7 @@ fn the_activity_switch_and_a_mute_silence_the_working_word() {
 #[test]
 fn the_working_word_uses_legible_inks_on_a_pill_and_a_rail() {
     use crate::app::theme::{
-        muted, muted_on_pill, muted_on_popover, muted_on_rail, muted_on_selected, rgb,
+        muted, muted_on_popover, muted_on_rail, muted_on_selected, palette, rgb,
     };
     // Gruvbox is one of the palettes whose plain muted ink misses 4.5:1 on a pill's
     // active fill, the rail's selected fill, the resting popover and the selected row.
@@ -320,7 +320,11 @@ fn the_working_word_uses_legible_inks_on_a_pill_and_a_rail() {
     working(&mut ws, "block:b");
     working(&mut ws, "block:build");
     let rt = runtime(ws);
-    assert_ne!(muted_on_pill(), muted(), "Gruvbox needs a pill variant");
+    assert_ne!(
+        palette().muted_on_track,
+        muted(),
+        "Gruvbox needs a pill variant"
+    );
     assert_ne!(muted_on_rail(), muted(), "Gruvbox needs a rail variant");
     assert_ne!(
         muted_on_popover(),
@@ -334,7 +338,7 @@ fn the_working_word_uses_legible_inks_on_a_pill_and_a_rail() {
     );
     let pill = word(&rt, "tab-word:split").expect("the pill's word").1;
     let row = word(&rt, "session-word:0:other").expect("the row's word").1;
-    assert_eq!(pill, Some(rgb(muted_on_pill())));
+    assert_eq!(pill, Some(rgb(palette().muted_on_track)));
     assert_eq!(row, Some(rgb(muted_on_rail())));
     std::fs::remove_file(&rt.state.settings_path).ok();
 }

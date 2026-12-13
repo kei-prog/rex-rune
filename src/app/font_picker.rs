@@ -46,6 +46,8 @@ pub struct FontState {
     /// The catalog's families the open picker lists, in order: those of its scope that
     /// match its search.
     shown: Vec<usize>,
+    /// Last laid-out height of this picker's virtual list.
+    list_height: f32,
     /// The fallback fonts `--font-fallback` gave this launch, which it uses in place of the
     /// saved list.
     pub launch_fallbacks: Option<Vec<String>>,
@@ -58,6 +60,7 @@ impl FontState {
         Self {
             catalog: None,
             shown: Vec::new(),
+            list_height: 0.,
             launch_fallbacks: (!options.font_fallback.is_empty())
                 .then(|| options.font_fallback.clone()),
             saved_fallbacks: settings.font_fallbacks.clone(),
@@ -94,7 +97,7 @@ pub const TEST_FAMILIES: &[(&str, bool)] = &[
 const WIDTH: f32 = 320.;
 const ROW: f32 = 29.;
 /// At most this many rows show at once; the rest scroll.
-const ROWS: f32 = 10.5;
+const ROWS: f32 = 10.;
 const FIELD: f32 = 34.;
 const SCOPE: f32 = 26.;
 const SAMPLE: f32 = 52.;
@@ -177,6 +180,7 @@ impl Workspace {
             FontPurpose::Terminal => "Terminal font",
             FontPurpose::Fallback => "Add fallback font",
         };
+        self.fonts.list_height = 0.;
         self.open_panel(PanelKind::Fonts(pick), title, &[("", "Search fonts", "")]);
         self.list_fonts();
     }
@@ -409,6 +413,7 @@ fn font_row(s: &Workspace, index: usize) -> El {
         Row {
             key: format!("font:{index}"),
             surface: "fonts",
+            search_focused: panel.inputs.first().is_some_and(|input| input.focused),
             activity: None,
             program: None,
             leading: None,
@@ -422,7 +427,7 @@ fn font_row(s: &Workspace, index: usize) -> El {
             keys: &[],
             height: ROW - 1.,
             check: Some(marked),
-            followup: false,
+            chevron: None,
             enabled,
             danger: false,
             selected: index == panel.selected && enabled,
@@ -453,12 +458,17 @@ pub fn popup(s: &Workspace, viewport: [f32; 2]) -> El {
         .anchor_to
         .as_deref()
         .and_then(rune::memo::window_layout);
-    let head = FIELD + 3. + SCOPE + 4. + 12. + SAMPLE;
+    // Outer padding (10), the three inter-child gaps and both bottom margins.
+    let head = FIELD + 3. + SCOPE + 4. + 13. + SAMPLE;
     // Over Settings the picker stays under the dialog's header, so the page's title and
     // Close are never behind it.
     let ceiling = settings_kit::under(panel)
         .and_then(|_| rune::memo::window_layout("settings-header"))
         .map_or(8., |[_, y, _, h]| y + h);
+    // A programmatic open or window resize can leave the button beyond
+    // the page clip. Measure and place against the same onscreen anchor.
+    let control =
+        control.map(|[x, y, w, h]| [x, y.clamp(ceiling, (vh - 8. - h).max(ceiling)), w, h]);
     let room = control.map(|[_, y, _, h]| {
         (
             vh - (y + h + popups::CONTROL_GAP) - 8.,
@@ -468,63 +478,66 @@ pub fn popup(s: &Workspace, viewport: [f32; 2]) -> El {
     let count = s.fonts.shown.len();
     let content = count as f32 * ROW;
     // Under its control wherever the whole list or six rows of it fit there, as every other
-    // list opens; over it only where that side has more room. The list scrolls, so it is
-    // as tall as the side it is on allows and no taller.
+    // list opens; over it only where that side has more room. If neither side has
+    // four whole rows, overlap the inert button rather than slicing the selection.
     let wanted = content.clamp(48., ROWS * ROW).min(6. * ROW);
     let over = room.is_some_and(|(below, above)| below - head < wanted && above > below);
-    let list_max = match room {
+    let available = match room {
         Some((_, above)) if over => above - head,
         Some((below, _)) => below - head,
         None => vh - 76. - head - 16.,
-    }
-    .clamp(ROW, ROWS * ROW);
+    };
+    let capacity = (vh - 8. - ceiling - head).clamp(ROW, ROWS * ROW);
+    let rows = (available.clamp(capacity.min(4. * ROW), capacity) / ROW).floor();
+    let list_max = rows * ROW;
     let view_h = content.min(list_max);
     let overflow = content > list_max + 1.;
 
-    let mut surface = glass(
-        col()
-            .key("menu-surface")
-            .role("menu")
-            .label(panel.title.clone())
-            .w(width)
-            .padding(5.)
-            .gap(1.)
-            .preserve_focus_on_press(true),
-        12.,
-        true,
-    )
-    .clip_rounded(12.)
-    .transition(pop_in())
-    .child(
-        row()
-            .w_full()
-            .h(FIELD)
-            .mb(3.)
-            .px(2.)
-            .center_y()
-            .radius(8.)
-            .continuous_corners()
-            .fill(tint(0.045))
-            .child(
-                TextInput::new(&panel.inputs[0])
-                    .placeholder("Search fonts")
-                    .active_descendant(Some(format!("entry:{}", panel.selected)))
-                    .leading_icon(&SEARCH)
-                    .leading_icon_size(14.)
-                    .text_style(ui(13.))
-                    .height(FIELD - 2.)
-                    .plain()
-                    .trailing(keycap("Esc", false))
-                    .on_edit(|s: &mut Workspace| s.edit_input(0))
-                    .on_change(|s: &mut Workspace, _: &mut Tx| s.font_query_changed())
-                    .on_key(picker_key)
-                    .width(None)
-                    .build(k)
-                    .key("popup-search")
-                    .w_full(),
-            ),
-    )
-    .child(scope_switch(pick.mono, inner));
+    let frame = col()
+        .key("menu-surface")
+        .role("menu")
+        .label(panel.title.clone())
+        .w(width);
+    let mut surface = col()
+        .key("menu-content")
+        .child(
+            row()
+                .w_full()
+                .h(FIELD)
+                .mb(3.)
+                .px(2.)
+                .center_y()
+                .radius(8.)
+                .continuous_corners()
+                .fill(tint(0.045))
+                .border(
+                    if panel.inputs[0].focused { 1.5 } else { 1. },
+                    if panel.inputs[0].focused {
+                        rgb(palette.focus_border)
+                    } else {
+                        border_strong()
+                    },
+                )
+                .child(
+                    TextInput::new(&panel.inputs[0])
+                        .placeholder("Search fonts")
+                        .active_descendant(Some(format!("entry:{}", panel.selected)))
+                        .leading_icon(&SEARCH)
+                        .leading_icon_size(14.)
+                        .text_style(ui(13.))
+                        .height(FIELD - 2.)
+                        .plain()
+                        .trailing(keycap("Esc", false))
+                        .on_edit(|s: &mut Workspace| s.edit_input(0))
+                        .on_change(|s: &mut Workspace, _: &mut Tx| s.font_query_changed())
+                        .on_key(picker_key)
+                        .width(None)
+                        .build(k)
+                        .key("popup-search")
+                        .w_full(),
+                ),
+        )
+        .child(scope_switch(pick.mono, inner));
 
     if count == 0 {
         let none = match (pick.mono, s.query().is_empty()) {
@@ -538,13 +551,22 @@ pub fn popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 text(none)
                     .key("font-none")
                     .font(ui(13.))
-                    .color(rgb(muted()))
+                    .color(rgb(muted_on_popover()))
                     .wrap(),
             ),
         );
     } else {
         let mut scroller = col()
             .key("results-scroll")
+            .on_layout_tx(|s: &mut Workspace, [_, _, _, h], tx| {
+                // Shrinking by one point can hide a whole row. Leave manual scrolling alone.
+                if let Some(panel) = &s.panel
+                    && matches!(panel.kind, PanelKind::Fonts(_))
+                    && h < std::mem::replace(&mut s.fonts.list_height, h)
+                {
+                    tx.scroll_into_view(panel.entry_key(panel.selected, None));
+                }
+            })
             .w_full()
             .h(view_h)
             .scroll(ScrollSpec {
@@ -575,6 +597,20 @@ pub fn popup(s: &Workspace, viewport: [f32; 2]) -> El {
         surface = surface.child(results);
     }
 
+    let mut footer = col()
+        .key("font-sample")
+        .w_full()
+        .h(SAMPLE)
+        .px(12.)
+        .py(5.)
+        .fill(tint(0.03))
+        .clip_rounded(0.)
+        .child(
+            el().key("font-sample-rule")
+                .pin(Some(0.), Some(0.), Some(0.), None)
+                .h(1.)
+                .fill(border_subtle()),
+        );
     if let Some(family) = s
         .fonts
         .shown
@@ -583,31 +619,22 @@ pub fn popup(s: &Workspace, viewport: [f32; 2]) -> El {
     {
         // Only the highlighted family is shaped, not every installed file or list row.
         // Rune resolves Named families lazily through the platform font collection.
-        surface = surface.child(
-            col()
-                .key("font-sample")
-                .w_full()
-                .h(SAMPLE)
-                .px(12.)
-                .py(5.)
-                .clip_rounded(0.)
-                .child(
-                    text("Requested face · unavailable glyphs may fall back")
-                        .font(ui(10.))
-                        .color(rgb(muted()))
-                        .truncate(),
-                )
-                .child(
-                    text(format!("{}  Aa 0O 1il", family.name))
-                        .key("font-family-sample")
-                        .font(rune::TextStyle::new(16., 400.).family(fonts::named(&family.name)))
-                        .color(rgb(ink()))
-                        .nowrap(),
-                ),
-        );
-    } else {
-        surface = surface.child(el().h(SAMPLE));
+        footer = footer
+            .child(
+                text("Requested face · unavailable glyphs may fall back")
+                    .font(ui(10.5))
+                    .color(rgb(muted_on_card_inset()))
+                    .truncate(),
+            )
+            .child(
+                text(format!("{}  Aa 0O 1il", family.name))
+                    .key("font-family-sample")
+                    .font(rune::TextStyle::new(16., 400.).family(fonts::named(&family.name)))
+                    .color(rgb(ink()))
+                    .nowrap(),
+            );
     }
+    let mut surface = popups::popup_frame(frame, surface.child(footer));
 
     let mut layer = match settings_kit::under(panel) {
         Some(_) => settings_view::settings_under(s, viewport),
@@ -626,17 +653,22 @@ pub fn popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 .focus_return(key.clone()),
         );
     }
-    let estimated = head + view_h.max(48.);
+    let estimated = head + if count == 0 { 62. } else { view_h };
     let Some([cx, cy, cw, ch]) = control else {
         let x = ((vw - width) / 2.).max(8.);
-        return layer.child(surface.absolute(x, 76_f32.min((vh - estimated - 8.).max(8.))));
+        return layer
+            .child(surface.absolute(x, 76_f32.clamp(ceiling, (vh - estimated - 8.).max(ceiling))));
     };
     // Its trailing edge on the control's; pinned by the edge that touches the control, so
     // the gap holds whatever the list's height turns out to be.
     let x = (cx + cw - width).clamp(8., (vw - width - 8.).max(8.));
     layer.child(if over {
-        surface.pin(Some(x), None, None, Some(vh - (cy - popups::CONTROL_GAP)))
+        let bottom = (vh - cy + popups::CONTROL_GAP).clamp(8., (vh - ceiling - estimated).max(8.));
+        surface.pin(Some(x), None, None, Some(bottom))
     } else {
-        surface.absolute(x, cy + ch + popups::CONTROL_GAP)
+        surface.absolute(
+            x,
+            (cy + ch + popups::CONTROL_GAP).clamp(ceiling, (vh - estimated - 8.).max(ceiling)),
+        )
     })
 }

@@ -5,8 +5,8 @@
 use super::{
     panel::Intent,
     settings_kit::{
-        ChipTone, button, card, footnote, on_return, page, row_frame, section, select_row, setting,
-        state_chip, stepper, words,
+        ChipTone, Segment, button, card, footnote, on_return, page, row_frame, section,
+        segmented_fixed, select_row, setting, state_chip, stepper, words,
     },
     settings_nav::SubPage,
     term::{self, Metrics},
@@ -89,42 +89,44 @@ fn metrics_card(s: &Workspace, inks: &Inks) -> El {
                 |s, _| s.edit_typography(|font| font.step_line_height(1)),
             ),
         ),
-        // The value carries its unit, as Line height's does, and the unit has a row of its
-        // own: the two steppers are alone in their slots, so they line up on both edges.
         setting(
             "Character spacing",
-            "Added to the width of every character.",
-            stepper(
-                "char-spacing",
-                format!("{}{}", signed(font.spacing()), unit.suffix()),
-                |s, _| s.edit_typography(|font| font.step_spacing(-1)),
-                |s, _| s.edit_typography(|font| font.step_spacing(1)),
-            ),
-        ),
-        select_row(
-            "char-spacing-unit",
-            "Spacing unit",
             match unit {
-                SpacingUnit::Px => "Points, from \u{2212}3 to +12.",
-                SpacingUnit::Percent => {
-                    "A share of the character's width, from \u{2212}30% to +100%."
-                }
+                SpacingUnit::Px => "Points, from −3 to +12.",
+                SpacingUnit::Percent => "A share of the character's width, from −30% to +100%.",
             },
-            &SpacingUnit::ALL.map(SpacingUnit::name),
-            SpacingUnit::ALL
-                .iter()
-                .position(|choice| *choice == unit)
-                .unwrap_or_default(),
-            |s, i, _| {
-                s.edit_typography(|font| {
-                    font.set_spacing_unit(SpacingUnit::ALL[i.min(SpacingUnit::ALL.len() - 1)])
-                })
-            },
-        ),
+            row()
+                .gap(8.)
+                .center_y()
+                .child(
+                    segmented_fixed(
+                        "char-spacing-unit",
+                        76.,
+                        &[
+                            Segment::new("pt").described("Points"),
+                            Segment::new("%").described("Percent"),
+                        ],
+                        Some(usize::from(unit == SpacingUnit::Percent)),
+                        |s, i, _| {
+                            s.edit_typography(|font| font.set_spacing_unit(SpacingUnit::ALL[i]))
+                        },
+                    )
+                    .label("Spacing unit")
+                    .help("Spacing unit in points or percent"),
+                )
+                .child(stepper(
+                    "char-spacing",
+                    format!("{}{}", signed(font.spacing()), unit.suffix()),
+                    |s, _| s.edit_typography(|font| font.step_spacing(-1)),
+                    |s, _| s.edit_typography(|font| font.step_spacing(1)),
+                )),
+        )
+        .key("character-spacing"),
         setting(
             "Ligatures",
             ligatures_help,
             Switch::new(font.ligatures)
+                .flat()
                 .label("Ligatures")
                 .hide_label()
                 .disabled(!ligatures_available)
@@ -166,6 +168,7 @@ fn fallback_row(s: &Workspace, index: usize, family: &str, count: usize) -> El {
             .disabled(disabled)
             .on_press(move |s: &mut Workspace, tx: &mut Tx| act(s, &name, tx))
             .build(k)
+            .size(28., 28.)
             .key(key);
         if disabled {
             button
@@ -178,7 +181,7 @@ fn fallback_row(s: &Workspace, index: usize, family: &str, count: usize) -> El {
         .child(
             text((index + 1).to_string())
                 .font(mono(11.5))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_card_inset()))
                 .w(14.),
         )
         .child(words(family, ""));

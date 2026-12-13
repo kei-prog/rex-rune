@@ -1,7 +1,7 @@
 //! Header-only fading: local preferences, rendered boundaries and existing focus policy.
 use super::pane_verb_tests::{Camera, framed_terminal, rect};
 use super::*;
-use crate::app::{pane_header, panel::SettingsSection, theme::*};
+use crate::app::{panel::SettingsSection, theme::*};
 use rex_rune::settings::{PaneDensity, PaneHeader};
 
 pub(super) fn settle(rt: &mut Runtime<Workspace>) {
@@ -188,14 +188,9 @@ fn header_fading_matrix_changes_only_names_and_enabled_icons() {
                                 for (block, before) in &headers {
                                     let after = subtree(&rt, &format!("pane-header:{block}"));
                                     assert_eq!(before.len(), after.len());
-                                    let fade = if (pane
+                                    let fade = (pane
                                         && rt.state.focused_block().as_deref() != Some(block))
-                                        || (window && !window_focused)
-                                    {
-                                        pane_header::FADE
-                                    } else {
-                                        1.
-                                    };
+                                        || (window && !window_focused);
                                     for (a, b) in before.iter().zip(&after) {
                                         assert_eq!(
                                             (a.rect, a.fill, a.opacity),
@@ -214,11 +209,19 @@ fn header_fading_matrix_changes_only_names_and_enabled_icons() {
                                         .any(|key| a.path.contains(key))
                                             && a.text_color.is_some()
                                             && a.opacity == 1.;
-                                        if name || icon {
-                                            let color = a.text_color.unwrap();
+                                        if fade && (name || icon) {
+                                            let is_name_or_program =
+                                                name || a.path.contains("pane-icon:");
+                                            let expected = if is_name_or_program {
+                                                palette().header_muted_faded
+                                            } else {
+                                                palette().header_icon_rest
+                                            };
                                             assert_eq!(
                                                 b.text_color,
-                                                Some(color.alpha(color.a * fade))
+                                                Some(rgb(expected)),
+                                                "{}",
+                                                b.path
                                             );
                                         } else {
                                             assert_eq!(
@@ -274,8 +277,12 @@ fn header_fading_native_focus_callback_keeps_existing_claim_policy() {
         settle(&mut rt);
         assert!(!rt.state.window_focused);
         assert_eq!(
-            element(&rt, "pane-name:block:b").text_color.unwrap().a,
-            if on { pane_header::FADE } else { 1. }
+            element(&rt, "pane-name:block:b").text_color,
+            Some(rgb(if on {
+                palette().header_muted_faded
+            } else {
+                ink()
+            }))
         );
         // The invisible IME anchor intentionally follows window focus; every terminal cell and
         // decoration stays identical.
@@ -358,6 +365,73 @@ fn header_fading_switches_search_save_and_fit_at_minimum_size() {
     }
 }
 
+// Rune interpolates hover colours in linear light. Finishing a spring can
+// leave a channel one floating-point step away from its target.
+fn assert_hover_colour(actual: Option<rune::Color>, expected: rune::Color) {
+    let c = actual.expect("hover colour");
+    for delta in [
+        c.r - expected.r,
+        c.g - expected.g,
+        c.b - expected.b,
+        c.a - expected.a,
+    ] {
+        assert!(delta.abs() <= f32::EPSILON, "{c:?} vs {expected:?}");
+    }
+}
+
+#[test]
+fn losing_window_focus_quiets_controls_but_fades_identity_only_when_enabled() {
+    let (mut ws, host) = tabbed_workspace("single");
+    ws.settings.pane_header = PaneHeader::Always;
+    ws.window_focused = true;
+    let mut rt = runtime(ws);
+    settle(&mut rt);
+    let row = rect(&rt, "pane-header:block:a");
+    let id = |rt: &Runtime<Workspace>| {
+        [
+            element(rt, "pane-name:block:a").text_color,
+            drawn(rt, "pane-icon:block:a"),
+        ]
+    };
+    let normal = id(&rt);
+    assert_eq!(normal, [Some(rgb(ink())); 2]);
+    assert_eq!(drawn(&rt, "pane-split-right:block:a"), Some(rgb(muted())));
+    assert_eq!(
+        element(&rt, "pane:block:a").border_color,
+        Some(rgb(palette().focus_border))
+    );
+    for fade in [false, true] {
+        rt.update(|s, _| {
+            s.window_focused = false;
+            s.settings.interface.fade_pane_headers_in_inactive_window = fade;
+        });
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "pane-header:block:a"), row);
+        assert_ne!(
+            element(&rt, "pane:block:a").border_color,
+            Some(rgb(palette().focus_border))
+        );
+        assert_eq!(
+            drawn(&rt, "pane-split-right:block:a"),
+            Some(rgb(palette().header_icon_rest))
+        );
+        assert_eq!(
+            id(&rt),
+            if fade {
+                [Some(rgb(palette().header_muted_faded)); 2]
+            } else {
+                normal
+            }
+        );
+    }
+    rt.update(|s, _| s.window_focused = true);
+    settle(&mut rt);
+    assert_eq!(id(&rt), normal);
+    assert_eq!(drawn(&rt, "pane-split-right:block:a"), Some(rgb(muted())));
+    assert!(host.is_empty());
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
 #[test]
 fn header_fading_preserves_hover_disabled_buttons_and_keyboard_destination() {
     let _families = rune::text::with_families("Inter", "Inter");
@@ -381,7 +455,7 @@ fn header_fading_preserves_hover_disabled_buttons_and_keyboard_destination() {
         .into_iter()
         .find(|e| e.text_color.is_some())
         .unwrap();
-    assert_eq!(icon.text_color, Some(rgb(ink())));
+    assert_hover_colour(icon.text_color, rgb(ink()));
     assert_eq!(icon.opacity, 1.);
     click(&mut rt, "pane-split-right:block:a");
     assert_eq!(requests(&host)[0].0, "session.new_split");
@@ -413,40 +487,28 @@ fn header_name_hover_restores_colour_without_focus_or_input() {
         let grid = subtree(&rt, &format!("grid:{block}"));
         rt.update(|s, _| s.settings.interface.fade_pane_headers_in_inactive_window = true);
         settle(&mut rt);
-        let faded = Some(original.alpha(original.a * pane_header::FADE));
-        let faded_icon = lit.alpha(lit.a * pane_header::FADE);
+        let faded_icon = rgb(palette().header_muted_faded);
+        let faded = Some(faded_icon);
         assert_eq!(element(&rt, &key).text_color, faded);
-        assert_eq!(drawn(&rt, &icon_key), Some(faded_icon));
+        assert_hover_colour(drawn(&rt, &icon_key), faded_icon);
         let [x, y, w, h] = rect(&rt, &key);
         rt.pointer_move(x + w / 2., y + h / 2.);
         settle(&mut rt);
-        assert_eq!(element(&rt, &key).text_color, Some(original));
-        assert_eq!(
-            drawn(&rt, &icon_key),
-            Some(lit),
-            "the icon returns with the name"
-        );
+        assert_hover_colour(element(&rt, &key).text_color, original);
+        assert_hover_colour(drawn(&rt, &icon_key), lit);
         rt.pointer_move(0., 0.);
         settle(&mut rt);
-        assert_eq!(element(&rt, &key).text_color, faded);
-        assert_eq!(drawn(&rt, &icon_key), Some(faded_icon));
+        assert_hover_colour(element(&rt, &key).text_color, faded_icon);
+        assert_hover_colour(drawn(&rt, &icon_key), faded_icon);
         // The glyph has its own hover target, inside the same header.
         let [x, y, w, h] = rect(&rt, &icon_key);
         rt.pointer_move(x + w / 2., y + h / 2.);
         settle(&mut rt);
-        assert_eq!(
-            drawn(&rt, &icon_key),
-            Some(lit),
-            "hovering the glyph restores it too"
-        );
-        assert_eq!(
-            element(&rt, &key).text_color,
-            Some(original),
-            "the name comes back with it"
-        );
+        assert_hover_colour(drawn(&rt, &icon_key), lit);
+        assert_hover_colour(element(&rt, &key).text_color, original);
         rt.pointer_move(0., 0.);
         settle(&mut rt);
-        assert_eq!(drawn(&rt, &icon_key), Some(faded_icon));
+        assert_hover_colour(drawn(&rt, &icon_key), faded_icon);
         assert_same(&grid, &subtree(&rt, &format!("grid:{block}")));
         assert!(host.is_empty() && sent.is_empty() && rt.state.claimed.is_empty());
         std::fs::remove_file(&rt.state.settings_path).ok();
@@ -473,8 +535,8 @@ fn header_fading_keeps_interface_zoom_and_floating_header_geometry() {
         assert_same(&grid, &subtree(&rt, "grid:block:b"));
         assert_eq!(header, rect(&rt, "pane-header:block:b"));
         assert_eq!(
-            element(&rt, "pane-name:block:b").text_color.unwrap().a,
-            pane_header::FADE
+            element(&rt, "pane-name:block:b").text_color,
+            Some(rgb(palette().header_muted_faded))
         );
         assert!(sent.is_empty() && host.is_empty() && rt.state.claimed.is_empty());
         std::fs::remove_file(&rt.state.settings_path).ok();

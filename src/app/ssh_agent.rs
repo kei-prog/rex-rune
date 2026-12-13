@@ -173,7 +173,9 @@ impl Workspace {
     pub fn open_ssh_agents(&mut self) {
         self.open_panel(PanelKind::SshAgents, "SSH agent", &[]);
         if let Some(current) = self.entries().iter().position(|e| e.current) {
-            self.panel.as_mut().unwrap().selected = current;
+            let panel = self.panel.as_mut().unwrap();
+            panel.selected = current;
+            panel.reveal = true;
         }
     }
 

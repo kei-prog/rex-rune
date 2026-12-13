@@ -42,10 +42,9 @@ ROOT = SCRIPTS.parent
 BINARY = os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-rune"))
 VPTR = os.environ.get("REX_VPTR", str(ROOT / "tools/vptr/target/release/vptr"))
 
-# The toolbar's geometry in points (`toolbar.rs`, `window_controls.rs`): a 52 pt bar, 36 pt
-# buttons whose 30 pt disc starts 2 pt in, the end button 10 pt wider to reach the corner,
-# and a 13 pt divider between the toolbar's own three buttons and the window's.
-BAR, BUTTON, EDGE, DIVIDER = 52, 36, 46, 13
+# The end window button extends to the corner. App buttons have their own pitch.
+BAR, BUTTON, EDGE, DIVIDER = 40, 36, 44, 13
+APP_BUTTON, GAP = 34, 6
 RIGHT = "appmenu:minimize,maximize,close"
 LEFT = "close,minimize,maximize:appmenu"
 
@@ -310,12 +309,12 @@ def x11(work, captures):
              lambda: f"the second press did not restore: {geometry()} {state()}")
         print("x11: the same button restores", geometry())
 
-        # The toolbar's drag space ends 8 pt before Commands; a double click there maximizes
+        # The toolbar's drag space ends one gap before Commands; a double click there maximizes
         # as the window's own title bar would.
-        drag = width - EDGE - BUTTON * 2 - DIVIDER - BUTTON * 3 - 8 - 24
+        drag = width - EDGE - BUTTON * 2 - DIVIDER - APP_BUTTON * 3 - GAP - 24
         click(drag, repeat=2)
         wait(maximized, lambda: f"a double click on the drag space did not maximize: {state()}")
-        drag = geometry()[2] - EDGE - BUTTON * 2 - DIVIDER - BUTTON * 3 - 8 - 24
+        drag = geometry()[2] - EDGE - BUTTON * 2 - DIVIDER - APP_BUTTON * 3 - GAP - 24
         time.sleep(0.6)
         click(drag, repeat=2)
         wait(lambda: not maximized(), "a second double click did not restore")
@@ -394,14 +393,14 @@ def wayland(work, captures):
         def ink(left, right):
             """How much the bar's pixels vary between two columns: 0 where nothing is drawn."""
             return float(subprocess.check_output(
-                ["magick", str(shot), "-crop", f"{right - left}x30+{left}+11", "+repage",
+                ["magick", str(shot), "-crop", f"{right - left}x30+{left}+{(BAR - 30) // 2}", "+repage",
                  "-format", "%[fx:standard_deviation]", "info:"], env=env, text=True))
 
         # With Close alone the toolbar's own three buttons end 13 pt before it, and the drag
         # space before them is bare; three window buttons would push Commands and New tab
         # 72 pt further left, into it.
-        own = width - EDGE - DIVIDER - BUTTON * 3
-        assert ink(own, own + BUTTON) > 0.01, "Commands is not where Close alone puts it"
+        own = width - EDGE - DIVIDER - APP_BUTTON * 3
+        assert ink(own, own + APP_BUTTON) > 0.01, "Commands is not where Close alone puts it"
         assert ink(own - 2 * BUTTON, own - 4) < 0.002, "more than Close is drawn at the right"
         assert ink(width - EDGE, width) > 0.01, "Close is not drawn in the corner"
         print("wayland: sway cannot minimize or maximize, so Close is drawn alone")

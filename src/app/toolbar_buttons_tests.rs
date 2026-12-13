@@ -97,8 +97,8 @@ fn hiding_buttons_reclaims_tab_width_without_losing_scroll_or_window_controls() 
         assert!(has(&rt, key), "retained: {key}");
     }
     let track = rect(&rt, "tab-track");
-    assert_eq!(track[0], 10., "no gap left where the buttons were");
-    assert!(track[2] > track_before + 250.);
+    assert_eq!(track[0], 8., "no gap left where the buttons were");
+    assert!(track[2] > track_before + 240.);
     assert_eq!(rect(&rt, "title-drag")[2], 48.);
     assert_eq!(rect(&rt, "close-app"), close);
     assert_eq!(rect(&rt, "pane:block:a"), pane);

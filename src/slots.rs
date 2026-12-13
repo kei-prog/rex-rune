@@ -328,7 +328,9 @@ pub fn drop_zone(rect: Rect, p: [f32; 2], scale: f32, splittable: bool) -> Optio
             .min(0.5 * extent)
             .max(f32::EPSILON)
     };
-    let (bx, by) = (band(w), band(h));
+    // A toolbar can leave only a few dozen reachable points of a slot.
+    // Keep a middle fifth for Replace between the up and down targets.
+    let (bx, by) = (band(w), band(h).min(h * 0.4));
     [
         (Direction::Left, (p[0] - x) / bx),
         (Direction::Right, (x + w - p[0]) / bx),

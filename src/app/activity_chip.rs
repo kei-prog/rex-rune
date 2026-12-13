@@ -12,6 +12,8 @@ const MIN_WIDTH: f32 = 720.;
 pub struct Summary {
     pub count: usize,
     pub needs_you: bool,
+    /// Errors left out of the one-label chip when a tab is waiting.
+    other_errors: usize,
 }
 
 impl Summary {
@@ -21,6 +23,22 @@ impl Summary {
             (true, n) => format!("{n} need you"),
             (false, 1) => "1 error".into(),
             (false, n) => format!("{n} errors"),
+        }
+    }
+
+    pub fn breakdown(&self) -> String {
+        match self.other_errors {
+            0 => self.label(),
+            1 => format!("{}, 1 error", self.label()),
+            n => format!("{}, {n} errors", self.label()),
+        }
+    }
+
+    pub fn icon(&self) -> &'static rune::Icon {
+        if self.needs_you {
+            &super::theme::WAITING
+        } else {
+            &super::theme::ERROR
         }
     }
 
@@ -73,18 +91,10 @@ impl Workspace {
                 _ => {}
             }
         }
-        if waiting > 0 {
-            Some(Summary {
-                count: waiting,
-                needs_you: true,
-            })
-        } else if errors > 0 {
-            Some(Summary {
-                count: errors,
-                needs_you: false,
-            })
-        } else {
-            None
-        }
+        (waiting > 0 || errors > 0).then_some(Summary {
+            count: if waiting > 0 { waiting } else { errors },
+            needs_you: waiting > 0,
+            other_errors: if waiting > 0 { errors } else { 0 },
+        })
     }
 }

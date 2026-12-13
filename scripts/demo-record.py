@@ -220,7 +220,8 @@ def main():
             wait(after)
 
         LW, LH = W / SCALE, H / SCALE
-        top, mid = 52, (52 + LH - 10) / 2
+        top = 40
+        mid = (top + LH - 10) / 2
 
         # 1. A command in the first pane.
         beat("start")

@@ -422,6 +422,20 @@ fn minimum_popup_has_no_clipboard_or_pty_actions_even_on_repeat_ime_and_pointer(
     for _ in 0..30 {
         rt.frame(1. / 60.);
     }
+    let rect = |key| super::pane_verb_tests::rect(&rt, key);
+    assert!(rect("resume-footer")[3] <= 44.);
+    assert_eq!(rect("resume-footer-rule")[3], 1.);
+    for i in 0..3 {
+        assert_eq!(
+            super::pane_verb_tests::rect(&rt, &format!("resume-verdict:{i}"))[3],
+            20.
+        );
+    }
+    assert!(
+        element_text(&rt, "resume-footer")
+            .iter()
+            .any(|line| line.contains("resume.trust"))
+    );
     click(&mut rt, "entry:0");
     press(&mut rt, Key::Enter);
     rt.repeat_key(KeyEvent {

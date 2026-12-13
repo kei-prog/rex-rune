@@ -96,8 +96,9 @@ try:
     app, window = desk.launch(sid, config, size="1024x700", log=log)
     wait(lambda: size()["columns"] == 90, "asymmetric IBM Plex grid was not 90 columns")
     initial = size()
-    assert initial["rows"] == 24, initial
-    print("PASS 24×2 padding, +20% font metrics: 90 columns × 24 rows", flush=True)
+    # 700 pt less the toolbar and 2 pt at each edge leaves 656 pt for 26 pt cells.
+    assert initial["rows"] == 25, initial
+    print("PASS 24×2 padding, +20% font metrics: 90 columns × 25 rows", flush=True)
 
     # A private raw PTY recorder sees any leaked Settings keys and real mouse reports.
     ready, stop, received = work / "raw-ready", work / "raw-stop", work / "mouse.bin"
@@ -127,8 +128,8 @@ try:
     assert prefs()["interface"]["pane_padding_vertical"] == 2
     wait(lambda: size()["columns"] == 89, "owned padding change did not resize to 89 columns")
     owned = size()
-    assert owned["rows"] == 24 and owned["owner"] == initial["owner"], owned
-    print("PASS independent horizontal change: 89×24, same owner", flush=True)
+    assert owned["rows"] == 25 and owned["owner"] == initial["owner"], owned
+    print("PASS independent horizontal change: 89×25, same owner", flush=True)
 
     search("Vertical padding")
     desk.capture(window, "vertical-search")
@@ -136,10 +137,10 @@ try:
         click(876, 406)
         wait(lambda: prefs()["interface"]["pane_padding_vertical"] == expected, f"vertical step {expected} did not save")
     assert prefs()["pane_padding"] == 28
-    wait(lambda: size()["rows"] == 23, "owned vertical padding did not resize to 23 rows")
+    wait(lambda: size()["rows"] == 24, "owned vertical padding did not resize to 24 rows")
     vertical_owned = size()
     assert vertical_owned["columns"] == 89 and vertical_owned["owner"] == initial["owner"]
-    print("PASS independent vertical change: 89×23, same owner", flush=True)
+    print("PASS independent vertical change: 89×24, same owner", flush=True)
 
     peer = contract.Control(name="m27-other-owner", log_requests=False)
     for method, payload in [("session.attach", {"session_id": sid}),
@@ -172,12 +173,13 @@ try:
     # Only explicit PTY input may reclaim the pane. The known byte also proves no
     # preceding Settings key leaked into the recorder.
     desk.key("x")
-    wait(lambda: size()["owner"] == initial["owner"] and size()["rows"] == 23,
-         "explicit input did not reclaim the 89×23 pane")
+    wait(lambda: size()["owner"] == initial["owner"] and size()["rows"] == 24,
+         "explicit input did not reclaim the 89×24 pane")
     assert size()["columns"] == 89
     reclaimed = size()
-    # Grid origin is (28, 52+16); exact IBM Plex +20% cells are 10.8×26.
-    desk.x("mousemove", "--window", window, round(28 + 20.5 * 10.8), round(68 + 2.5 * 26))
+    # Pin the expected asymmetric padding and IBM Plex +20% cell metrics.
+    desk.x("mousemove", "--window", window, round(28 + 20.5 * 10.8),
+           round(accept.TOOLBAR_HEIGHT + 16 + 2.5 * 26))
     desk.x("click", 1)
     desk.capture(window, "asymmetric-mouse")
     assert size() == reclaimed

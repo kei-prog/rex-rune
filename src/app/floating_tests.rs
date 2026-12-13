@@ -1229,6 +1229,37 @@ fn highlight(rt: &mut Runtime<Workspace>, label: &str) {
     );
 }
 
+#[test]
+fn a_disconnect_never_turns_reconnect_into_close_in_the_pane_menu() {
+    let (mut ws, rx) = floating_workspace(37, vec![tiled(&["block:a", "block:b"])], "block:a");
+    let sender = ws.hosts[0].connection.commands.clone();
+    live_terminal(&mut ws, "block:a", &sender);
+    let pane = ws.terminals[&ws.term_key("block:a")].connection.clone();
+    ws.hosts[0].model.terminals.insert("block:a".into(), pane);
+    let mut rt = runtime(ws);
+    rt.update(|s, _| s.pane_menu("block:a".into(), None));
+    draw(&mut rt);
+    let resume = row_index(&rt, "Program resume…");
+    highlight(&mut rt, "Reconnect terminal");
+    rt.update(|s, _| {
+        s.hosts[0].model.connected = false;
+        s.hosts[0].model.protocol.api_revision = None;
+        wake(s);
+    });
+    draw(&mut rt);
+    assert_eq!(highlighted(&rt), "Reconnect terminal");
+    let entries = rt.state.entries();
+    assert_eq!(entries[resume].label, "Program resume…");
+    assert!(!entries[resume].enabled);
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.panel.is_none());
+    let sent: Vec<_> = rx.try_iter().collect();
+    assert!(!sent.iter().any(|c| matches!(c, HostCommand::Close { .. })));
+    assert!(sent.iter().any(|c| matches!(c, HostCommand::Terminal {
+        command: rex_rune::connection::Command::Reconnect, block, ..
+    } if block == "block:a")));
+}
+
 /// Another client raising `layer_id`: the order the view reports back to front afterwards.
 fn raised(ws: &mut Workspace, layer_id: &str) {
     let window = &mut ws.hosts[0]
@@ -1777,4 +1808,60 @@ fn a_pointer_hover_after_a_removal_runs_the_row_it_lit_not_the_removed_one() {
         sent[0].2["layer_id"], "gamma",
         "the hovered row ran; the removed beta was never retried"
     );
+}
+
+#[test]
+fn short_pane_menu_keeps_layer_and_close_visible_and_reveals_without_typing() {
+    use rex_rune::settings::{PaneDensity, PaneHeader};
+    for header in [PaneHeader::OnHover, PaneHeader::Hidden] {
+        let (mut ws, rx) = tiled_and_floating("block:f");
+        ws.settings.pane_density = PaneDensity::Compact;
+        ws.settings.pane_header = header;
+        let sender = ws.hosts[0].connection.commands.clone();
+        live_terminal(&mut ws, "block:f", &sender);
+        let mut rt = runtime_at(ws, (640., 480.));
+        draw(&mut rt);
+        let grid = pane_verb_tests::rect(&rt, "grid:block:f");
+        rx.drain();
+        for (label, show) in [
+            ("Reveal pane headers", true),
+            ("Hide revealed pane headers", false),
+        ] {
+            rt.update(|s, _| s.pane_menu("block:f".into(), Some((623., 450.))));
+            draw(&mut rt);
+            let entries = rt.state.entries();
+            let zoom = row_index(&rt, "Zoom pane");
+            assert_eq!(entries[zoom + 1].label, "Floating layer…");
+            assert_eq!(entries[zoom + 1].section, 1);
+            assert!(
+                entries
+                    .windows(2)
+                    .all(|pair| pair[0].section <= pair[1].section)
+            );
+            for name in ["Floating layer…", label, "Close pane…"] {
+                let key = format!("entry:{}", row_index(&rt, name));
+                let e = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(&key))
+                    .unwrap();
+                assert_eq!(e.rect[3], 26.);
+                assert_eq!(e.visible, e.rect, "{name} fits before scrolling");
+            }
+            if show {
+                highlight(&mut rt, label);
+                press(&mut rt, Key::Enter);
+            } else {
+                let [x, y, w, h] = row_rect(&rt, label);
+                rt.touch(1, rune::TouchPhase::Started, x + w / 2., y + h / 2., 1.);
+                rt.touch(1, rune::TouchPhase::Ended, x + w / 2., y + h / 2., 1.05);
+            }
+            draw(&mut rt);
+            assert!(rt.state.panel.is_none());
+            assert_eq!(rt.state.header_reveal.pinned, show);
+            assert_eq!(has(&rt, "pane-close:block:f"), show);
+            assert_eq!(pane_verb_tests::rect(&rt, "grid:block:f"), grid);
+            assert!(rx.is_empty(), "menu input stays local");
+        }
+    }
 }

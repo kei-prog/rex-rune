@@ -44,11 +44,12 @@ RECEIPTS_ROOT = Path(
 )
 
 WIN_W, WIN_H = 1024, 700
-TOOLBAR_H = 52.0
-MARGIN = 10.0
-GUTTER = 8.0
-INNER_X, INNER_Y = MARGIN, 0.0
-INNER_W, INNER_H = WIN_W - 2.0 * MARGIN, (WIN_H - TOOLBAR_H) - MARGIN
+TOOLBAR_H = 40
+MARGIN = 6.0
+GUTTER = 6.0
+HEADER_H = 28.0
+INNER_X, INNER_Y = MARGIN, MARGIN
+INNER_W, INNER_H = WIN_W - 2.0 * MARGIN, WIN_H - TOOLBAR_H - 2.0 * MARGIN
 
 
 def sha256(path):
@@ -117,7 +118,7 @@ def measure_focused_card_rect(png_path):
 
     In Midnight Comfortable mode, the focused card border is painted with accent `#7cc4ff`
     over `#001528`, producing distinct bright-blue edge pixels (`b >= 135, b - r >= 45, g >= 95`).
-    Counting accent pixels per row and column below the toolbar (`y >= 54`) isolates the card's
+    Counting accent pixels per row and column below the toolbar isolates the card's
     four straight border edges without interference from text or glow.
     """
     raw = subprocess.check_output(
@@ -128,7 +129,7 @@ def measure_focused_card_rect(png_path):
     row_counts = [0] * WIN_H
     col_counts = [0] * WIN_W
     mv = memoryview(raw)
-    for y in range(54, WIN_H):
+    for y in range(TOOLBAR_H + 2, WIN_H):
         base = y * WIN_W * 3
         rc = 0
         for x in range(WIN_W):
@@ -428,7 +429,7 @@ try:
 
     # 2. Header drag-move on Client A (+120 px right, +60 px down).
     dx_move, dy_move = 120.0, 60.0
-    hx, hy = r0[0] + 60.0, r0[1] + 15.0
+    hx, hy = r0[0] + 60.0, r0[1] + HEADER_H / 2
     rev_before = view()["revision"]
     drag_pointer(desk, window_a, hx, hy, hx + dx_move, hy + dy_move)
     v_moved = wait(lambda: view()["revision"] != rev_before and view(), "header move did not commit")
@@ -539,7 +540,7 @@ try:
 
     rev_before_esc = view()["revision"]
     bounds_before_esc = layer_by_id(view(), alpha_layer)["bounds"]
-    hx, hy = r_se[0] + 60.0, r_se[1] + 15.0
+    hx, hy = r_se[0] + 60.0, r_se[1] + HEADER_H / 2
     desk.x("mousemove", "--sync", "--window", window_a, round(hx), round(hy))
     time.sleep(0.1)
     desk.x("mousedown", "1")
@@ -599,7 +600,7 @@ try:
     )
     time.sleep(0.5)
     r_alpha = expected_card_rect([0.08, 0.08, 0.45, 0.45])
-    ax0, ay0 = r_alpha[0] + 60.0, r_alpha[1] + 15.0
+    ax0, ay0 = r_alpha[0] + 60.0, r_alpha[1] + HEADER_H / 2
     drag_pointer(desk, window_a, ax0, ay0, ax0 + 50.0, ay0 + 35.0)
     v_raised = wait(
         lambda: floating_layers(view())[-1]["layer_id"] == alpha_layer and view(),

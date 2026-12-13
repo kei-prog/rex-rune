@@ -60,6 +60,11 @@ pub enum Health {
     WorkerStopped,
 }
 impl Health {
+    /// An unchecked player can still be tried. Opening Notifications checks again.
+    pub fn available(self) -> bool {
+        matches!(self, Self::Unchecked | Self::Available)
+    }
+
     pub fn text(self) -> &'static str {
         match self {
             // What the switch does, until there is something to report about it.

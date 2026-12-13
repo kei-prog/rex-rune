@@ -374,7 +374,12 @@ pub(super) fn dialog(s: &Workspace, endpoint: &str) -> El {
         .and_then(|t| install::command_preview(&t).ok())
         .unwrap_or_default();
     let serial = run.run;
-    let paragraph = |body: String| text(body).font(ui(12.)).color(rgb(muted())).wrap();
+    let paragraph = |body: String| {
+        text(body)
+            .font(ui(12.))
+            .color(rgb(muted_on_popover()))
+            .wrap()
+    };
     let mut body = col()
         .gap(12.)
         .min_h(0.)
@@ -394,22 +399,18 @@ pub(super) fn dialog(s: &Workspace, endpoint: &str) -> El {
                     • Turns on lingering for {user}, so the server and its sessions survive logging out.\n\
                     • Adds this machine to the rex command's hosts on this computer.\n\n\
                     Read-only checks run without asking. It stops if ~/.config/systemd/user already has a rex.service or rex.socket that Rex did not write."
-                )))).child(text(format!("On this machine: {command}")).font(ui(12.).mono()).color(rgb(ink())).wrap());
-            actions = actions
-                .child(copy(command, 3))
-                .child(rune::el().grow(1.))
-                .child(close("Not now", serial))
-                .child(
-                    pill(
-                        "begin-install",
-                        "Begin install",
-                        Pill::Primary,
-                        32.,
-                        move |s: &mut Workspace, _| s.begin_install(serial),
-                    )
-                    .on_key(install_key)
-                    .tab_index(2),
-                );
+                )))).child(super::ssh_setup::command_well("On this machine", &command, copy(command.clone(), 3)));
+            actions = actions.child(close("Not now", serial)).child(
+                pill(
+                    "begin-install",
+                    "Begin install",
+                    Pill::Primary,
+                    32.,
+                    move |s: &mut Workspace, _| s.begin_install(serial),
+                )
+                .on_key(install_key)
+                .tab_index(2),
+            );
         }
         Phase::Checking => {
             body = body.child(paragraph(
@@ -422,7 +423,7 @@ pub(super) fn dialog(s: &Workspace, endpoint: &str) -> El {
             body = body.child(
                 text(reason.clone())
                     .font(ui(12.))
-                    .color(rgb(danger()))
+                    .color(rgb(danger_on_popover()))
                     .wrap(),
             );
             actions = actions.child(close("Close", serial));
@@ -499,7 +500,7 @@ pub(super) fn dialog(s: &Workspace, endpoint: &str) -> El {
                             button = button.inert().opacity(0.45);
                         }
                         if answer == Answer::No {
-                            button = button.default_button();
+                            button = super::dialogs::safe_default(button);
                         }
                         actions = actions.child(button);
                     }
@@ -522,22 +523,24 @@ fn install_key(s: &mut Workspace, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn close(label: &'static str, serial: u64) -> El {
-    pill("close-install", label, Pill::Neutral, 32., move |s, tx| {
-        s.dismiss_install(serial, tx)
-    })
-    .on_key(install_key)
-    .default_button()
+    super::dialogs::safe_default(
+        pill("close-install", label, Pill::Neutral, 32., move |s, tx| {
+            s.dismiss_install(serial, tx)
+        })
+        .on_key(install_key),
+    )
     .tab_index(1)
 }
 
 fn copy(command: String, tab: i32) -> El {
     pill(
         "copy-install-command",
-        "Copy command",
+        "Copy",
         Pill::Neutral,
-        32.,
+        24.,
         move |_: &mut Workspace, tx: &mut Tx| tx.copy(command.clone()),
     )
+    .label("Copy command · On this machine")
     .on_key(install_key)
     .tab_index(tab)
 }

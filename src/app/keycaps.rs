@@ -184,7 +184,7 @@ pub fn keycap(label: &str, lit: bool) -> El {
         .min_w(CAP)
         .px(4.)
         .center()
-        .radius(4.5)
+        .radius(4.)
         .continuous_corners()
         .fill(tint(keycap_alpha(lit)))
         .border(1., tint(0.06))
@@ -219,7 +219,12 @@ pub fn keycaps(chords: &[Vec<String>], lit: bool) -> El {
     let mut caps = row().gap(2.).center_y();
     for (i, chord) in chords.iter().enumerate() {
         if i > 0 {
-            caps = caps.child(text("then").font(ui(10.5)).color(rgb(muted())).mx(2.));
+            let color = if lit {
+                muted_on_selected()
+            } else {
+                muted_on_popover()
+            };
+            caps = caps.child(text("then").font(ui(10.5)).color(rgb(color)).mx(2.));
         }
         for cap in chord {
             caps = caps.child(keycap(cap, lit));

@@ -66,7 +66,7 @@ pub fn is_light(color: u32) -> bool {
     luminance(color) > srgb_decode(0.5)
 }
 /// Packed sRGB to OKLab.
-pub(crate) fn oklab(color: u32) -> [f32; 3] {
+pub fn oklab(color: u32) -> [f32; 3] {
     let [r, g, b] = channels(color).map(srgb_decode);
     linear_to_oklab(r, g, b)
 }
@@ -93,6 +93,28 @@ pub fn readable(ink: u32, bg: u32, toward: u32, floor: f32) -> u32 {
         .map(|i| blend(ink, toward, i as f32 / 32.))
         .find(|&c| contrast(c, bg) >= floor)
         .unwrap_or(toward)
+}
+/// Keep a status colour's hue. Mixing amber toward blue-grey text can turn
+/// it nearly grey. Change OKLab lightness and reduce chroma only to fit sRGB.
+pub fn readable_tone(tone: u32, surfaces: &[u32], dark: bool, floor: f32) -> u32 {
+    let [l, a, b] = oklab(tone);
+    let end = if dark { 1. } else { 0. };
+    let mut chroma = 32;
+    for step in 0..=32 {
+        let lightness = l + (end - l) * (step as f32 / 32.);
+        let color = loop {
+            let scale = chroma as f32 / 32.;
+            let rgb = oklab_to_linear([lightness, a * scale, b * scale]);
+            if chroma == 0 || rgb.iter().all(|c| (-0.00001..=1.00001).contains(c)) {
+                break pack(rgb.map(srgb_encode));
+            }
+            chroma -= 1;
+        };
+        if surfaces.iter().all(|&bg| contrast(color, bg) >= floor) {
+            return color;
+        }
+    }
+    if dark { 0xffffff } else { 0 }
 }
 pub fn soften(ink: u32, surfaces: &[u32], t: f32, floor: f32) -> u32 {
     let Some(&bg) = surfaces.first() else {
@@ -126,6 +148,33 @@ fn host_hue(endpoint: &str) -> usize {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
     (hash % HOST_DOTS.len() as u64) as usize
+}
+
+/// Keep the endpoint's own hue when free. Earlier saved hosts have first choice.
+pub fn host_glyph_index<'a>(endpoint: &str, hosts: impl Iterator<Item = &'a str>) -> usize {
+    let mut used = [false; HOST_DOTS.len()];
+    for host in hosts.take(used.len()) {
+        let first = host_hue(host);
+        let index = (first..first + used.len())
+            .map(|i| i % used.len())
+            .find(|&i| !used[i])
+            .expect("one free hue per host");
+        if host == endpoint {
+            return index;
+        }
+        used[index] = true;
+    }
+    host_hue(endpoint)
+}
+
+/// Eight tones against a particular chrome surface. Bring the strongest colours back
+/// toward the surface in OKLab as well as lifting the ones that would disappear.
+pub fn host_glyph_colors(surface: u32, dark: bool) -> [u32; 8] {
+    HOST_DOTS.map(|(light, deep)| {
+        let base = if dark { light } else { deep };
+        let legible = readable(base, surface, on(surface), 5.5);
+        soften(legible, &[surface], 1., 5.5)
+    })
 }
 
 /// A saved host's identifying dot, at least 3:1 against `surface`.

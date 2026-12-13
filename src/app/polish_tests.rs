@@ -338,7 +338,7 @@ fn an_agents_state_is_one_chip_and_trouble_carries_its_sentence() {
 }
 
 #[test]
-fn integrations_rows_are_one_line_with_chips_in_a_column_and_one_shared_skill_note() {
+fn integrations_rows_have_one_line_of_trailing_actions_and_one_shared_skill_note() {
     let home = omp_home("chips");
     let mut status: serde_json::Value = serde_json::from_str(SKILL_STATUS).unwrap();
     for agent in status["harnesses"].as_array_mut().unwrap() {
@@ -367,7 +367,7 @@ fn integrations_rows_are_one_line_with_chips_in_a_column_and_one_shared_skill_no
     };
     let right = |e: &rune::ElementInfo| e.rect[0] + e.rect[2];
 
-    // One chip per agent, starting at one x, and every row a single 40 pt line.
+    // Each chip shares a trailing group with the actions for this agent.
     let agents = ["claude", "codex", "opencode", "pi", "omp"];
     let chips: Vec<&rune::ElementInfo> = agents
         .iter()
@@ -384,15 +384,25 @@ fn integrations_rows_are_one_line_with_chips_in_a_column_and_one_shared_skill_no
             "Not installed"
         ]
     );
-    assert!(
-        chips
-            .iter()
-            .all(|c| (c.rect[0] - chips[0].rect[0]).abs() < 0.5),
-        "{:?}",
-        chips.iter().map(|c| c.rect[0]).collect::<Vec<_>>()
-    );
-    for id in agents {
+    for (id, chip) in agents.into_iter().zip(chips) {
         let row = keyed(&format!("agent:{id}"));
+        let action = keyed(&if id == "claude" {
+            format!("agent-remove:{id}")
+        } else {
+            format!("agent-setup:{id}")
+        });
+        assert!(
+            (right(row) - right(action) - 12.).abs() < 0.5,
+            "{id}: {:?} in {:?}",
+            action.rect,
+            row.rect
+        );
+        assert!(
+            (action.rect[0] - right(chip) - 8.).abs() < 0.5,
+            "{id}: {:?} next to {:?}",
+            chip.rect,
+            action.rect
+        );
         assert!((row.rect[3] - 40.).abs() < 0.5, "{id}: {:?}", row.rect);
         assert!(
             subtree(&elements, &format!("agent:{id}"))
@@ -441,7 +451,13 @@ fn integrations_rows_are_one_line_with_chips_in_a_column_and_one_shared_skill_no
 
     // The page's actions end where the rows' controls do, the one for every agent last.
     let (refresh, all) = (keyed("agents-refresh"), keyed("agents-setup-all"));
-    assert!(refresh.rect[0] < all.rect[0]);
+    assert!(refresh.rect[1] + refresh.rect[3] <= keyed("agent:claude").rect[1]);
+    assert!(
+        (right(refresh) - right(all)).abs() < 0.5,
+        "{:?} and {:?}",
+        refresh.rect,
+        all.rect
+    );
     assert!(
         (right(all) - right(keyed("agent-remove:claude"))).abs() < 0.5,
         "{:?} and {:?}",

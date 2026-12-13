@@ -437,7 +437,7 @@ fn server_controls_draw() {
     assert!(shows(&rt, "Running for"));
     camera.snap(&mut rt, "server-controls");
     tap(&mut rt, "server-stop");
-    let dialog = rect(&rt, "dialog");
+    let dialog = rect(&rt, "settings-modal");
     let stop = rect(&rt, "confirm-close");
     assert!(dialog[1] >= 0. && dialog[1] + dialog[3] <= size.1);
     assert!(stop[1] + stop[3] <= dialog[1] + dialog[3]);

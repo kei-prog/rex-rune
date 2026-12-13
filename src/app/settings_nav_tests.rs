@@ -176,7 +176,7 @@ fn the_sidebar_lists_the_sections_in_groups_behind_their_tiles() {
             keys[index + 1]
         );
     }
-    // Every row is a 22 pt tile and a label, on one left edge, inside the sidebar.
+    // Every row is a 24 pt tile and a label, on one left edge, inside the sidebar.
     let sidebar = rect(&rt, "settings-sidebar");
     let search = rect(&rt, "settings-search-box");
     for row in &rows {
@@ -193,11 +193,16 @@ fn the_sidebar_lists_the_sections_in_groups_behind_their_tiles() {
         .filter(|e| {
             !e.exiting
                 && e.path.contains("settings-sections")
-                && (e.rect[2] - 22.).abs() < 0.5
-                && (e.rect[3] - 22.).abs() < 0.5
+                && (e.rect[2] - 24.).abs() < 0.5
+                && (e.rect[3] - 24.).abs() < 0.5
         })
         .count();
     assert_eq!(tiles, rows.len(), "a tile a section");
+    let names: std::collections::HashSet<_> = SettingsSection::ALL
+        .into_iter()
+        .map(|section| crate::app::settings_shell::section_icon(section).name)
+        .collect();
+    assert_eq!(names.len(), 10);
     // The search field's band is the page header's: both are centred on one line.
     let header = rect(&rt, "settings-header");
     assert!(
@@ -318,6 +323,20 @@ fn typing_padding_lists_the_row_and_enter_marks_it() {
     // The arrows walk the hits, around the ends.
     let count = hits(&rt).len();
     assert!(count > 1, "the Terminal page is a hit too");
+    let elements = rt.elements();
+    for (index, hit) in rt.state.settings_nav.hits().iter().enumerate() {
+        let key = format!("settings-hit:{index}");
+        let result = elements
+            .iter()
+            .find(|e| !e.exiting && e.key.as_ref() == Some(&key))
+            .unwrap();
+        let has_tile = elements.iter().any(|e| {
+            !e.exiting
+                && e.path.starts_with(&result.path)
+                && e.key.as_deref() == Some("settings-section-tile")
+        });
+        assert_eq!(has_tile, !hit.row, "{hit:?}");
+    }
     press(&mut rt, Key::Up);
     assert_eq!(rt.state.settings_nav.selected(), count - 1);
     press(&mut rt, Key::Down);
@@ -416,7 +435,9 @@ fn a_stepper_in_a_found_row_keeps_focus_when_the_mark_goes() {
             .find(|e| !e.exiting && e.text.as_deref() == Some(helper))
             .unwrap()
             .text_color,
-        Some(crate::app::theme::rgb(crate::app::theme::muted())),
+        Some(crate::app::theme::rgb(
+            crate::app::theme::muted_on_card_inset()
+        )),
         "the helper is back in its muted ink"
     );
     press(&mut rt, Key::Text(" ".into()));
@@ -610,11 +631,13 @@ fn search_field_keeps_focus_through_history_and_forms_keep_the_search() {
     press(&mut rt, Key::Enter);
     settle(&mut rt);
     assert!(has(&rt, "settings-found") && has(&rt, "download-folder"));
+    assert!(focused(&rt).is_some_and(|p| p.contains("settings-search")));
     click(&mut rt, "download-folder");
     assert!(matches!(
         rt.state.panel.as_ref().map(|p| &p.kind),
         Some(PanelKind::Form(Form::DownloadFolder))
     ));
+    assert_settings_under(&rt);
     // Settings history must not navigate behind a form.
     alt(&mut rt, Key::Left);
     assert!(matches!(
@@ -811,5 +834,195 @@ fn settings_navigation_draws_at_normal_and_minimum_size() {
             );
         }
         std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+}
+
+fn check_picker_reveal(ws: Workspace, key: &str) {
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_into_view(key));
+    settle(&mut rt);
+    click(&mut rt, key);
+    settle(&mut rt);
+    let panel = rt.state.panel.as_ref().unwrap();
+    assert_eq!(panel.anchor_to.as_deref(), Some(key));
+    let selected = rt.state.entries().iter().position(|e| e.current).unwrap();
+    assert_eq!(panel.selected, selected);
+    assert!(selected >= 20);
+    let elements = rt.elements();
+    let get = |id: &str| {
+        elements
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    assert!(get("settings-frame").inert);
+    let row = get(&format!("entry:{selected}"));
+    if key != "ssh-agent" {
+        assert_eq!(get("menu-surface").rect[2], 288.);
+        let swatch = elements
+            .iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some("theme-swatch")
+                    && e.path.starts_with(&row.path)
+            })
+            .expect("selected theme colours");
+        assert_eq!(&swatch.rect[2..], &[24., 14.]);
+    }
+    let list = get("results-scroll");
+    assert!(
+        row.scrolled[1] > 0. && row.visible[3] >= row.rect[3] - 0.5,
+        "{key}: {:?} in {:?}, scrolled {:?}",
+        row.rect,
+        list.rect,
+        row.scrolled
+    );
+}
+
+#[test]
+fn terminal_palette_fits_beside_follow_chrome() {
+    for (id, name) in [
+        ("catppuccin_latte", "Catppuccin Latte"),
+        ("catppuccin_macchiato", "Catppuccin Macchiato"),
+    ] {
+        let mut ws = workspace();
+        ws.settings.chrome_theme = rex_rune::settings::ChromeTheme::from_id(id);
+        ws.sync_chrome(&mut rune::Tx::default());
+        ws.perform(Intent::Settings, &mut rune::Tx::default());
+        ws.open_section(SettingsSection::Terminal);
+        let mut rt = polled_runtime_at(ws, (1280., 800.));
+        settle(&mut rt);
+        click(&mut rt, "terminal-theme");
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "menu-surface")[2], 288.);
+        let elements = rt.elements();
+        let row = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("entry:2"))
+            .unwrap();
+        for word in ["Follow chrome", name] {
+            assert!(
+                elements.iter().any(|e| e.path.starts_with(&row.path)
+                    && e.text.as_deref() == Some(word)
+                    && !e.text_cut),
+                "{word} with {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn initial_picker_reveal_chrome_and_terminal() {
+    use rex_rune::terminal_theme::{BUILTIN_PREFIX, BUILTINS};
+    let last = BUILTINS.last().unwrap();
+    for (page, key) in [
+        (SettingsSection::Interface, "chrome-theme"),
+        (SettingsSection::Terminal, "terminal-theme"),
+    ] {
+        let mut ws = workspace();
+        ws.theme_dirs = ThemeDirs {
+            user: None,
+            system: vec![],
+        };
+        ws.settings.chrome_theme = last.chrome.clone();
+        ws.settings.terminal_theme =
+            TerminalThemeChoice::Named(format!("{BUILTIN_PREFIX}{}", last.id));
+        ws.perform(Intent::Settings, &mut rune::Tx::default());
+        ws.open_section(page);
+        check_picker_reveal(ws, key);
+    }
+}
+
+#[test]
+fn initial_picker_reveal_ssh_agent() {
+    use rex_rune::{
+        settings::ssh::SshAgent,
+        ssh::agent::{AgentHealth, DetectedAgent, Report},
+    };
+    let mut ws = workspace();
+    ws.ssh_agent.available = true;
+    ws.settings.ssh.agent = SshAgent::Socket("/test/24".into());
+    ws.perform(Intent::Settings, &mut rune::Tx::default());
+    ws.open_section(SettingsSection::Hosts);
+    ws.apply_ssh_agent_probe(
+        ws.ssh_agent.generation,
+        Report {
+            system_health: AgentHealth::NotSet,
+            system_name: None,
+            selected_health: AgentHealth::Answering { keys: 1 },
+            selected_name: Some("Agent"),
+            detected: (0..25)
+                .map(|i| DetectedAgent {
+                    name: "Agent",
+                    saved: format!("/test/{i}"),
+                    path: format!("/test/{i}").into(),
+                    health: AgentHealth::Answering { keys: 1 },
+                })
+                .collect(),
+        },
+    );
+    check_picker_reveal(ws, "ssh-agent");
+}
+
+#[test]
+fn compact_rail_fits_at_minimum_and_follows_the_page_on_overflow() {
+    let mut ws = workspace();
+    ws.perform(Intent::Settings, &mut rune::Tx::default());
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    let visible = |rt: &Runtime<Workspace>, key| {
+        let list = rect(rt, "settings-sections-scroll");
+        let row = rect(rt, key);
+        assert!(
+            row[1] >= list[1] - 0.1 && row[1] + row[3] <= list[1] + list[3] + 0.1,
+            "{key}: {row:?} in {list:?}"
+        );
+    };
+    settle(&mut rt);
+    visible(&rt, "settings-section:server");
+    visible(&rt, "settings-section:experimental");
+    rt.set_viewport((640., 440.), 1.);
+    settle(&mut rt);
+    rt.update(|s, _| s.navigate(SettingsSection::Experimental));
+    settle(&mut rt);
+    visible(&rt, "settings-section:experimental");
+    let [x, _, w, h] = rect(&rt, "settings-rail-thumb");
+    let sidebar = rect(&rt, "settings-sidebar");
+    assert_eq!(w, 3.);
+    assert!(h > 0. && x + w <= sidebar[0] + sidebar[2]);
+    rt.update(|s, _| s.navigate(SettingsSection::Server));
+    settle(&mut rt);
+    visible(&rt, "settings-section:server");
+}
+
+#[test]
+fn compact_search_skips_the_workspace_guide() {
+    let mut rt = settings(1, (640., 480.));
+    for query in [
+        "1. Create",
+        "2. Add",
+        "Return to one",
+        "Multi-server workspaces",
+        "toast",
+    ] {
+        rt.update(|s, _| {
+            s.settings_nav.search = rune::TextEdit::new(query);
+            s.settings_search_changed();
+        });
+        let found = rt.state.settings_nav.hits();
+        match query {
+            "Multi-server workspaces" => assert_eq!(found[0].label, query),
+            "toast" => assert!(
+                found
+                    .iter()
+                    .any(|hit| hit.page == SettingsSection::Interface && hit.row)
+            ),
+            _ => assert!(
+                !found
+                    .iter()
+                    .any(|hit| hit.page == SettingsSection::Experimental),
+                "{query}: {found:?}"
+            ),
+        }
     }
 }

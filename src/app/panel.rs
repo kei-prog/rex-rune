@@ -18,6 +18,7 @@ pub enum Intent {
     Select(usize, String),
     Tab(String),
     SlotPicker(rex_rune::slots::SlotId),
+    SlotAction(Box<super::slots::SlotMenu>, super::slots::SlotAction),
     SlotTarget(rex_rune::slots::SlotId, super::navigation::Visit),
     CloseSlot(rex_rune::slots::SlotId),
     /// A new workspace slot beside the focused one, showing this session or tab.
@@ -142,6 +143,26 @@ impl Intent {
             Self::RemoveHost(_) => ("client.host.remove", Value::Null),
             Self::NewSession => ("session.new", Value::Null),
             Self::NewWindow => ("client.tab.new", Value::Null),
+            Self::SlotAction(menu, action) => {
+                use super::slots::{self, SlotAction};
+                use rex_rune::slots::SplitAxis;
+                if menu.slot != menu.foreground {
+                    // The shortcut acts on the keyboard slot.
+                    return None;
+                }
+                match action {
+                    SlotAction::NewTab => ("client.tab.new", Value::Null),
+                    SlotAction::SplitPane(way) => ("pane.split", json!({"direction":way.arg()})),
+                    SlotAction::ClosePane => ("pane.close", Value::Null),
+                    SlotAction::SplitWorkspace(SplitAxis::Horizontal) => {
+                        (slots::SPLIT_RIGHT, Value::Null)
+                    }
+                    SlotAction::SplitWorkspace(SplitAxis::Vertical) => {
+                        (slots::SPLIT_DOWN, Value::Null)
+                    }
+                    SlotAction::Swap => (slots::SWAP_SLOTS, Value::Null),
+                }
+            }
             Self::RenameSession => ("session.rename", Value::Null),
             Self::RenameWindow(_) => ("client.tab.rename", Value::Null),
             Self::CloseWindow(_) => ("client.tab.close", Value::Null),
@@ -242,6 +263,7 @@ impl Intent {
                 | Intent::AddHostManually
                 | Intent::EditHost(_)
                 | Intent::RemoveHost(_)
+                | Intent::SlotAction(_, super::slots::SlotAction::ClosePane)
                 | Intent::Pane(
                     _,
                     PaneAction::Rename | PaneAction::Close | PaneAction::Download | PaneAction::Ports | PaneAction::ProgramResume | PaneAction::InsertPath | PaneAction::GoToDirectory
@@ -469,6 +491,7 @@ pub enum PanelKind {
     /// The toolbar's workspace menu, under its button: the workspaces in one server's view,
     /// the layout in a workspace.
     WorkspaceSplitMenu,
+    SlotMenu(super::slots::SlotMenu),
     /// A sidebar workspace row's menu, by ID.
     WorkspaceRow(String),
     /// Confirm deleting a workspace with slots; its sessions and tabs keep running.
@@ -566,12 +589,14 @@ pub struct Panel {
     /// Opening intent shared by the pane menu, layer submenu and close confirmation.
     pub layer: Option<LayerTarget>,
     pub layer_invalid: bool,
+    /// Keep the pane menu's rows in place across connection changes.
+    pub resume_row: bool,
     /// The tab a tab menu, its rename form or its close confirmations act on.
     pub tab: Option<TabTarget>,
     pub back: Option<Box<Panel>>,
     pub anchor: Option<(f32, f32)>,
-    /// The key of the control this list was opened from (a Settings `value_popup`): the list
-    /// is placed against it and drawn over the panel in `back`.
+    /// The trigger to return focus to. A list also uses it as the anchor
+    /// for positioning the popup over its parent in `back`.
     pub anchor_to: Option<String>,
     /// A switcher row being renamed in place, and its field.
     pub rename: Option<(SessionTarget, TextEdit)>,
@@ -586,7 +611,7 @@ impl Panel {
     /// A finder row can move between pointer down and release. Give it a
     /// stable key distinct from the same terminal in the rail.
     pub fn entry_key(&self, index: usize, id: Option<&str>) -> String {
-        if matches!(self.kind, PanelKind::Terminals)
+        if matches!(self.kind, PanelKind::Terminals | PanelKind::SlotTarget(_))
             && let Some(id) = id
         {
             return format!("entry:{id}");
@@ -622,6 +647,7 @@ impl Panel {
             session: None,
             layer: None,
             layer_invalid: false,
+            resume_row: false,
             tab: None,
             back: None,
             anchor: None,
@@ -639,6 +665,7 @@ impl Panel {
                 | PanelKind::Picker(_)
                 | PanelKind::SlotTarget(_)
                 | PanelKind::Pinned(_)
+                | PanelKind::SlotMenu(_)
                 | PanelKind::WorkspaceSplitMenu
                 | PanelKind::WorkspaceRow(_)
                 | PanelKind::AddToWorkspace(_)
@@ -904,6 +931,12 @@ impl Workspace {
                 Intent::HostFilterSolo(index),
             )
             .in_section(1);
+            // Checking a box starts a manual selection. All and Online are
+            // modes of their own, so unchecked boxes do not mean hidden hosts.
+            entry.group = match filter {
+                HostFilter::Selected(set) => format!("Selected · {}", set.len()),
+                _ => "Select hosts".to_owned(),
+            };
             entry.current = checked;
             // The saved host's identity, so a wake that removes or reorders hosts never
             // toggles a different one.
@@ -989,6 +1022,15 @@ impl Workspace {
         entries
     }
 
+    fn host_picker_detail(&self, host: usize) -> String {
+        if self.hosts[host].model.connected {
+            super::server_page::address(&self.settings.hosts[host].endpoint)
+                .unwrap_or_else(|| "Endpoint format not shown".into())
+        } else {
+            "Offline".into()
+        }
+    }
+
     /// This machine (a Unix socket) or a remote server.
     pub fn host_icon(&self, index: usize) -> &'static rune::Icon {
         if self.settings.hosts[index].endpoint.starts_with("unix://") {
@@ -1063,6 +1105,9 @@ impl Workspace {
         }
         if let PanelKind::Pinned(pin) = &panel.kind {
             return self.pin_menu_entries(pin);
+        }
+        if let PanelKind::SlotMenu(menu) = &panel.kind {
+            return self.slot_menu_entries(menu);
         }
         if matches!(panel.kind, PanelKind::WorkspaceSplitMenu) {
             return self.workspace_split_menu_entries();
@@ -1140,6 +1185,7 @@ impl Workspace {
                         Intent::SwitchHost(i),
                     );
                     entry.current = i == self.active;
+                    entry.detail = self.host_picker_detail(i);
                     // The host's identity: a wake that renames or removes hosts never hands
                     // Enter another one.
                     entry.id = Some(format!("host:{}", self.hosts[i].id.0).into());
@@ -1176,6 +1222,7 @@ impl Workspace {
                     // moves the pane into a tab the keyboard did not pick.
                     let row = format!("move-to:{id}");
                     let mut entry = Entry::new(title, "", "", Intent::MovePaneTo(id));
+                    entry.followup = false;
                     entry.id = Some(row.into());
                     let key = matching::label(&query, &mut entry)?;
                     Some((entry, key))
@@ -1194,11 +1241,7 @@ impl Workspace {
                 .map(|(i, h)| {
                     let mut e = Entry::new(
                         self.settings.hosts[i].label.clone(),
-                        if h.model.connected {
-                            ""
-                        } else {
-                            "Offline — retry in session menu"
-                        },
+                        self.host_picker_detail(i),
                         "",
                         Intent::CreateOn(i, (!name.is_empty()).then(|| name.clone())),
                     );
@@ -1319,21 +1362,43 @@ impl Workspace {
             ]);
             for (label, section, action) in rows {
                 let detail = if matches!(action, PaneAction::ProgramResume) {
-                    let Some(detail) = self.program_resume_menu_detail(&target) else {
+                    if !panel.resume_row {
                         continue;
-                    };
-                    detail
+                    }
+                    self.program_resume_menu_detail(&target).unwrap_or_default()
                 } else {
                     ""
                 };
                 let mut entry = Entry::new(label, detail, "", Intent::Pane(target.clone(), action))
                     .in_section(section);
                 entry.danger = matches!(action, PaneAction::Close);
+                // On a short screen keep Close in the footer outside the scroller.
+                entry.footer = entry.danger && self.viewport[1] / self.ui_scale() <= 520.;
                 entry.enabled = self.pane_verb_available(&target, action);
                 entries.push(entry);
             }
-            // The opening capture decides whether this row exists. Disabling it in place
-            // keeps Close pane from sliding into its keyboard position on a host wake.
+            // Keep the captured layer beside Zoom, disabled in place on a host wake.
+            let at = entries.partition_point(|e| e.section <= 1);
+            if matches!(
+                self.settings.pane_header,
+                rex_rune::settings::PaneHeader::OnHover | rex_rune::settings::PaneHeader::Hidden
+            ) {
+                let label = if self.header_reveal.pinned {
+                    "Hide revealed pane headers"
+                } else {
+                    "Reveal pane headers"
+                };
+                entries.insert(
+                    at,
+                    Entry::new(
+                        label,
+                        "",
+                        "",
+                        Intent::ClientAction(super::pane_header::TOGGLE, Value::Null),
+                    )
+                    .in_section(1),
+                );
+            }
             if let Some(layer) = &panel.layer {
                 let blocked = self.layer_root_blocked(panel, layer);
                 let mut entry = Entry::new(
@@ -1345,11 +1410,6 @@ impl Workspace {
                 .in_section(1);
                 entry.enabled = blocked.is_none();
                 entry.followup = true;
-                // Above the menu's destructive rows, which stay last.
-                let at = entries
-                    .iter()
-                    .position(|e| e.danger)
-                    .unwrap_or(entries.len());
                 entries.insert(at, entry);
             }
         }

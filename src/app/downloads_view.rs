@@ -1,7 +1,7 @@
 //! The Download dialog and the Downloads popover. Both only read the workspace; every press
 //! goes back to it (`downloads.rs`).
 use super::{
-    dialogs::title,
+    dialogs::{field, safe_default, title},
     downloads::{
         Dialog, FOLDER_CHARS, Row, folder_text, progress_text, question, state_line, tilde, too_old,
     },
@@ -13,7 +13,6 @@ use super::{
 };
 use rex_rune::download::{self, State, Transfer};
 use rune::{El, KeyEvent, LiveRegion, Tx, col, el, row, text};
-use rune_kit::TextField;
 
 /// Lines of a row's state text before it is cut with an ellipsis.
 const STATE_LINES: usize = 4;
@@ -51,8 +50,6 @@ fn folder_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// The Download from <host> dialog: ask, wait for Rex, question, or an error before any bytes.
 pub fn dialog(s: &Workspace, d: &Dialog) -> El {
     let panel = s.panel.as_ref().expect("download panel");
-    let palette = palette();
-    let k = palette.kit();
     let host = panel
         .target
         .as_ref()
@@ -67,7 +64,7 @@ pub fn dialog(s: &Workspace, d: &Dialog) -> El {
         && d.id.is_none()
     {
         return body
-            .child(note(too_old(host), warning()).key("download-old-server"))
+            .child(note(too_old(host), warning_on_tint()).key("download-old-server"))
             .child(buttons(
                 pill("cancel-download", "Close", Pill::Neutral, 32., |s, tx| {
                     s.cancel_panel(tx)
@@ -100,14 +97,18 @@ pub fn dialog(s: &Workspace, d: &Dialog) -> El {
             );
             if let Some(path) = resolved {
                 b = b.child(
-                    paragraph(format!("{host}: {path}"), 12., muted(), 3).key("download-resolved"),
+                    paragraph(format!("{host}: {path}"), 12., muted_on_popover(), 3)
+                        .key("download-resolved"),
                 );
             }
             return b.child(buttons(
-                pill("cancel-download", "Cancel", Pill::Neutral, 32., |s, tx| {
-                    s.cancel_panel(tx)
-                })
-                .default_button()
+                safe_default(pill(
+                    "cancel-download",
+                    "Cancel",
+                    Pill::Neutral,
+                    32.,
+                    |s, tx| s.cancel_panel(tx),
+                ))
                 .tab_index(1),
                 Some(
                     // Tinted like the close confirmation's "Close and end programs": the
@@ -125,7 +126,10 @@ pub fn dialog(s: &Workspace, d: &Dialog) -> El {
             ));
         }
         return body
-            .child(note(format!("Asking {host} for {name}…"), muted()).key("download-waiting"))
+            .child(
+                note(format!("Asking {host} for {name}…"), muted_on_popover())
+                    .key("download-waiting"),
+            )
             .child(buttons(
                 // Not the default button and out of the Tab order: an Enter still held down from
                 // starting the download must not cancel it. Escape and a click still do.
@@ -137,29 +141,14 @@ pub fn dialog(s: &Workspace, d: &Dialog) -> El {
             ));
     }
 
-    body = body.child(
-        TextField::new(panel.fields[0].0.clone(), &panel.inputs[0])
-            .placeholder(panel.fields[0].1.clone())
-            .on_edit(|s: &mut Workspace| s.edit_input(0))
-            .build(k)
-            .on_key(global_key)
-            .key("field:0"),
-    );
+    body = body.child(field(s, 0).on_key(global_key));
     if d.changing {
-        body = body
-            .child(
-                TextField::new(panel.fields[1].0.clone(), &panel.inputs[1])
-                    .placeholder(panel.fields[1].1.clone())
-                    .on_edit(|s: &mut Workspace| s.edit_input(1))
-                    .build(k)
-                    .on_key(folder_key)
-                    .key("field:1"),
-            )
+        body = body.child(field(s, 1).on_key(folder_key))
             .child(
                 paragraph(
                     "An absolute folder, or one starting with ~/. Leave it empty for your system's Downloads folder.".into(),
                     12.,
-                    muted(),
+                    muted_on_popover(),
                     3,
                 ),
             );
@@ -169,6 +158,11 @@ pub fn dialog(s: &Workspace, d: &Dialog) -> El {
         body = body.child(
             row()
                 .key("save-in")
+                .radius(8.)
+                .fill(tint(0.045))
+                .border(1., border_subtle())
+                .px(10.)
+                .py(6.)
                 .role("group")
                 .label(format!("Save in {full}"))
                 .w_full()
@@ -177,7 +171,7 @@ pub fn dialog(s: &Workspace, d: &Dialog) -> El {
                 .child(
                     text("Save in")
                         .font(medium(12.))
-                        .color(rgb(muted()))
+                        .color(rgb(muted_on_card_inset()))
                         .a11y_hidden(),
                 )
                 .child(
@@ -201,7 +195,7 @@ pub fn dialog(s: &Workspace, d: &Dialog) -> El {
     }
     if let Some(error) = &panel.error {
         body = body.child(
-            note(error.clone(), danger())
+            note(error.clone(), danger_on_popover())
                 .role("alert")
                 .live_region(LiveRegion::Assertive)
                 .key("download-error"),
@@ -236,11 +230,11 @@ fn download_row(s: &Workspace, r: &Row<'_>) -> El {
     let host: HostId = r.host;
     let state = state_line(r.label, t);
     let (tone, running) = match &t.state {
-        State::Failed(_) => (danger(), false),
+        State::Failed(_) => (danger_on_popover(), false),
         State::Requested | State::AwaitingConfirmation(_) | State::Receiving { .. } => {
-            (muted(), true)
+            (muted_on_popover(), true)
         }
-        _ => (muted(), false),
+        _ => (muted_on_popover(), false),
     };
     let tooltip = match &t.resolved {
         Some(path) => format!("{}: {path}", r.label),
@@ -320,7 +314,7 @@ fn download_row(s: &Workspace, r: &Row<'_>) -> El {
             Some(f) => {
                 let f = f.clamp(0.02, 1.);
                 bar.range_value(f64::from(f), 0., 1.)
-                    .fill(tint(0.08))
+                    .fill(tint(if palette().dark { 0.12 } else { 0.14 }))
                     .child(el().grow(f).h_full().radius(1.5).fill(rgb(accent())))
                     .child(el().grow((1. - f).max(0.0001)))
             }
@@ -374,58 +368,71 @@ pub fn popover(s: &Workspace, viewport: [f32; 2]) -> El {
         .label("Downloads")
         .w_full();
     if rows.is_empty() {
-        list = list.child(
-            col().px(12.).py(14.).child(
-                text("No downloads yet. Right-click a pane and choose Download file…")
-                    .key("downloads-empty")
-                    .font(ui(13.))
-                    .color(rgb(muted()))
-                    .wrap()
-                    .min_w(0.),
-            ),
+        let mut empty = col().px(12.).py(14.).gap(10.).child(
+            text("No downloads yet. Right-click a pane and choose Download file…")
+                .key("downloads-empty")
+                .font(ui(13.))
+                .color(rgb(muted_on_popover()))
+                .wrap()
+                .min_w(0.),
         );
+        if s.model().connected
+            && !s.download_unsupported(s.active)
+            && rex_rune::platform::downloads::available().is_ok()
+            && s.active_terminal().is_some_and(|term| term.status().live)
+            && let Some(target) = s.model().focused().and_then(|id| s.target(id))
+        {
+            empty = empty.child(row().child(pill(
+                "download-file",
+                "Download file…",
+                Pill::Primary,
+                28.,
+                move |s, tx| {
+                    use super::panel::{Intent, PaneAction};
+                    s.perform(Intent::Pane(target.clone(), PaneAction::Download), tx);
+                },
+            )));
+        }
+        list = list.child(empty);
     }
     for r in &rows {
         list = list.child(download_row(s, r));
     }
-    let surface = glass(
-        col()
-            .key("downloads-popover")
-            .role("dialog")
-            .label("Downloads")
-            .w(width)
-            .max_h(vh - super::toolbar_reveal::bar_height(s) - 16.)
-            .padding(5.)
-            .gap(1.)
-            .preserve_focus_on_press(true),
-        12.,
-        true,
-    )
-    .clip_rounded(12.)
-    .transition(pop_in())
-    .child(
-        row().h(26.).px(10.).center_y().child(
-            text("Downloads")
-                .font(medium(11.5))
-                .color(rgb(muted()))
-                .truncate(),
-        ),
-    )
-    .child(
-        col()
-            .key("downloads-scroll")
-            .w_full()
-            .min_h(0.)
-            // Opens with focus here, not on a button: a stray Enter does nothing.
-            .focusable(true)
-            .autofocus()
-            .scroll(rune::ScrollSpec {
-                stick_bottom: false,
-            })
-            // As Commands does: rows leave under a short fade, not a hard cut.
-            .scroll_edge_fade(10.)
-            .child(list),
-    );
+    let max_h = vh - super::toolbar_reveal::bar_height(s) - 16.;
+    let frame = col()
+        .key("downloads-popover")
+        .role("dialog")
+        .label("Downloads")
+        .w(width)
+        .max_h(max_h);
+    let content = col()
+        .key("downloads-content")
+        .max_h(max_h)
+        .child(
+            row().h(26.).px(10.).center_y().child(
+                text("Downloads")
+                    .font(medium(11.5))
+                    .color(rgb(muted_on_popover()))
+                    .truncate(),
+            ),
+        )
+        .child(el().role("separator").h(1.).mx(10.).fill(border_subtle()))
+        .child(
+            col()
+                .key("downloads-scroll")
+                .w_full()
+                .min_h(0.)
+                // Opens with focus here, not on a button: a stray Enter does nothing.
+                .focusable(true)
+                .autofocus()
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                // As Commands does: rows leave under a short fade, not a hard cut.
+                .scroll_edge_fade(10.)
+                .child(list),
+        );
+    let surface = super::popups::popup_frame(frame, content);
     // Under the chip that opened it; from Commands, at the bar's right end.
     let x = match s.panel.as_ref().and_then(|p| p.anchor) {
         Some((x, _)) => x.min(vw - width - 8.).max(8.),
@@ -464,12 +471,20 @@ pub(super) const CHIP_FULL_WIDTH: f32 = 1000.;
 pub fn chip_label(s: &Workspace) -> Option<ChipText> {
     let pending = s.bindings.sequence.depth > 0;
     let narrow = s.bar_room() < CHIP_FULL_WIDTH;
-    if !s.sidebar_tabs() && narrow && pending {
+    let track = super::toolbar::has_tab_track(s);
+    if track && narrow && pending {
         return None;
     }
     // Window buttons beside Close can leave less of the bar than the smallest window has.
     let squeezed = s.bar_room() < super::toolbar::SMALLEST_BAR;
-    let compact = (!s.sidebar_tabs() || s.has_mode_chip() || s.has_waiting_prompt() || squeezed)
+    // Sidebar tabs leave the unified row to the pane's name, status and controls.
+    let pane_title = s.unified_title && super::title_row::merged(s);
+    let compact = (track
+        || pane_title
+        || !s.sidebar_tabs()
+        || s.has_mode_chip()
+        || s.has_waiting_prompt()
+        || squeezed)
         && (narrow || pending);
     let rows = s.download_rows();
     let running: Vec<&Row> = rows

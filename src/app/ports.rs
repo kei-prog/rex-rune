@@ -4,7 +4,7 @@ use super::{
     keycaps::keycap,
     panel::{Entry, Intent, PanelKind},
     theme::*,
-    widgets::highlight,
+    widgets::list_highlight,
     workspace::{HostId, Workspace},
 };
 use rex_rune::{
@@ -240,15 +240,13 @@ impl Workspace {
             for port in &snapshot.ports {
                 let address = port.address.canonical();
                 let label = format!(":{}", port.port);
-                let process = snapshot
-                    .process(port.pid)
-                    .map(|p| p.label.as_str())
-                    .filter(|p| !p.is_empty());
+                let process = snapshot.process(port.pid);
+                let process_label = process.map(|p| p.basename()).filter(|p| !p.is_empty());
                 if !lower.is_empty()
                     && !label.contains(lower)
                     && !address.to_lowercase().contains(lower)
                     && !group_search.contains(lower)
-                    && !process.is_some_and(|p| p.to_lowercase().contains(lower))
+                    && !process_label.is_some_and(|p| p.to_lowercase().contains(lower))
                 {
                     continue;
                 }
@@ -272,7 +270,7 @@ impl Workspace {
                 entry.id = Some(row_id.into());
                 entry.group_key = Some(id.into());
                 entry.port = Some(Presentation {
-                    process: process.map(str::to_owned),
+                    process: process_label.map(str::to_owned),
                     reach: reach(&host.endpoint, locality, port),
                 });
                 entries.push(entry);
@@ -417,7 +415,13 @@ impl Workspace {
     }
 }
 
-pub fn port_row(entry: &Entry, port: &Presentation, index: usize, selected: bool) -> El {
+pub fn port_row(
+    entry: &Entry,
+    port: &Presentation,
+    index: usize,
+    selected: bool,
+    search_focused: bool,
+) -> El {
     let Intent::Port(key) = &entry.action else {
         unreachable!()
     };
@@ -444,8 +448,13 @@ pub fn port_row(entry: &Entry, port: &Presentation, index: usize, selected: bool
         })
         .on_press(move |s: &mut Workspace, tx: &mut Tx| s.use_port(&copy, false, tx));
     if selected {
-        result = result.child(highlight("sel:ports", 7., false));
+        result = result.child(list_highlight("sel:ports", false, search_focused));
     }
+    let secondary = rgb(if selected {
+        muted_on_selected()
+    } else {
+        muted_on_popover()
+    });
     let primary = row()
         .w_full()
         .gap(10.)
@@ -453,42 +462,48 @@ pub fn port_row(entry: &Entry, port: &Presentation, index: usize, selected: bool
         .child(text(entry.label.clone()).font(mono(13.)).color(rgb(ink())))
         .children(port.process.as_ref().map(|p| {
             text(p.clone())
+                .key(format!("port-process:{index}"))
                 .font(mono(12.))
-                .color(rgb(if selected { ink() } else { muted() }))
+                .color(secondary)
                 .shrink()
                 .min_w(0.)
-                .truncate()
+                .truncate_middle()
                 .help_when_truncated(p.clone())
         }));
-    let content = col().grow(1.).shrink().min_w(0.).gap(2.).child(primary);
-    let secondary = if selected {
+    let content = col()
+        .grow(1.)
+        .shrink()
+        .min_w(0.)
+        .gap(2.)
+        .child(primary)
+        .child(
+            text(entry.detail.clone())
+                .key(format!("port-scope:{index}"))
+                .font(ui(11.))
+                .color(secondary)
+                .truncate()
+                .help_when_truncated(entry.detail.clone()),
+        );
+    result.child(content).children(selected.then(|| {
         row()
+            .ml(8.)
             .gap(5.)
             .child(port_button("Copy", controls.clone(), false))
             .children(
                 port.reach
                     .map(|action| port_button(action.label(), controls, true)),
             )
-    } else {
-        row().w_full().child(
-            text(entry.detail.clone())
-                .font(ui(11.))
-                .color(rgb(muted()))
-                .truncate()
-                .help_when_truncated(entry.detail.clone()),
-        )
-    };
-    result.child(content.child(secondary))
+    }))
 }
 
 fn port_button(label: &'static str, key: PortKey, alternate: bool) -> El {
     el().key(label)
         .role("button")
         .label(label)
-        .h(18.)
-        .px(6.)
+        .h(24.)
+        .px(8.)
         .center()
-        .radius(4.)
+        .radius(6.)
         .fill(tint(0.065))
         .hover(tint(0.12))
         .press(tint(0.16))
@@ -496,7 +511,7 @@ fn port_button(label: &'static str, key: PortKey, alternate: bool) -> El {
         .tab_index(-1)
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut Workspace, tx: &mut Tx| s.use_port(&key, alternate, tx))
-        .child(text(label).font(medium(10.5)).color(rgb(ink())))
+        .child(text(label).font(medium(11.5)).color(rgb(ink())))
 }
 
 pub fn ports_footer(coverage: &Coverage) -> El {
@@ -510,7 +525,7 @@ pub fn ports_footer(coverage: &Coverage) -> El {
                 text(label.to_owned())
                     .ml(2.)
                     .font(ui(11.))
-                    .color(rgb(muted())),
+                    .color(rgb(muted_on_popover())),
             )
     };
     let mut footer = col().w_full().gap(1.);
@@ -542,7 +557,7 @@ pub fn coverage_line(label: &str) -> El {
     row().w_full().h(23.).px(10.).center_y().child(
         text(label.to_owned())
             .font(ui(11.))
-            .color(rgb(muted()))
+            .color(rgb(muted_on_popover()))
             .truncate()
             .help_when_truncated(label.to_owned()),
     )
@@ -555,11 +570,24 @@ pub fn partial_line() -> El {
         .px(10.)
         .gap(6.)
         .center_y()
-        .child(text("Partial").font(medium(11.)).color(rgb(warning())))
+        .child(
+            row()
+                .key("ports-partial")
+                .h(20.)
+                .px(6.)
+                .radius(6.)
+                .center()
+                .fill(rgb(warning()).alpha(0.12))
+                .child(
+                    text("Partial")
+                        .font(medium(10.5))
+                        .color(rgb(chip_ink(warning()))),
+                ),
+        )
         .child(
             text(PARTIAL)
                 .font(ui(11.))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_popover()))
                 .truncate()
                 .help_when_truncated(PARTIAL),
         )

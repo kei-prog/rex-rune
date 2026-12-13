@@ -218,10 +218,13 @@ pub(super) fn dialog(s: &Workspace, endpoint: &str) -> El {
         ),
     };
     let mut actions = row().gap(8.).justify_end().child(
-        pill("skip-host-key", cancel, Pill::Neutral, 32., |s, tx| {
-            s.cancel_panel(tx)
-        })
-        .default_button()
+        super::dialogs::safe_default(pill(
+            "skip-host-key",
+            cancel,
+            Pill::Neutral,
+            32.,
+            |s, tx| s.cancel_panel(tx),
+        ))
         .tab_index(1),
     );
     if matches!(s.host_key.phase, Phase::Offer(_)) {
@@ -247,7 +250,37 @@ pub(super) fn dialog(s: &Workspace, endpoint: &str) -> El {
                 .color(rgb(ink()))
                 .wrap(),
         )
-        .child(text(endpoint).font(ui(12.)).color(rgb(muted())).wrap())
+        .child(
+            row()
+                .gap(8.)
+                .center_y()
+                .child(
+                    text(endpoint)
+                        .font(mono(11.5))
+                        .color(rgb(muted_on_popover()))
+                        .truncate_middle()
+                        .help_when_truncated(endpoint.to_owned())
+                        .shrink(),
+                )
+                .children(
+                    match s.host_key.phase {
+                        Phase::Scanning => Some("Scanning…"),
+                        Phase::Saving => Some("Saving…"),
+                        _ => None,
+                    }
+                    .map(|status| {
+                        row()
+                            .key("key-progress")
+                            .role("status")
+                            .h(20.)
+                            .px(8.)
+                            .center()
+                            .radius(6.)
+                            .fill(tint(0.07))
+                            .child(text(status).font(medium(11.5)).color(rgb(ink())))
+                    }),
+                ),
+        )
         .child(
             col()
                 .min_h(0.)

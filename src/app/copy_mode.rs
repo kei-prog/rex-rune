@@ -63,15 +63,19 @@ pub struct Session {
 }
 
 impl Session {
-    /// Compact label for the toolbar mode chip (`copy`, `copy · visual`,
-    /// `copy · 12`, `copy · g`, `copy · y`, etc.).
-    pub fn chip_label(&self) -> String {
-        let mut label = match self.unit {
-            None => "copy".to_owned(),
-            Some(CopyUnit::Char) => "copy · visual".to_owned(),
-            Some(CopyUnit::Line) => "copy · line".to_owned(),
-            Some(CopyUnit::Block) => "copy · block".to_owned(),
-        };
+    /// The short form keeps the selection unit, count and prefix together.
+    pub fn chip_label(&self, compact: bool) -> String {
+        let mut label = match (compact, self.unit) {
+            (true, None) => "Copy",
+            (true, Some(CopyUnit::Char)) => "Copy V",
+            (true, Some(CopyUnit::Line)) => "Copy L",
+            (true, Some(CopyUnit::Block)) => "Copy B",
+            (false, None) => "copy",
+            (false, Some(CopyUnit::Char)) => "copy · visual",
+            (false, Some(CopyUnit::Line)) => "copy · line",
+            (false, Some(CopyUnit::Block)) => "copy · block",
+        }
+        .to_owned();
         let suffix = match (self.count, self.prefix) {
             (Some(n), Some(Prefix::G)) => Some(format!("{n}g")),
             (Some(n), Some(Prefix::Y)) => Some(format!("{n}y")),
@@ -81,7 +85,7 @@ impl Session {
             (None, None) => None,
         };
         if let Some(suffix) = suffix {
-            label.push_str(" · ");
+            label.push_str(if compact { " " } else { " · " });
             label.push_str(&suffix);
         }
         label
@@ -141,8 +145,10 @@ impl Workspace {
     }
 
     /// Label for the toolbar mode chip when copy mode is active.
-    pub fn copy_mode_chip_label(&self) -> Option<String> {
-        self.copy_mode.as_ref().map(Session::chip_label)
+    pub fn copy_mode_chip_label(&self, compact: bool) -> Option<String> {
+        self.copy_mode
+            .as_ref()
+            .map(|session| session.chip_label(compact))
     }
 
     /// Whether copy mode, link hints, or a host key mode is showing in the mode chip.

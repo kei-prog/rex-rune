@@ -16,7 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const HEADER: f32 = 56.;
+pub fn header_height(height: f32) -> f32 {
+    if height < 540. { 48. } else { 56. }
+}
 pub const PAGE_INSET: f32 = 20.;
 const MARKED_FOR: Duration = Duration::from_millis(2400);
 const HITS: usize = 40;
@@ -161,6 +163,9 @@ pub struct Nav {
     at: usize,
     /// How far the page on screen is scrolled, as its viewport last told.
     offset: Rc<Cell<f32>>,
+    pub(super) rail: super::widgets::ScrollFx,
+    /// Follow page changes and resizes, leaving manual rail scrolling alone.
+    rail_target: Option<(SettingsSection, f32)>,
     pub search: TextEdit,
     /// Every page's rows, read when a search starts and dropped when it ends.
     index: Option<Vec<Indexed>>,
@@ -173,6 +178,7 @@ impl Nav {
     /// Settings just opened: no history yet and no search, on the page it was left on.
     pub fn opened(&mut self) {
         self.sub = None;
+        self.rail_target = None;
         self.stops.clear();
         self.at = 0;
         self.offset.set(0.);
@@ -516,7 +522,21 @@ fn search(index: &[Indexed], query: &str, ssh_available: bool) -> Vec<Hit> {
         {
             continue;
         }
-        let more = format!("{} {} {}", found.helper, found.heading, found.page.title());
+        let aliases = if found.page == SettingsSection::Interface && found.heading == "Notices" {
+            "notifications toast notice position"
+        } else if found.page == Page::Sub(SubPage::AdvancedFont)
+            && found.label == "Character spacing"
+        {
+            "spacing unit points percent"
+        } else {
+            ""
+        };
+        let more = format!(
+            "{} {} {} {aliases}",
+            found.helper,
+            found.heading,
+            found.page.title()
+        );
         if let Some((rank, key, highlights)) = rank(&query, &words, &found.label, &more) {
             hits.push((
                 (rank, key),
@@ -667,20 +687,32 @@ impl Workspace {
     /// Take the mark off the row a search landed on once its time is up. The row keeps the
     /// mark's slot while Settings stays on its page.
     pub fn poll_settings(&mut self, now: Instant, tx: &mut Tx) -> bool {
-        let open = self.settings_open();
+        let settings = self.settings_open();
+        let target = (settings && self.settings_nav.query().is_empty())
+            .then(|| (self.settings_section, self.viewport[1] / self.ui_scale()));
+        let reveal = target != self.settings_nav.rail_target && target.is_some();
+        self.settings_nav.rail_target = target;
+        if reveal {
+            tx.scroll_into_view(format!("settings-section:{}", self.settings_section.key()));
+        }
+        let open = settings
+            || self
+                .panel
+                .as_ref()
+                .is_some_and(super::settings_kit::has_settings_ancestor);
         let Some(found) = &mut self.settings_nav.found else {
-            return false;
+            return reveal;
         };
         if !open {
             self.settings_nav.found = None;
             return true;
         }
         if !found.lit {
-            return false;
+            return reveal;
         }
         if now < found.until {
             tx.wake_after(found.until - now);
-            return false;
+            return reveal;
         }
         found.lit = false;
         true

@@ -620,7 +620,7 @@ fn server_tailscale_draw() {
     settle(&mut rt);
     camera.snap(&mut rt, "server-tailscale-sign-in");
     tap(&mut rt, "server-tailscale-switch");
-    let dialog = rect(&rt, "dialog");
+    let dialog = rect(&rt, "settings-modal");
     let off = rect(&rt, "confirm-close");
     assert!(dialog[1] >= 0. && dialog[1] + dialog[3] <= size.1);
     assert!(off[1] + off[3] <= dialog[1] + dialog[3]);

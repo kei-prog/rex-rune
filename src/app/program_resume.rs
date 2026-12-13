@@ -3,7 +3,7 @@ use super::{
     activity::pane_name,
     panel::{Entry, Intent, PaneTarget, PanelKind},
     theme::*,
-    widgets::highlight,
+    widgets::list_highlight,
     workspace::{HostId, Workspace},
 };
 use rex_rune::{
@@ -17,6 +17,8 @@ use std::{borrow::Cow, time::SystemTime};
 
 pub const ACTION: &str = "client.program_resume";
 const EMPTY: &str = "No programs in this session have resume records.";
+const WILL_RESUME: &str = "Will resume";
+const WONT_RESUME: &str = "Won't resume";
 const FOOTER: &str =
     "Trusted chosen programs resume after a server restart; others return to a shell.";
 
@@ -45,6 +47,7 @@ pub struct Presentation {
 pub struct Coverage {
     pub empty: String,
     pub footer: Vec<String>,
+    context: String,
 }
 
 fn supported(model: &HostModel) -> bool {
@@ -259,8 +262,10 @@ impl Workspace {
         let model = self.model();
         let host = &self.settings.hosts[self.active];
         let mut footer = vec![FOOTER.into()];
+        let mut context = Vec::new();
         if HostLocality::from_endpoint(&host.endpoint) != HostLocality::Local {
             footer.push(format!("These programs run on {}.", host.label));
+            context.push(format!("On {}", host.label));
         }
         let mut reading = false;
         let mut has_records = false;
@@ -283,8 +288,10 @@ impl Workspace {
         }
         if truncated {
             footer.push("Some records aren't shown.".into());
+            context.push("Some records hidden".into());
         }
         if untrusted {
+            context.push("Trust rules in init.lua (resume.trust)".into());
             footer.push(format!(
                 "Trust rules are set in init.lua on {} (resume.trust).",
                 host.label
@@ -301,7 +308,11 @@ impl Workspace {
         } else {
             EMPTY.into()
         };
-        Coverage { empty, footer }
+        Coverage {
+            empty,
+            footer,
+            context: context.join(" · "),
+        }
     }
 
     pub(super) fn seed_program_resume_selection(&mut self) {
@@ -322,13 +333,13 @@ fn present(record: &ResumeSummary, now: SystemTime) -> (String, String, Presenta
     let (verdict, reason) = match &record.trust {
         Trust::Trusted { rule } => (
             if record.chosen {
-                "Will resume"
+                WILL_RESUME
             } else {
                 "Not chosen · Trusted"
             },
             format!("Rule: {rule}").into(),
         ),
-        Trust::Untrusted(reason) => ("Won't resume", reason.explain().into()),
+        Trust::Untrusted(reason) => (WONT_RESUME, reason.explain().into()),
     };
     let cwd = record.cwd.as_ref().filter(|cwd| !cwd.is_empty()).cloned();
     let source = record.source.label();
@@ -369,7 +380,36 @@ fn present(record: &ResumeSummary, now: SystemTime) -> (String, String, Presenta
     )
 }
 
-pub fn resume_row(entry: &Entry, summary: &Presentation, index: usize, selected: bool) -> El {
+pub fn resume_footer(coverage: &Coverage) -> El {
+    let full = coverage.footer.join(" ");
+    let line = |value: &str| {
+        text(value.to_owned())
+            .font(ui(10.5))
+            .color(rgb(muted_on_popover()))
+            .truncate()
+            .help_when_truncated(full.clone())
+    };
+    col()
+        .key("resume-footer")
+        .w_full()
+        .px(10.)
+        .py(5.)
+        .gap(2.)
+        .child(line(FOOTER))
+        .children((!coverage.context.is_empty()).then(|| {
+            line(&coverage.context)
+                .label(full.clone())
+                .help(full.clone())
+        }))
+}
+
+pub fn resume_row(
+    entry: &Entry,
+    summary: &Presentation,
+    index: usize,
+    selected: bool,
+    search_focused: bool,
+) -> El {
     let id = entry.id.as_deref().unwrap().to_owned();
     let select = move |s: &mut Workspace| {
         if let Some(index) = s
@@ -389,28 +429,47 @@ pub fn resume_row(entry: &Entry, summary: &Presentation, index: usize, selected:
             .truncate()
             .help_when_truncated(value.to_owned())
     };
+    let secondary = if selected {
+        muted_on_selected()
+    } else {
+        muted_on_popover()
+    };
+    // Use the same opaque chip colour on resting and selected rows.
+    let (background, foreground) = match summary.verdict {
+        WILL_RESUME => (
+            rgb(mix(accent(), popover(), selection(false).0.a)),
+            palette().match_ink_selected,
+        ),
+        WONT_RESUME => (rgb(mix(warning(), popover(), 0.12)), chip_ink(warning())),
+        _ => (tint(0.07), ink()),
+    };
     let place = row()
         .gap(4.)
         .grow(1.)
         .shrink()
         .min_w(0.)
-        .children(summary.cwd.as_deref().map(|cwd| label(cwd, 11., muted())))
+        .children(
+            summary
+                .cwd
+                .as_deref()
+                .map(|cwd| label(cwd, 11., secondary).truncate_middle()),
+        )
         .children(
             summary
                 .cwd
                 .as_ref()
-                .map(|_| text("·").font(ui(11.)).color(rgb(muted()))),
+                .map(|_| text("·").font(ui(11.)).color(rgb(secondary))),
         )
         .child(
             text(summary.age_and_pid.clone())
                 .font(ui(11.))
-                .color(rgb(muted())),
+                .color(rgb(secondary)),
         );
     let metadata = row()
         .w_full()
         .gap(12.)
         .child(place)
-        .child(label(&summary.reason, 11., muted()).max_w(225.));
+        .child(label(&summary.reason, 11., secondary).max_w(225.));
     col()
         .key(format!("entry:{index}"))
         .role("option")
@@ -426,13 +485,27 @@ pub fn resume_row(entry: &Entry, summary: &Presentation, index: usize, selected:
         .preserve_focus_on_press(true)
         .on_hover(select.clone())
         .on_press(move |s: &mut Workspace| select(s))
-        .children(selected.then(|| highlight("sel:program-resume", 7., false)))
+        .children(selected.then(|| list_highlight("sel:program-resume", false, search_focused)))
         .child(
             row()
                 .w_full()
                 .gap(12.)
                 .child(label(&entry.label, 13., ink()).grow(1.))
-                .child(text(summary.verdict).font(ui(11.)).color(rgb(muted()))),
+                .center_y()
+                .child(
+                    row()
+                        .key(format!("resume-verdict:{index}"))
+                        .h(20.)
+                        .px(6.)
+                        .center()
+                        .radius(6.)
+                        .fill(background)
+                        .child(
+                            text(summary.verdict)
+                                .font(medium(10.5))
+                                .color(rgb(foreground)),
+                        ),
+                ),
         )
         .child(metadata)
 }

@@ -72,7 +72,7 @@ def start_recorder(block, index):
 
 
 def header(name):
-    return Image.open(work / "captures" / f"{name}.png").convert("RGB").crop((0, 0, 1024, 52))
+    return Image.open(work / "captures" / f"{name}.png").convert("RGB").crop((0, 0, 1024, accept.TOOLBAR_HEIGHT))
 
 
 server = subprocess.Popen(["rex", "server", "run", "--listen", os.environ["REX_SERVER"],
@@ -114,8 +114,8 @@ try:
     desk.key("Return")
     time.sleep(2.8)  # Let the Settings search mark leave before clicking its row.
     desk.capture(window, "settings-search")
-    click(870, 452)
-    wait(lambda: json.loads(config.read_text())["interface"]["tabs_fill_available_space"], "fill switch did not save")
+    click(870, 400)  # Search centers the switch above Number tabs.
+    wait(lambda: json.loads(config.read_text()).get("interface", {}).get("tabs_fill_available_space"), "fill switch did not save")
     desk.key("Escape", "Escape")
     desk.capture(window, "tabs-on")
     assert size(blocks[0]) == before, "the preference changed terminal size or owner"
@@ -131,27 +131,25 @@ try:
         start_recorder(blocks[i], i)
     time.sleep(.5)
     desk.capture(window, "overflow-start")
-    # Identity has the existing 120 pt minimum. The right action group and 48 pt
-    # drag region stay fixed; these are the tab track's two existing scroll arrows.
-    click(759, 26)
+    click(accept.NEXT_TAB_ARROW, accept.TAB_Y)
     desk.capture(window, "overflow-next")
     assert active() == ids[0], "scrolling selected a different tab"
     assert ImageChops.difference(header("overflow-start"), header("overflow-next")).getbbox() is not None
-    click(194, 26)
+    click(accept.PREVIOUS_TAB_ARROW, accept.TAB_Y)
     desk.capture(window, "overflow-previous")
     assert ImageChops.difference(header("overflow-start"), header("overflow-previous")).getbbox() is None
     desk.key("ctrl+Tab")
     wait(lambda: active() == ids[1], "Ctrl Tab did not select tab 1")
-    click(255, 26)
+    click(accept.PREVIOUS_TAB_ARROW + 60, accept.TAB_Y)
     wait(lambda: active() == ids[0], "tab click did not select tab 0")
     desk.key("ctrl+shift+Tab")
     wait(lambda: active() == ids[-1], "reverse navigation did not select last tab")
     desk.capture(window, "selected-last")
-    click(724, 26, 3)
+    click(accept.NEXT_TAB_ARROW - 60, accept.TAB_Y, 3)
     desk.capture(window, "tab-menu")
     desk.key("Down", "Return")
     wait(lambda: any(t["window"] == ids[-1] for t in json.loads(config.read_text())["muted_tabs"]), "tab menu did not mute target")
-    click(724, 26, 3)
+    click(accept.NEXT_TAB_ARROW - 60, accept.TAB_Y, 3)
     desk.key("Down", "Down", "Return")
     wait(lambda: view()["windows"][-2]["window_id"] == ids[-1], "tab menu did not move target left")
     desk.capture(window, "reordered-muted")

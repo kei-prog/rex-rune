@@ -4,7 +4,7 @@ use super::*;
 use crate::app::{
     actions,
     keycaps::spell,
-    theme::{MIDNIGHT, danger, ink, muted, rgb, selection, set_palette},
+    theme::{MIDNIGHT, danger_on_popover, ink, muted_on_popover, rgb, selection, set_palette},
 };
 use rex_rune::keymap::Overrides;
 use rune::ElementInfo;
@@ -115,24 +115,37 @@ fn every_menu_separates_its_groups_and_ends_with_its_destructive_row() {
         [0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4],
         "clipboard, layout (four sides and Zoom), the pane itself, its terminal, Close"
     );
-    assert_eq!(label_color(&mut rt, "Close pane…"), rgb(danger()));
+    assert_eq!(
+        label_color(&mut rt, "Close pane…"),
+        rgb(danger_on_popover())
+    );
+    assert_popup_shadow(&rt, "menu-surface", "menu-content");
     assert_eq!(label_color(&mut rt, "Split right"), rgb(ink()));
     press(&mut rt, Key::Escape);
 
     secondary_click(&mut rt, "tab:split");
     assert_structured(&rt, "tab", "Close tab…");
-    assert_eq!(label_color(&mut rt, "Close tab…"), rgb(danger()));
-    assert_eq!(label_color(&mut rt, "Close other tabs…"), rgb(danger()));
+    assert_eq!(label_color(&mut rt, "Close tab…"), rgb(danger_on_popover()));
+    assert_eq!(
+        label_color(&mut rt, "Close other tabs…"),
+        rgb(danger_on_popover())
+    );
     press(&mut rt, Key::Escape);
 
     secondary_click(&mut rt, "session:0:next");
     assert_structured(&rt, "session", "Close session…");
-    assert_eq!(label_color(&mut rt, "Close session…"), rgb(danger()));
+    assert_eq!(
+        label_color(&mut rt, "Close session…"),
+        rgb(danger_on_popover())
+    );
     press(&mut rt, Key::Escape);
 
     secondary_click(&mut rt, "host:0");
     assert_structured(&rt, "host", "Remove host…");
-    assert_eq!(label_color(&mut rt, "Remove host…"), rgb(danger()));
+    assert_eq!(
+        label_color(&mut rt, "Remove host…"),
+        rgb(danger_on_popover())
+    );
     press(&mut rt, Key::Escape);
     assert_eq!(separators(&rt), 0, "a closed menu leaves no line behind");
     std::fs::remove_file(&rt.state.settings_path).ok();
@@ -152,7 +165,10 @@ fn a_destructive_row_that_cannot_run_is_muted_not_red() {
         ("Remove host…", true, false),
         "the only host cannot be removed"
     );
-    assert_eq!(label_color(&mut rt, "Remove host…"), rgb(muted()));
+    assert_eq!(
+        label_color(&mut rt, "Remove host…"),
+        rgb(muted_on_popover())
+    );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -232,7 +248,7 @@ fn commands_keep_destructive_rows_last_and_a_filtered_list_is_flat() {
     assert_eq!(separators(&rt), 0, "matches are a flat list");
     assert_eq!(
         label_color(&mut rt, "Close pane…"),
-        rgb(danger()),
+        rgb(danger_on_popover()),
         "still destructive"
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
@@ -293,34 +309,48 @@ fn the_selected_row_is_tinted_and_outlined_and_a_destructive_one_in_danger() {
 
 #[test]
 fn hints_end_on_one_line_with_or_without_a_chevron() {
-    let (ws, _rx) = tabbed_workspace("split");
-    let mut rt = runtime(ws);
-    rt.update(|s, _| s.pane_menu("block:b".into(), Some((300., 200.))));
-    rt.frame(1. / 60.);
-    let entries = rt.state.entries();
-    let right = |key: String| {
-        let r = element(&rt, &key).rect;
-        r[0] + r[2]
-    };
-    let edges: Vec<f32> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| !e.keys.is_empty())
-        .map(|(i, _)| right(format!("entry:{i}:keys")))
-        .collect();
-    assert!(
-        edges.len() >= 4,
-        "split, split, zoom and reconnect are bound"
-    );
-    assert!(
-        edges.iter().all(|e| (e - edges[0]).abs() < 0.01),
-        "{edges:?}"
-    );
-    // The chevron of a row that opens a dialog sits in the column the others keep empty.
-    let rename = entries.iter().position(|e| e.followup).unwrap();
-    let row = element(&rt, &format!("entry:{rename}")).rect;
-    assert!(edges[0] < row[0] + row[2] - crate::app::widgets::CHEVRON_COLUMN);
-    std::fs::remove_file(&rt.state.settings_path).ok();
+    for revision in [12, 13] {
+        let (mut ws, _rx) = tabbed_workspace("split");
+        ws.hosts[0].model.protocol.api_revision = Some(revision);
+        ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].layers[0].layer_id =
+            Some("tiled".into());
+        let mut rt = runtime(ws);
+        rt.update(|s, _| s.pane_menu("block:b".into(), Some((300., 200.))));
+        settle(&mut rt);
+        let entries = rt.state.entries();
+        let right = |key: String| {
+            let r = element(&rt, &key).rect;
+            r[0] + r[2]
+        };
+        let edges: Vec<f32> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.keys.is_empty())
+            .map(|(i, _)| right(format!("entry:{i}:keys")))
+            .collect();
+        assert!(
+            edges.len() >= 4,
+            "split, split, zoom and reconnect are bound"
+        );
+        assert!(
+            edges.iter().all(|e| (e - edges[0]).abs() < 0.01),
+            "{edges:?}"
+        );
+        // Only the API 13 menu has a Floating layer submenu.
+        let rename = entries.iter().position(|e| e.followup).unwrap();
+        let row = element(&rt, &format!("entry:{rename}")).rect;
+        let inset = row[0] + row[2] - edges[0];
+        let expected = if revision == 13 {
+            9. + 8. + crate::app::widgets::CHEVRON_COLUMN
+        } else {
+            9.
+        };
+        assert!(
+            (inset - expected).abs() < 0.1,
+            "revision {revision}: {inset}"
+        );
+        std::fs::remove_file(&rt.state.settings_path).ok();
+    }
 }
 
 #[test]
@@ -484,4 +514,114 @@ fn a_hint_spells_chords_and_sequences_one_way() {
         "an override is tried before the default"
     );
     std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn commands_align_pointer_hints_and_clamp_at_the_window_edge() {
+    for size in [(640., 480.), (1280., 800.)] {
+        let (mut ws, _host) = tabbed_workspace("split");
+        ws.hosts[0].model.protocol.api_revision = Some(21);
+        ws.viewport = [size.0, size.1];
+        ws.picker(false);
+        let mut rt = polled_runtime_at(ws, size);
+        settle(&mut rt);
+        let surface = element(&rt, "menu-surface").rect;
+        assert_eq!(surface[2], 420.);
+        assert!(
+            surface[3] <= 500. && surface[1] + surface[3] <= size.1 - 8.,
+            "{surface:?}"
+        );
+        assert_eq!(element(&rt, "popup-search-well").rect[3], 34.);
+        let entries = rt.state.entries();
+        let key = entries
+            .iter()
+            .position(|entry| !entry.keys.is_empty())
+            .unwrap();
+        let right = |rect: [f32; 4]| rect[0] + rect[2];
+        let edge = right(element(&rt, &format!("entry:{key}:keys")).rect);
+        for hint in ["Mouse Back", "Mouse Forward"] {
+            let words = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.text.as_deref() == Some(hint))
+                .unwrap();
+            assert!(
+                (right(words.rect) - edge).abs() < 0.1,
+                "{hint} {:?} should end at {edge}",
+                words.rect
+            );
+        }
+        rt.ime(rune::Ime::Commit("Undo close".into()));
+        settle(&mut rt);
+        let undo = rt
+            .state
+            .entries()
+            .iter()
+            .position(|e| e.id.as_deref() == Some(actions::UNDO_CLOSE))
+            .unwrap();
+        assert!(
+            element_text(&rt, &format!("entry:{undo}"))
+                .iter()
+                .any(|text| text.starts_with("Last restorable close on "))
+        );
+        press(&mut rt, Key::Escape);
+        rt.update(|s, _| s.pane_menu("block:b".into(), Some((size.0, size.1))));
+        settle(&mut rt);
+        let [x, y, w, h] = element(&rt, "menu-surface").rect;
+        assert!((200. ..=260.).contains(&w));
+        assert!(
+            x >= 8. && y >= 8. && x + w <= size.0 - 8. && y + h <= size.1 - 8.,
+            "{x} {y} {w} {h}"
+        );
+        assert_eq!(element(&rt, "menu-title-rule").rect[3], 1.);
+    }
+}
+
+#[test]
+fn move_pane_names_its_target_and_offers_immediate_destinations() {
+    let (mut ws, rx) = tabbed_workspace("split");
+    assert!(actions::run(
+        &mut ws,
+        "pane.move_to_tab",
+        &serde_json::Value::Null,
+        &mut rune::Tx::default()
+    ));
+    let pane = &ws.panel.as_ref().unwrap().target.as_ref().unwrap().name;
+    let title = format!("Move {pane} to tab");
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    assert_eq!(element_text(&rt, "menu-title"), [title]);
+    assert!(!rt.state.entries()[0].followup);
+    click(&mut rt, "entry:0");
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session.move_block");
+    assert_eq!(sent[0].2["block_id"], "block:b");
+}
+
+#[test]
+fn host_pickers_expose_status_and_keep_offline_creation_disabled() {
+    let mut ws = workspace_hosts(2);
+    ws.hosts[0].model.connected = true;
+    ws.settings.hosts[0].label = "Local".into();
+    ws.settings.hosts[1].label = "Build host".into();
+    ws.settings.hosts[1].endpoint = "ssh://build".into();
+    ws.open_panel(PanelKind::Hosts(String::new()), "Choose host", &[]);
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    assert!(element_text(&rt, "entry:0").contains(&rt.state.settings.hosts[0].endpoint));
+    assert!(element_text(&rt, "entry:1").iter().any(|s| s == "Offline"));
+    assert!(!rt.state.entries()[1].enabled);
+    press(&mut rt, Key::Escape);
+    rt.update(|s, tx| {
+        actions::run(s, "client.host.switch", &serde_json::Value::Null, tx);
+    });
+    settle(&mut rt);
+    rt.ime(rune::Ime::Commit("bui".into()));
+    settle(&mut rt);
+    let entries = rt.state.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].label, "Build host");
+    assert_eq!(entries[0].detail, "Offline");
+    assert!(entries[0].enabled);
 }

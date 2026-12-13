@@ -187,7 +187,8 @@ impl ThemeDirs {
         self.read_all().into_iter().map(|(info, _)| info).collect()
     }
 
-    pub(crate) fn read_all(&self) -> Vec<(ThemeInfo, TerminalTheme)> {
+    /// Read picker metadata and colours in one pass, in the same order as `list`.
+    pub fn read_all(&self) -> Vec<(ThemeInfo, TerminalTheme)> {
         let mut seen = HashSet::new();
         let mut themes = Vec::new();
         for (dir, custom) in self.all() {

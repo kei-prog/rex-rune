@@ -1,12 +1,12 @@
 //! Cached server facts, a page-local uptime clock, and an explicitly confirmed stop.
 use super::{
-    settings_kit::{self as kit, button, card, footnote, page},
+    settings_kit::{self as kit, button, card, fact_inline, footnote, page},
     theme::*,
-    widgets::Pill,
+    widgets::{Pill, glyph},
     workspace::Workspace,
 };
 use rex_rune::connection::server_info::Answer;
-use rune::{El, col, text};
+use rune::{El, col, row, text};
 
 pub const STOP: &str = "host.stop_server";
 const MISSING: &str = "Not reported";
@@ -137,48 +137,88 @@ impl Workspace {
     }
 }
 
-fn controls(s: &Workspace) -> El {
-    let duration = uptime(&s.hosts[s.active].model, std::time::SystemTime::now());
-    let mut rows = Vec::new();
-    if let Some(duration) = duration {
-        rows.push(fact("Running for", duration, None));
+/// The search destinations share this row, but never index the host's private values.
+fn summary(s: &Workspace) -> El {
+    let model = &s.hosts[s.active].model;
+    let saved = &s.settings.hosts[s.active];
+    let can_stop = s.can_stop_server();
+    let why = if can_stop {
+        "Ends every program in this server’s sessions."
+    } else if !model.connected {
+        "Available while this host is connected over its Unix socket or SSH."
+    } else if !endpoint_is_local_or_ssh(&saved.endpoint) {
+        "A server can be stopped only from its own machine or over SSH."
+    } else {
+        "Requires Rex Server API revision 4 or newer."
+    };
+    let mut line = super::settings_nav::row("Configured host", "", kit::row_frame(true));
+    line = super::settings_nav::row("Stop server…", why, line);
+    line = super::settings_nav::row("Connection", "", line);
+    let detail = |label: &str| {
+        text(label.to_owned())
+            .font(ui(11.5))
+            .color(rgb(muted_on_card_inset()))
+    };
+    let mut status = row().gap(4.).center_y().child(
+        detail(super::about::state(model))
+            .truncate()
+            .shrink()
+            .selectable(true),
+    );
+    if let Some(duration) = uptime(model, std::time::SystemTime::now()) {
+        line = super::settings_nav::row("Running for", "", line);
+        status = status
+            .child(detail("·"))
+            .child(detail("Running for"))
+            .child(detail(&duration));
     }
-    let connected = s.hosts.get(s.active).is_some_and(|h| h.model.connected);
-    let local_or_ssh = s
-        .settings
-        .hosts
-        .get(s.active)
-        .is_some_and(|h| endpoint_is_local_or_ssh(&h.endpoint));
-    rows.push(kit::setting(
-        "Stop server…",
-        if s.can_stop_server() {
-            "Ends every program in this server’s sessions."
-        } else if !connected {
-            "Available while this host is connected over its Unix socket or SSH."
-        } else if !local_or_ssh {
-            "A server can be stopped only from its own machine or over SSH."
-        } else {
-            "Requires Rex Server API revision 4 or newer."
-        },
-        if s.can_stop_server() {
+    line = line
+        .child(glyph(s.host_icon(s.active), 16., rgb(ink())))
+        .child(
+            col()
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .gap(2.)
+                .child(
+                    text(saved.label.clone())
+                        .font(medium(14.))
+                        .color(rgb(ink()))
+                        .truncate()
+                        .help_when_truncated(saved.label.clone())
+                        .selectable(true),
+                )
+                .child(status),
+        );
+    if can_stop {
+        line = line.child(
             button("server-stop", "Stop server…", Pill::Danger, |s, _| {
                 s.stop_server()
             })
-            .help(s.shortcut_help("Stop server…", STOP))
-        } else {
-            rune::el()
-        },
-    ));
-    let mut contents = vec![
-        card(rows),
-        footnote(
-            "Running time uses the last reported start time and this client’s clock, not live monitoring.",
+            .help(s.shortcut_help("Stop server…", STOP)),
+        );
+    }
+    let mut contents = vec![card([
+        line,
+        address_row(
+            "server-copy-endpoint",
+            "Configured address",
+            address(&saved.endpoint),
+            "Address unavailable",
         ),
-    ];
-    if let Some(result) = &s.hosts[s.active].model.server_stop_result {
+    ])];
+    if !can_stop {
+        contents.push(footnote(why));
+    }
+    if let Some(result) = &model.server_stop_result {
         contents.push(footnote(format!("Last stop request: {result}")).key("server-stop-result"));
     }
-    kit::section("Server controls", contents)
+    contents.push(footnote(if model.connected {
+        "Last reported server facts, not live monitoring. Running time uses this client’s clock. URLs omit credentials, queries and fragments; Unix paths and timestamps are as reported."
+    } else {
+        "Disconnected: last reported server facts only. They do not mean the server is running now. URLs omit credentials, queries and fragments; Unix paths and timestamps are as reported."
+    }).key("server-freshness"));
+    kit::section("Active host", contents)
 }
 
 /// Preserve literal absolute Unix paths; strip credentials, query and fragment from URLs.
@@ -247,7 +287,7 @@ pub(super) fn address_row(key: &str, label: &str, address: Option<String>, fallb
         })
         .help(format!("Copy {}", label.to_lowercase()))
     });
-    fact(label, address.unwrap_or_else(|| fallback.into()), control)
+    fact_inline(label, address.unwrap_or_else(|| fallback.into()), control)
 }
 
 /// Its own row, so it can be found by name and says why it is not offered: pairing shows
@@ -305,23 +345,13 @@ pub fn section(s: &Workspace) -> El {
     };
     let model = &host.model;
     let info = &model.server_info;
-    let current = kit::section(
-        "Active host",
-        [card([
-            fact("Configured host", saved.label.clone(), None),
-            fact("Connection", super::about::state(model), None),
-            address_row(
-                "server-copy-endpoint",
-                "Configured address",
-                address(&saved.endpoint),
-                "Address unavailable",
-            ),
-        ])],
-    );
+    let current = summary(s);
+    let p_missing = absent(&info.process, model.connected);
+    let tailscale =
+        super::server_tailscale::section(s, model, &saved.label, &saved.endpoint, p_missing);
     let build = info.build.reported();
     let process = info.process.reported();
     let b_missing = absent(&info.build, model.connected);
-    let p_missing = absent(&info.process, model.connected);
     let build_text = |value: Option<&str>| value.unwrap_or(b_missing).to_owned();
     let api = if !model.connected {
         "Not connected".into()
@@ -334,36 +364,36 @@ pub fn section(s: &Workspace) -> El {
     let build = kit::section(
         "Server build",
         [card([
-            fact(
+            fact_inline(
                 "Server version",
                 build_text(build.and_then(|b| b.rex_version.as_deref())),
                 None,
             ),
-            fact("Negotiated API revision", api, None),
-            fact(
+            fact_inline("Negotiated API revision", api, None),
+            fact_inline(
                 "Supported API revisions",
                 info.api_revisions
                     .map_or_else(|| MISSING.into(), |(min, max)| format!("{min}–{max}")),
                 None,
             ),
-            fact(
+            fact_inline(
                 "Platform",
                 build_text(build.and_then(|b| b.platform.as_deref())),
                 None,
             ),
-            fact(
+            fact_inline(
                 "Commit",
                 build_text(build.and_then(|b| b.commit.as_deref())),
                 None,
             ),
-            fact(
+            fact_inline(
                 "Working tree",
                 build
                     .and_then(|b| b.dirty)
                     .map_or(b_missing, |dirty| if dirty { "Modified" } else { "Clean" }),
                 None,
             ),
-            fact(
+            fact_inline(
                 "Built at",
                 build_text(build.and_then(|b| b.built_at.as_deref())),
                 None,
@@ -373,21 +403,21 @@ pub fn section(s: &Workspace) -> El {
     let process_rows = kit::section(
         "Server process",
         [card([
-            fact(
+            fact_inline(
                 "Process ID",
                 process
                     .and_then(|p| p.pid)
                     .map_or_else(|| p_missing.into(), |pid| pid.to_string()),
                 None,
             ),
-            fact(
+            fact_inline(
                 "Started at",
                 process
                     .and_then(|p| p.started_at.as_deref())
                     .unwrap_or(p_missing),
                 None,
             ),
-            fact(
+            fact_inline(
                 "Session count",
                 process
                     .and_then(|p| p.session_count)
@@ -397,7 +427,7 @@ pub fn section(s: &Workspace) -> El {
         ])],
     );
     let listeners = process.map(|p| &p.listeners);
-    let mut listener_rows = vec![fact(
+    let mut listener_rows = vec![fact_inline(
         "Listeners",
         listeners
             .filter(|l| !l.is_empty())
@@ -405,7 +435,7 @@ pub fn section(s: &Workspace) -> El {
         None,
     )];
     for (index, listener) in listeners.into_iter().flatten().enumerate() {
-        listener_rows.push(fact(
+        listener_rows.push(fact_inline(
             &format!("Listener {}", index + 1),
             address(&listener.endpoint).unwrap_or_else(|| "Endpoint format not shown".into()),
             None,
@@ -420,19 +450,5 @@ pub fn section(s: &Workspace) -> El {
             ),
         ],
     );
-    let tailscale =
-        super::server_tailscale::section(s, model, &saved.label, &saved.endpoint, p_missing);
-    page([
-        current,
-        footnote(if model.connected {
-            "Last reported server facts, not live monitoring. Counts and states may have changed. URLs omit credentials, queries and fragments; Unix paths and timestamps are as reported."
-        } else {
-            "Disconnected: last reported server facts only. They do not mean the server is running now. URLs omit credentials, queries and fragments; Unix paths and timestamps are as reported."
-        }).key("server-freshness"),
-        controls(s),
-        build,
-        process_rows,
-        listeners,
-        tailscale,
-    ])
+    page([current, tailscale, build, process_rows, listeners])
 }

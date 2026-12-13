@@ -1438,7 +1438,7 @@ fn a_server_action_runs_once_on_its_host_for_the_pane_on_screen() {
 }
 
 #[test]
-fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
+fn the_list_shows_thirteen_rows_and_scrolls_to_the_rest() {
     let (ws, ..) = fixture();
     // The app's poll hook reveals the selection as it moves.
     let mut rt = polled_runtime_at(ws, (1440., 1000.));
@@ -1459,9 +1459,13 @@ fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
     let viewport = rect(&rt, "results-scroll");
     assert_eq!(
         viewport[3].round(),
-        620.,
-        "twenty 31 pt rows, with room to spare"
+        399.,
+        "22 pt heading, thirteen 28 pt rows and thirteen 1 pt gaps"
     );
+    let last = rect(&rt, "entry:12");
+    assert_eq!(last[3], 28.);
+    assert_eq!(last[1] + last[3], viewport[1] + viewport[3]);
+    assert!(rect(&rt, "entry:13")[1] >= viewport[1] + viewport[3]);
     let content = rect(&rt, "results");
     assert!(
         content[3] > viewport[3] * 2.,
@@ -1489,7 +1493,7 @@ fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
     assert!(
         words
             .iter()
-            .any(|w| w == "More below: Pane · Host · View · App"),
+            .any(|w| w == "More below: Tab · Pane · Host · View · App"),
         "the hint names the groups further down: {words:?}"
     );
     let new_tab = rt
@@ -1498,12 +1502,26 @@ fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
         .iter()
         .position(|e| e.label == "New tab")
         .expect("a New tab row");
+    assert!(rect(&rt, &format!("entry:{new_tab}"))[1] >= viewport[1] + viewport[3]);
+    rt.update(|s, _| s.select_row(new_tab));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|w| w == "More below: Pane · Host · View · App")
+    );
     let row = rect(&rt, &format!("entry:{new_tab}"));
     assert!(
         row[1] + row[3] <= viewport[1] + viewport[3],
         "Tab's first row is on screen, so Tab is not named as below: {row:?}"
     );
 
+    rt.update(|s, _| s.select_row(0));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
     // Down from the last row on screen scrolls the next one into view.
     for _ in 0..25 {
         rt.key(KeyEvent {

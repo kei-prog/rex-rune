@@ -11,7 +11,7 @@ use super::{
     pane_header::full_bleed,
     panel::LayerTarget,
     panes,
-    theme::{CARD_RADIUS, STILL, accent, rgb},
+    theme::{CARD_HEADER, CARD_RADIUS, STILL, accent, rgb},
     workspace::{HostId, Workspace},
 };
 use rex_rune::{
@@ -30,7 +30,7 @@ pub const HEADER_DRAG_SLOP: f32 = 4.0;
 pub const GRIP_OUTSIDE: f32 = 4.0;
 pub const GRIP_INSIDE: f32 = 3.0;
 /// How far each L-shaped corner grip extends along both meeting edges. The L-shape keeps the
-/// top-right corner's interior clear of the header's Close button (`y + 3..27`, `x + w - 32..8`).
+/// top-right corner's interior clear of the header's Close button (`y + 2..26`, `x + w - 32..8`).
 pub const CORNER_ARM: f32 = 12.0;
 
 /// One active or pending pointer drag/resize on a floating layer.
@@ -383,6 +383,10 @@ pub(super) fn grips(s: &Workspace, layer: &Layer) -> Vec<El> {
     let out = GRIP_OUTSIDE;
     let ins = GRIP_INSIDE;
     let band = out + ins;
+    // Keep all seven points of the top grip clear of the 24 pt buttons
+    // centred in a 28 pt floating header.
+    let top_inside = (CARD_HEADER - super::pane_header::BUTTON) / 2.;
+    let top = y + top_inside - band;
     let cx = CORNER_ARM.min(w / 2.0);
     let cy = CORNER_ARM.min(h / 2.0);
     let mid_w = (w - 2.0 * cx).max(0.0);
@@ -410,10 +414,10 @@ pub(super) fn grips(s: &Workspace, layer: &Layer) -> Vec<El> {
         ));
     };
 
-    // Four edge bands between the corners (4 pt outside, 3 pt inside).
+    // Four edge bands between the corners.
     push(
         format!("layer-grip:{layer_id}:n"),
-        [x + cx, y - out, mid_w, band],
+        [x + cx, top, mid_w, band],
         Grip::North,
     );
     push(
@@ -436,22 +440,22 @@ pub(super) fn grips(s: &Workspace, layer: &Layer) -> Vec<El> {
     // corner intersection, vertical arm continues down/up along the vertical edge).
     push(
         format!("layer-grip:{layer_id}:nw:h"),
-        [x - out, y - out, cx + out, band],
+        [x - out, top, cx + out, band],
         Grip::NorthWest,
     );
     push(
         format!("layer-grip:{layer_id}:nw:v"),
-        [x - out, y + ins, band, v_arm],
+        [x - out, y + top_inside, band, (cy - top_inside).max(0.)],
         Grip::NorthWest,
     );
     push(
         format!("layer-grip:{layer_id}:ne:h"),
-        [x + w - cx, y - out, cx + out, band],
+        [x + w - cx, top, cx + out, band],
         Grip::NorthEast,
     );
     push(
         format!("layer-grip:{layer_id}:ne:v"),
-        [x + w - ins, y + ins, band, v_arm],
+        [x + w - ins, y + top_inside, band, (cy - top_inside).max(0.)],
         Grip::NorthEast,
     );
     push(
@@ -478,6 +482,14 @@ pub(super) fn grips(s: &Workspace, layer: &Layer) -> Vec<El> {
     out_els
 }
 
+pub(super) fn radius(s: &Workspace) -> f32 {
+    if s.settings.pane_density == PaneDensity::Compact {
+        6.
+    } else {
+        CARD_RADIUS
+    }
+}
+
 /// The inert accent ghost outline drawn on top of all layers while a drag or resize is active.
 pub(super) fn ghost(s: &Workspace) -> Option<El> {
     let drag = s.layer_drag.as_ref().filter(|d| d.active)?;
@@ -485,21 +497,27 @@ pub(super) fn ghost(s: &Workspace) -> Option<El> {
     if r[2] <= 0.0 || r[3] <= 0.0 {
         return None;
     }
-    let radius = if s.settings.pane_density == PaneDensity::Compact {
-        0.
-    } else {
-        CARD_RADIUS
-    };
     let mut outline = el()
         .key(format!("layer-drag-ghost:{}", drag.target.layer))
         .absolute(r[0], r[1])
         .size(r[2], r[3])
-        .border(1.5, rgb(accent()))
-        .fill(rgb(accent()).alpha(0.06))
+        .radius(radius(s))
+        .continuous_corners()
+        .clip_rounded(radius(s))
+        .border(2., rgb(accent()))
+        .fill(rgb(accent()).alpha(0.08))
         .inert()
         .motion(STILL);
-    if radius > 0. {
-        outline = outline.radius(radius).continuous_corners();
+    for x in [0., r[2] - 6.] {
+        for y in [0., r[3] - 6.] {
+            outline = outline.child(
+                el().absolute(x, y)
+                    .size(6., 6.)
+                    .radius(2.)
+                    .fill(rgb(accent()))
+                    .inert(),
+            );
+        }
     }
     Some(outline)
 }

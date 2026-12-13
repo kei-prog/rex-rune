@@ -97,8 +97,8 @@ fn close_alone_at_the_right_is_the_default_and_gnomes() {
     ];
     assert_eq!(drawn(&rt), ["close-app"]);
     // What Rex drew before it read a layout: Close takes the corner, 46 pt of the bar.
-    assert_eq!(before[4], [WIDTH - 46., 0., 46., 52.]);
-    assert_eq!(before[0][0], 10., "the toolbar keeps its left margin");
+    assert_eq!(before[4], [WIDTH - 44., 0., 44., 40.]);
+    assert_eq!(before[0][0], 8., "the toolbar keeps its left margin");
     assert_eq!(
         bands(&rt),
         [
@@ -132,23 +132,23 @@ fn a_layout_at_the_right_draws_its_buttons_in_the_desktops_order() {
         rect(&rt, "maximize-app"),
         rect(&rt, "close-app"),
     );
-    assert_eq!(close, [WIDTH - 46., 0., 46., 52.], "Close keeps the corner");
-    assert_eq!(maximize, [close[0] - 36., 0., 36., 52.]);
-    assert_eq!(minimize, [maximize[0] - 36., 0., 36., 52.]);
+    assert_eq!(close, [WIDTH - 44., 0., 44., 40.], "Close keeps the corner");
+    assert_eq!(maximize, [close[0] - 36., 0., 36., 40.]);
+    assert_eq!(minimize, [maximize[0] - 36., 0., 36., 40.]);
     let (settings, divider) = (rect(&rt, "settings"), rect(&rt, "toolbar-divider"));
     assert!(
         settings[0] + settings[2] <= divider[0] && divider[0] + divider[2] <= minimize[0],
         "a divider sets them off from the toolbar's own: {settings:?} {divider:?} {minimize:?}"
     );
     assert!(!has(&rt, "toolbar-divider-left"), "none at the left end");
-    assert_eq!(rect(&rt, "toggle-sidebar")[0], 10.);
+    assert_eq!(rect(&rt, "toggle-sidebar")[0], 8.);
     assert_in_order(&rt, &[&OWN[..], &WINDOW[..]].concat(), WIDTH);
 
     lay_out(&mut rt, ":close,maximize,minimize");
     assert_eq!(drawn(&rt), ["close-app", "maximize-app", "minimize-app"]);
     assert_eq!(
         rect(&rt, "minimize-app"),
-        [WIDTH - 46., 0., 46., 52.],
+        [WIDTH - 44., 0., 44., 40.],
         "the last one named takes the corner"
     );
     assert_eq!(bands(&rt).len(), 7);
@@ -164,9 +164,9 @@ fn a_layout_at_the_left_puts_them_before_the_sidebar_toggle() {
         rect(&rt, "minimize-app"),
         rect(&rt, "maximize-app"),
     );
-    assert_eq!(close, [0., 0., 46., 52.], "the first takes the left corner");
-    assert_eq!(minimize, [46., 0., 36., 52.]);
-    assert_eq!(maximize, [82., 0., 36., 52.]);
+    assert_eq!(close, [0., 0., 44., 40.], "the first takes the left corner");
+    assert_eq!(minimize, [44., 0., 36., 40.]);
+    assert_eq!(maximize, [80., 0., 36., 40.]);
     let (divider, toggle) = (
         rect(&rt, "toolbar-divider-left"),
         rect(&rt, "toggle-sidebar"),
@@ -178,7 +178,7 @@ fn a_layout_at_the_left_puts_them_before_the_sidebar_toggle() {
     assert!(!has(&rt, "toolbar-divider"), "none at the right end");
     let settings = rect(&rt, "settings");
     assert!(
-        (WIDTH - (settings[0] + settings[2]) - 10.).abs() < 0.5,
+        (WIDTH - (settings[0] + settings[2]) - 8.).abs() < 0.5,
         "nothing follows Settings but the margin: {settings:?}"
     );
     assert_in_order(
@@ -223,9 +223,9 @@ fn a_layout_at_the_left_puts_them_before_the_sidebar_toggle() {
 fn a_layout_split_across_both_ends_draws_each_where_it_is_named() {
     let rt = window("close:minimize,maximize", (WIDTH, 700.));
     assert_eq!(drawn(&rt), ["close-app", "minimize-app", "maximize-app"]);
-    assert_eq!(rect(&rt, "close-app"), [0., 0., 46., 52.]);
-    assert_eq!(rect(&rt, "maximize-app"), [WIDTH - 46., 0., 46., 52.]);
-    assert_eq!(rect(&rt, "minimize-app"), [WIDTH - 82., 0., 36., 52.]);
+    assert_eq!(rect(&rt, "close-app"), [0., 0., 44., 40.]);
+    assert_eq!(rect(&rt, "maximize-app"), [WIDTH - 44., 0., 44., 40.]);
+    assert_eq!(rect(&rt, "minimize-app"), [WIDTH - 80., 0., 36., 40.]);
     // Each end has its own divider, under its own key.
     for key in ["toolbar-divider-left", "toolbar-divider"] {
         let drawn = rt
@@ -239,9 +239,9 @@ fn a_layout_split_across_both_ends_draws_each_where_it_is_named() {
         rect(&rt, "toolbar-divider-left"),
         rect(&rt, "toolbar-divider"),
     );
-    assert!(46. <= left[0] && left[0] + left[2] <= rect(&rt, "toggle-sidebar")[0]);
+    assert!(44. <= left[0] && left[0] + left[2] <= rect(&rt, "toggle-sidebar")[0]);
     let settings = rect(&rt, "settings");
-    assert!(settings[0] + settings[2] <= right[0] && right[0] + right[2] <= WIDTH - 82.);
+    assert!(settings[0] + settings[2] <= right[0] && right[0] + right[2] <= WIDTH - 80.);
     assert_in_order(
         &rt,
         &[
@@ -273,7 +273,7 @@ fn a_button_the_layout_leaves_out_is_not_drawn() {
     assert_eq!(drawn(&rt), ["close-app"]);
     lay_out(&mut rt, "minimize:");
     assert_eq!(drawn(&rt), ["minimize-app"]);
-    assert_eq!(rect(&rt, "minimize-app"), [0., 0., 46., 52.]);
+    assert_eq!(rect(&rt, "minimize-app"), [0., 0., 44., 40.]);
     // A layout that names none draws none, and the toolbar keeps both margins.
     for layout in ["appmenu:", ":", ""] {
         lay_out(&mut rt, layout);
@@ -283,8 +283,8 @@ fn a_button_the_layout_leaves_out_is_not_drawn() {
             "{layout:?}: nothing to set off"
         );
         let (toggle, settings) = (rect(&rt, "toggle-sidebar"), rect(&rt, "settings"));
-        assert_eq!(toggle[0], 10., "{layout:?}");
-        assert!((WIDTH - (settings[0] + settings[2]) - 10.).abs() < 0.5);
+        assert_eq!(toggle[0], 8., "{layout:?}");
+        assert!((WIDTH - (settings[0] + settings[2]) - 8.).abs() < 0.5);
         assert_eq!(
             bands(&rt).len(),
             8,
@@ -308,7 +308,7 @@ fn a_button_the_window_system_rules_out_is_left_out() {
     rt.set_window_manager_state(actions(Some(false), Some(false)));
     settle(&mut rt);
     assert_eq!(drawn(&rt), ["close-app"]);
-    assert_eq!(rect(&rt, "close-app"), [WIDTH - 46., 0., 46., 52.]);
+    assert_eq!(rect(&rt, "close-app"), [WIDTH - 44., 0., 44., 40.]);
     rt.set_window_manager_state(actions(Some(false), Some(true)));
     settle(&mut rt);
     assert_eq!(drawn(&rt), ["maximize-app", "close-app"]);
@@ -321,11 +321,11 @@ fn a_button_the_window_system_rules_out_is_left_out() {
     rt.set_window_manager_state(actions(Some(false), Some(true)));
     settle(&mut rt);
     assert_eq!(drawn(&rt), ["close-app"]);
-    assert_eq!(rect(&rt, "close-app"), [0., 0., 46., 52.]);
+    assert_eq!(rect(&rt, "close-app"), [0., 0., 44., 40.]);
     // With every left button ruled out the toolbar is as it is with none.
     lay_out(&mut rt, "minimize:close");
     assert_eq!(drawn(&rt), ["close-app"]);
-    assert_eq!(rect(&rt, "toggle-sidebar")[0], 10.);
+    assert_eq!(rect(&rt, "toggle-sidebar")[0], 8.);
     assert!(bands(&rt).contains(&"NorthWest".to_owned()));
 }
 
@@ -351,7 +351,7 @@ fn a_press_asks_the_window_and_maximize_names_what_it_will_do() {
         bands(&rt).is_empty(),
         "a maximized window has no resize bands"
     );
-    assert_eq!(rect(&rt, "close-app"), [WIDTH - 46., 0., 46., 52.]);
+    assert_eq!(rect(&rt, "close-app"), [WIDTH - 44., 0., 44., 40.]);
     click(&mut rt, "close-app");
     assert_eq!(rt.state.window_presses.last(), Some(&Button::Close));
     assert!(rt.shell_request.take().is_some(), "Close closes the window");
@@ -409,8 +409,8 @@ fn the_buttons_fit_the_smallest_window_and_a_zoomed_one() {
 fn reserve(layout: &str) -> f32 {
     match layout {
         "appmenu:minimize,maximize,close" => 72.,
-        "close,minimize,maximize:" => (118. + 7. + 8. - 10.) - (13. + 46. - 10.),
-        "close:minimize,maximize" => (46. + 7. + 8. - 10.) + 36.,
+        "close,minimize,maximize:" => (116. + 7. + 6. - 8.) - (13. + 44. - 8.),
+        "close:minimize,maximize" => (44. + 7. + 6. - 8.) + 36.,
         _ => panic!("no reserve noted for {layout}"),
     }
 }
@@ -424,7 +424,7 @@ fn a_window_the_system_frames_draws_none_whatever_the_layout() {
     assert!(drawn(&rt).is_empty());
     assert!(!has(&rt, "toolbar-divider") && !has(&rt, "toolbar-divider-left"));
     assert!(bands(&rt).is_empty());
-    assert_eq!(rect(&rt, "toggle-sidebar")[0], 10.);
+    assert_eq!(rect(&rt, "toggle-sidebar")[0], 8.);
     // The title row of a unified window is the system's, with its traffic lights.
     rt.update(|s, _| {
         s.own_frame = true;
@@ -456,8 +456,8 @@ fn a_toolbar_that_floats_or_hides_takes_its_buttons_and_their_corners_with_it() 
     rt.update(|s, _| s.toggle_toolbar());
     settle(&mut rt);
     assert_eq!(drawn(&rt), ["close-app", "minimize-app", "maximize-app"]);
-    assert_eq!(rect(&rt, "close-app"), [0., 0., 46., 52.]);
-    assert_eq!(rect(&rt, "maximize-app"), [WIDTH - 46., 0., 46., 52.]);
+    assert_eq!(rect(&rt, "close-app"), [0., 0., 44., 40.]);
+    assert_eq!(rect(&rt, "maximize-app"), [WIDTH - 44., 0., 44., 40.]);
     assert_eq!(
         bands(&rt).len(),
         6,

@@ -125,7 +125,7 @@ try:
         desk.capture(window, name)
         crop = work / "captures" / f"{name}-toolbar.png"
         subprocess.run(["magick", str(work / "captures" / f"{name}.png"),
-                        "-crop", "1024x52+0+0", "-resize", "300%", "-colorspace", "Gray", "-negate", str(crop)], check=True)
+                        "-crop", f"1024x{accept.TOOLBAR_HEIGHT}+0+0", "-resize", "300%", "-colorspace", "Gray", "-negate", str(crop)], check=True)
         words = subprocess.check_output(["tesseract", str(crop), "stdout", "--psm", "6"], text=True, stderr=subprocess.DEVNULL)
         (work / "captures" / f"{name}.txt").write_text(words)
         return words, crop

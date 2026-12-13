@@ -26,11 +26,11 @@ from private_xvfb import start_xvfb
 
 ROOT = SCRIPTS.parent
 # Layout the pointer steps assume, pinned into the client's private workspace.json rather than
-# inherited from its defaults: the toolbar is 52 pt, a single pane is full-bleed with no header
+# inherited from its defaults: a single pane is full-bleed with no header
 # row (pinned; by default it has one), and the grid
 # starts PANE_PADDING in from the left and below the toolbar.
 # At scale 1, 11.25 pt renders at 15 px and gives 9 x 21 px cells.
-PANE_PADDING, TOOLBAR, FONT_SIZE, CELL = 8, 52, 11.25, (9, 21)
+PANE_PADDING, TOOLBAR, FONT_SIZE, CELL = 8, 40, 11.25, (9, 21)
 
 
 def cell_point(column, row, fx=0.5, fy=0.5):

@@ -6,7 +6,6 @@ use super::*;
 use crate::app::{
     focus_history::Walk,
     pane_focus::{FOCUS_AFTER, VEIL_ON_DARK, VEIL_ON_LIGHT},
-    pane_header,
     panel::SettingsSection,
     theme::*,
 };
@@ -312,10 +311,10 @@ fn the_veil_covers_only_inactive_terminals_and_changes_nothing_they_draw() {
                     if let Some(name) = name
                         && other == "block:c"
                     {
-                        let name = name.unwrap();
+                        assert_ne!(name, Some(rgb(palette().header_muted_faded)));
                         assert_eq!(
                             element(&rt, "pane-name:block:c").text_color,
-                            Some(name.alpha(name.a * pane_header::FADE))
+                            Some(rgb(palette().header_muted_faded))
                         );
                     }
                     assert_eq!(
@@ -609,6 +608,11 @@ fn a_hover_focuses_once_after_its_delay_and_never_for_the_focused_pane() {
     rest_in(&mut rt, "pane-name:block:c");
     assert_eq!(asked(&sent), (vec!["block:c".to_owned()], vec![]));
     focus(&mut rt, "block:c");
+    assert!(!has(&rt, "pane-close:block:b"));
+    let [x, y, w, h] = rect(&rt, "pane-actions:block:b");
+    rt.pointer_move(x + w - 12., y + h / 2.);
+    frames(&mut rt, 3);
+    assert!(has(&rt, "pane-close:block:b"));
     rest_in(&mut rt, "pane-close:block:b");
     assert_eq!(asked(&sent), (vec!["block:b".to_owned()], vec![]));
     // Hovering changed no state ahead of the server and took the keyboard from nothing.
