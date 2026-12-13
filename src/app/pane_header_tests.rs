@@ -50,9 +50,22 @@ const BUTTONS: [&str; 4] = [
 
 #[test]
 fn a_split_panes_header_ends_in_its_four_buttons() {
-    let (rt, _host) = drawn("split", PaneHeader::Auto, PaneDensity::Comfortable);
+    let (mut rt, _host) = drawn("split", PaneHeader::Auto, PaneDensity::Comfortable);
+    assert!(!has(&rt, "pane-close:block:c"));
+    let [x, y, w, h] = rt.state.area;
+    let left = rect(&rt, "pane:block:b");
+    let right = rect(&rt, "pane:block:c");
+    assert_eq!((left[0], left[1]), (x + 6., y + 6.));
+    assert_eq!(right[0] - (left[0] + left[2]), 6.);
+    assert_eq!(right[0] + right[2], x + w - 6.);
+    assert_eq!(right[1] + right[3], y + h - 6.);
     for block in ["block:b", "block:c"] {
+        let card = format!("pane:{block}");
+        assert_eq!(element(&rt, &card).radius, 12.);
+        assert!(rt.presented_pose(&card).unwrap().shadows().is_empty());
         let header = rect(&rt, &format!("pane-header:{block}"));
+        assert_eq!(header[3], 28.);
+        rest_at(&mut rt, header[0] + 16., header[1] + 14.);
         let mut right = header[0] + header[2];
         for name in BUTTONS.iter().rev() {
             let button = element(&rt, &format!("{name}:{block}"));
@@ -84,12 +97,97 @@ fn a_split_panes_header_ends_in_its_four_buttons() {
 }
 
 #[test]
+fn disclosure_never_moves_a_name_or_grid_and_first_contact_only_focuses() {
+    use rune::TouchPhase::{Ended, Started};
+    for touch in [false, true] {
+        let (mut ws, host) = tabbed_workspace("split");
+        let (sender, sent) = flume::unbounded();
+        for block in ["block:b", "block:c"] {
+            framed_terminal(&mut ws, block, &sender, b"unchanged");
+        }
+        let mut rt = runtime_at(ws, (640., 480.));
+        settle(&mut rt);
+        sent.drain();
+        host.drain();
+        let bounds = |rt: &Runtime<Workspace>| {
+            [
+                "grid:block:b",
+                "grid:block:c",
+                "pane-name:block:c",
+                "pane-actions:block:c",
+            ]
+            .map(|k| rect(rt, k))
+        };
+        let before = bounds(&rt);
+        let [x, y, w, h] = before[3];
+        let point = (x + w - 12., y + h / 2.);
+        assert!(element(&rt, "pane-actions:block:c").inert);
+        for name in BUTTONS {
+            assert!(!has(&rt, &format!("{name}:block:c")));
+        }
+        // A touch (or a press with no preceding mouse motion) on the
+        // future Close position must reach the header itself.
+        let (x, y) = point;
+        if touch {
+            rt.touch(1, Started, x, y, 0.);
+            rt.touch(1, Ended, x, y, 0.05);
+        } else {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        }
+        settle(&mut rt);
+        assert!(rt.state.panel.is_none());
+        assert!(
+            matches!(sent.try_recv(), Ok(HostCommand::Request { method, payload })
+            if method == "session.focus_block" && payload["block_id"] == "block:c"),
+            "touch={touch}: the press focuses the pane"
+        );
+        assert!(sent.is_empty(), "no close or terminal input");
+        assert!(host.is_empty());
+        let [nx, ny, ..] = before[2];
+        rest_at(&mut rt, nx + 2., ny + 4.);
+        for name in BUTTONS {
+            let button = element(&rt, &format!("{name}:block:c"));
+            assert!(!button.inert && button.role == "button");
+            assert!(button.accessible_name.is_some());
+        }
+        rest_at(&mut rt, x, y);
+        assert_eq!(
+            rect(&rt, "pane-close:block:c"),
+            [x - 12., y - 12., 24., 24.]
+        );
+        assert_eq!(bounds(&rt), before);
+        rest_at(&mut rt, x, y + 80.);
+        assert!(!has(&rt, "pane-close:block:c"));
+        assert_eq!(bounds(&rt), before);
+        for show in [true, false] {
+            rt.update(|s, _| s.toggle_pane_headers());
+            settle(&mut rt);
+            assert_eq!(has(&rt, "pane-close:block:c"), show);
+            assert_eq!(bounds(&rt), before);
+        }
+        rt.update(|s, _| {
+            s.hosts[0].model.views.get_mut("s").unwrap().windows[1].focused_block_id =
+                Some("block:c".into())
+        });
+        settle(&mut rt);
+        assert!(!has(&rt, "pane-close:block:b"));
+        assert!(has(&rt, "pane-close:block:c"));
+        assert_eq!(bounds(&rt), before);
+        assert!(sent.is_empty() && host.is_empty());
+        std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+}
+
+#[test]
 fn header_buttons_act_on_their_own_pane_and_close_asks_by_name() {
     let (mut rt, host) = drawn("split", PaneHeader::Auto, PaneDensity::Comfortable);
     assert_eq!(rt.state.focused_block().as_deref(), Some("block:b"));
     let _ = requests(&host);
 
     // The unfocused pane's buttons name that pane.
+    let [x, y, ..] = rect(&rt, "pane-header:block:c");
+    rest_at(&mut rt, x + 16., y + 14.);
     for (button, direction) in [
         ("pane-split-right:block:c", "horizontal"),
         ("pane-split-down:block:c", "vertical"),
@@ -192,13 +290,15 @@ fn a_zoomed_pane_says_so_and_its_button_restores() {
     let zoom = element(&rt, "pane-zoom:block:b");
     assert_eq!(zoom.label.as_deref(), Some("Restore pane"));
     let _ = requests(&host);
-    click(&mut rt, "pane-zoom:block:b");
-    assert!(
-        requests(&host)
-            .iter()
-            .any(|r| r.0 == "session.zoom_block" && r.2["block_id"] == "block:b"),
-        "the same request toggles it back"
-    );
+    for key in ["pane-zoomed:block:b", "pane-zoom:block:b"] {
+        click(&mut rt, key);
+        let sent: Vec<_> = requests(&host)
+            .into_iter()
+            .filter(|r| r.0 == "session.zoom_block")
+            .collect();
+        assert_eq!(sent.len(), 1, "{key}: {sent:?}");
+        assert_eq!(sent[0].2["block_id"], "block:b");
+    }
     std::fs::remove_file(&rt.state.settings_path).ok();
 
     let (rt, _host) = drawn("split", PaneHeader::Auto, PaneDensity::Comfortable);
@@ -220,7 +320,7 @@ fn auto_gives_a_single_pane_a_header_row_edge_to_edge_and_compact_none() {
     let header = rect(&rt, "pane-header:block:a");
     assert_eq!(
         header,
-        [0., rt.state.area[1], rt.state.area[2], 30.],
+        [0., rt.state.area[1], rt.state.area[2], 28.],
         "a row across the top"
     );
     let grid = rect(&rt, "grid:block:a");
@@ -243,7 +343,8 @@ fn auto_gives_a_single_pane_a_header_row_edge_to_edge_and_compact_none() {
         .map(|name| rect(&rt, &format!("{name}:block:a"))[0])
         .collect();
     assert!(
-        at.windows(2).all(|w| w[1] - w[0] == pane_header::BUTTON),
+        at.windows(2)
+            .all(|w| w[1] - w[0] == pane_header::BUTTON + 2.),
         "{at:?}"
     );
     let glyph_opacity = |rt: &Runtime<Workspace>, key: &str| {
@@ -324,7 +425,7 @@ fn always_puts_a_header_on_a_single_pane_whose_zoom_cannot_run() {
         "a card inside the margins: {card:?}"
     );
     let header = rect(&rt, "pane-header:block:a");
-    assert_eq!(header[3], 30.);
+    assert_eq!(header[3], 28.);
     let grid = rect(&rt, "grid:block:a");
     assert!(
         grid[1] >= header[1] + header[3],
@@ -375,6 +476,75 @@ fn always_gives_compact_panes_a_header_row_and_keeps_them_flush() {
 }
 
 #[test]
+fn the_divider_clears_lower_buttons_without_taking_the_last_terminal_row() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    ws.settings.pane_header = PaneHeader::Always;
+    ws.settings.pane_density = PaneDensity::Compact;
+    ws.settings.pane_padding = 0.;
+    let window = &mut ws.hosts[0].model.views.get_mut("s").unwrap().windows[1];
+    window.focused_block_id = Some("block:c".into());
+    window.layers[0].layout = serde_json::from_value(serde_json::json!({
+        "split":{"direction":"vertical","ratio":112./440.,
+            "before":{"block_id":"block:b"},"after":{"block_id":"block:c"}}
+    }))
+    .unwrap();
+    let (sender, sent) = flume::unbounded();
+    framed_terminal(&mut ws, "block:b", &sender, b"1\r\n2\r\n3\r\nfourth");
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    let [_, y, _, h] = rect(&rt, "grid:block:b");
+    assert_eq!((y, h), (68., 84.));
+    rt.pointer_move(12., 145.);
+    rt.pointer_down(12., 145.);
+    rt.frame(1. / 60.);
+    assert!(rt.state.drag.is_none());
+    assert!(
+        sent_verbs(&sent)
+            .iter()
+            .any(|(b, v)| b == "block:b" && v.starts_with("selection Down"))
+    );
+    rt.pointer_up(12., 145.);
+    // Centered over the name and trailing pad, raised only over the buttons.
+    let [x, y, ..] = rect(&rt, "pane-close:block:c");
+    // The window resize edge starts at x = 634.
+    for (px, py) in [(12., 156.), (633., 156.), (x + 12., 145.)] {
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.frame(1. / 60.);
+        assert!(rt.state.drag.is_some(), "missed divider at {px}, {py}");
+        rt.pointer_up(px, py);
+        rt.frame(1. / 60.);
+        assert!(rt.state.drag.is_none());
+    }
+    rt.pointer_move(x + 12., y + 1.);
+    rt.pointer_down(x + 12., y + 1.);
+    rt.frame(1. / 60.);
+    assert!(rt.state.drag.is_none());
+    rt.pointer_up(x + 12., y + 1.);
+    rt.frame(1. / 60.);
+    assert!(matches!(
+        rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::Confirm { .. }
+    ));
+    press(&mut rt, Key::Escape);
+    rt.pointer_move(12., 90.);
+    rt.update(|s, _| {
+        s.hosts[0].model.views.get_mut("s").unwrap().windows[1].focused_block_id =
+            Some("block:b".into());
+    });
+    settle(&mut rt);
+    assert!(!has(&rt, "pane-close:block:c"));
+    rt.pointer_move(x + 12., 145.);
+    rt.pointer_down(x + 12., 145.);
+    rt.frame(1. / 60.);
+    assert!(
+        rt.state.drag.is_none(),
+        "no raised band over hidden actions"
+    );
+    rt.pointer_up(x + 12., 145.);
+}
+
+#[test]
 fn hidden_draws_no_header_and_keeps_the_cards_and_retry() {
     let (mut ws, _host) = tabbed_workspace("split");
     ws.settings.pane_header = PaneHeader::Hidden;
@@ -393,7 +563,7 @@ fn hidden_draws_no_header_and_keeps_the_cards_and_retry() {
     assert!(!has(&rt, "pane-header-band:block:b"));
     let (left, right) = (rect(&rt, "pane:block:b"), rect(&rt, "pane:block:c"));
     assert!(
-        right[0] - (left[0] + left[2]) >= 7.9,
+        (right[0] - (left[0] + left[2]) - 6.).abs() < 0.1,
         "still cards in gutters"
     );
     assert!(
@@ -406,10 +576,41 @@ fn hidden_draws_no_header_and_keeps_the_cards_and_retry() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
+/// The full-width bottom rule and the progress bar share their last pixel.
+pub(super) fn assert_progress_over_rule(rt: &Runtime<Workspace>, key: &str) {
+    let elements = rt.elements();
+    let progress = elements
+        .iter()
+        .position(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .unwrap();
+    let [x, y, w, h] = elements[progress].rect;
+    assert_eq!(h, 2.);
+    let rule = elements
+        .iter()
+        .position(|e| {
+            let [left, top, width, height] = e.rect;
+            !e.exiting
+                && height == 1.
+                && top == y + 1.
+                && left <= x
+                && left + width >= x + w
+                && e.fill.a > 0.
+        })
+        .expect("bottom rule behind the progress bar");
+    assert!(
+        rule < progress,
+        "the rule paints over the bottom pixel of {key}"
+    );
+}
+
 #[test]
 fn on_hover_floats_the_header_over_the_top_edge_without_moving_the_terminal() {
     let (mut ws, host) = tabbed_workspace("single");
     ws.settings.pane_header = PaneHeader::OnHover;
+    ws.hosts[0].model.progress.insert(
+        "block:a".into(),
+        rex_rune::connection::activity::TerminalProgress::Set(Some(64)),
+    );
     let (sender, sent) = flume::unbounded();
     framed_terminal(&mut ws, "block:a", &sender, b"$ make\r\nok");
     let mut rt = runtime(ws);
@@ -442,7 +643,8 @@ fn on_hover_floats_the_header_over_the_top_edge_without_moving_the_terminal() {
     }
     settle(&mut rt);
     let header = rect(&rt, "pane-header:block:a");
-    assert_eq!((header[1], header[3]), (pane[1], 30.));
+    assert_eq!((header[1], header[3]), (pane[1], 28.));
+    assert_progress_over_rule(&rt, "pane-progress:block:a");
     assert_eq!(
         rect(&rt, "grid:block:a"),
         grid,
@@ -489,6 +691,34 @@ fn the_hover_band_leaves_presses_to_the_terminal_and_the_search_field_alone() {
         "the terminal took the press"
     );
 
+    // The grid finishes the original selection before the tap can reveal.
+    rt.pointer_move(x, y + 100.);
+    settle(&mut rt);
+    rt.touch(1, rune::TouchPhase::Started, x, y, 1.);
+    rt.frame(1. / 60.);
+    assert!(!has(&rt, "pane-header:block:a"));
+    rt.touch(1, rune::TouchPhase::Ended, x, y, 1.05);
+    settle(&mut rt);
+    assert!(rt.state.header_reveal.pinned);
+    assert!(has(&rt, "pane-header:block:a"));
+    assert_eq!(rect(&rt, "grid:block:a"), grid);
+    let events = sent_verbs(&sent);
+    assert!(events.first().unwrap().1.starts_with("selection Down"));
+    assert_eq!(events.last().unwrap().1, "selection Up");
+    // Tap the visible header's name to put it away. No second selection.
+    let [nx, ny, nw, nh] = rect(&rt, "pane-name:block:a");
+    rt.touch(2, rune::TouchPhase::Started, nx + nw / 2., ny + nh / 2., 2.);
+    rt.touch(2, rune::TouchPhase::Ended, nx + nw / 2., ny + nh / 2., 2.05);
+    settle(&mut rt);
+    assert!(!rt.state.header_reveal.pinned && !has(&rt, "pane-header:block:a"));
+    assert!(sent_verbs(&sent).is_empty());
+    // Even a drag that returns to its starting point is not a tap.
+    rt.touch(3, rune::TouchPhase::Started, x, y, 3.);
+    rt.touch(3, rune::TouchPhase::Moved, x + 64., y, 3.05);
+    rt.touch(3, rune::TouchPhase::Ended, x, y, 3.1);
+    settle(&mut rt);
+    assert!(!rt.state.header_reveal.pinned && !has(&rt, "pane-header:block:a"));
+    assert!(sent_verbs(&sent).iter().any(|(_, v)| v == "selection Move"));
     // With the search field open the header stays away from that corner.
     rt.update(|s, _| s.open_search());
     settle(&mut rt);
@@ -502,6 +732,35 @@ fn the_hover_band_leaves_presses_to_the_terminal_and_the_search_field_alone() {
         !has(&rt, "pane-header:block:a"),
         "not even when headers are revealed"
     );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_touch_reveal_preserves_mouse_reporting_press_and_release() {
+    use rex_rune::connection::Command;
+    let (mut ws, _host) = tabbed_workspace("single");
+    ws.settings.pane_header = PaneHeader::OnHover;
+    let (sender, sent) = flume::unbounded();
+    framed_terminal(&mut ws, "block:a", &sender, b"\x1b[?1000h\x1b[?1006h");
+    let mut rt = runtime(ws);
+    settle(&mut rt);
+    let [x, y, ..] = rect(&rt, "grid:block:a");
+    sent.drain();
+    rt.touch(1, rune::TouchPhase::Started, x + 30., y + 4., 1.);
+    rt.touch(1, rune::TouchPhase::Ended, x + 30., y + 4., 1.05);
+    settle(&mut rt);
+    let mouse: Vec<_> = sent
+        .try_iter()
+        .filter_map(|cmd| match cmd {
+            HostCommand::Terminal {
+                command: Command::Mouse(m),
+                ..
+            } => Some(m["action"].as_str().unwrap().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(mouse, ["press", "release"]);
+    assert!(rt.state.header_reveal.pinned && has(&rt, "pane-header:block:a"));
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -679,6 +938,30 @@ fn the_pane_headers_setting_saves_each_choice_and_a_relaunch_keeps_it() {
 }
 
 #[test]
+fn both_buttons_are_fully_visible_at_either_split_limit() {
+    for (ratio, block) in [(0.1, "block:b"), (0.9, "block:c")] {
+        let (mut ws, _host) = tabbed_workspace("split");
+        let window = &mut ws.hosts[0].model.views.get_mut("s").unwrap().windows[1];
+        window.focused_block_id = Some(block.into());
+        window.layers[0]
+            .layout
+            .as_mut()
+            .unwrap()
+            .split
+            .as_mut()
+            .unwrap()
+            .ratio = ratio;
+        let mut rt = runtime_at(ws, (640., 480.));
+        settle(&mut rt);
+        for action in ["pane-zoom", "pane-close"] {
+            let button = element(&rt, &format!("{action}:{block}"));
+            assert_eq!(button.visible[2..], [24., 24.], "{ratio}: {action}");
+            assert_eq!(button.visible, button.rect);
+        }
+    }
+}
+
+#[test]
 fn a_narrow_pane_keeps_zoom_and_close() {
     let (mut ws, _host) = tabbed_workspace("split");
     // A 15% left pane of a 640 pt window is under 200 pt wide.
@@ -697,6 +980,8 @@ fn a_narrow_pane_keeps_zoom_and_close() {
         close[0] + close[2] <= narrow[0] + narrow[2],
         "inside the pane"
     );
+    let [x, y, ..] = rect(&rt, "pane-header:block:c");
+    rest_at(&mut rt, x + 16., y + 14.);
     assert!(
         has(&rt, "pane-split-right:block:c"),
         "the wide pane has all"
@@ -747,6 +1032,8 @@ fn pane_headers_draw_under_each_choice() {
     rt.pointer_move(close[0] + 12., close[1] + 12.);
     settle(&mut rt);
     camera.snap(&mut rt, "header-split-close-hover");
+    let [x, y, ..] = rect(&rt, "pane-header:block:c");
+    rest_at(&mut rt, x + 16., y + 14.);
     let split = rect(&rt, "pane-split-right:block:c");
     rt.pointer_move(split[0] + 12., split[1] + 12.);
     settle(&mut rt);

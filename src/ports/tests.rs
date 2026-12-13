@@ -204,6 +204,7 @@ fn sanitizes_bidi_controls_enforces_caps_and_derives_labels() {
     let p2 = snap.process(Some(2)).unwrap();
     assert_eq!(p2.user_id, Some(0));
     assert_eq!(p2.label, "node.exe");
+    assert_eq!(p2.basename(), "node.exe");
 
     let p3 = snap.process(Some(3)).unwrap();
     assert_eq!(p3.name.chars().count(), MAX_NAME_CHARS);
@@ -501,5 +502,20 @@ fn ssh_forward_privileged_ports_custom_port_and_hostile_destination_quoting() {
     assert_eq!(
         ssh_forward_command(backticks, &loopback, 3000).as_deref(),
         Some("ssh -N -L 3000:127.0.0.1:3000 -- '`whoami`@box;touch'")
+    );
+}
+
+#[test]
+fn process_labels_keep_both_ends_of_a_sanitized_filename() {
+    let name = format!("src/serve-{}-watch.py", "界".repeat(50));
+    let label = derive_process_label(Some(&name), None, None);
+    assert_eq!(label.chars().count(), MAX_LABEL_CHARS);
+    assert_eq!(
+        label,
+        format!("serve-{}…{}-watch.py", "界".repeat(18), "界".repeat(14))
+    );
+    assert_eq!(
+        derive_process_label(Some("src/abc.py"), None, None),
+        "abc.py"
     );
 }

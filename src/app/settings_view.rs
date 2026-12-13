@@ -1,13 +1,13 @@
 //! Settings: a section list on the left and the chosen section's page on the right. Pages are
 //! built from `settings_kit` (sections, cards, rows and their controls).
-use super::settings_nav::{HEADER, PAGE_INSET};
+use super::settings_nav::{PAGE_INSET, header_height};
 use super::{
     appearance::ChromeSlot,
     dialogs::modal_layer,
     panel::{Intent, SettingsSection},
     settings_kit::{
-        INSET, NAV_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, SEGMENT, Segment, button, card, disclosure,
-        footnote, page, row_frame, section, segmented, segmented_fixed, select_row,
+        INSET, NAV_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, Segment, button, card, disclosure, footnote,
+        page, row_frame, section, section_with_action, segment_width, segmented_fixed, select_row,
         select_row_with_notes, setting, setting_wide, stepper, theme_popup, unavailable,
     },
     theme::*,
@@ -59,6 +59,7 @@ fn pane_switch(
     field: fn(&mut InterfaceConfig) -> &mut bool,
 ) -> El {
     Switch::new(on)
+        .flat()
         .label(label.to_owned())
         .hide_label()
         .on_toggle(move |s: &mut Workspace| {
@@ -82,6 +83,7 @@ fn appearance(s: &Workspace, percent: i32) -> El {
         MATCH_SYSTEM,
         "Switch between light and dark themes with the system.",
         Switch::new(follow)
+            .flat()
             .label(MATCH_SYSTEM)
             .hide_label()
             .on_toggle_tx(Workspace::toggle_system_appearance)
@@ -117,16 +119,20 @@ fn appearance(s: &Workspace, percent: i32) -> El {
                 |s, tx| s.change_ui_scale(-1, tx),
                 |s, tx| s.change_ui_scale(1, tx),
             ))
-            .child(button("zoom-reset", "Reset", Pill::Neutral, |s, tx| {
-                s.change_ui_scale(0, tx)
-            })),
+            .child(if percent == 100 {
+                unavailable("zoom-reset", "Reset", "Already at 100%")
+            } else {
+                button("zoom-reset", "Reset", Pill::Neutral, |s, tx| {
+                    s.change_ui_scale(0, tx)
+                })
+            }),
     ));
     let dirs = rex_rune::platform::dirs::themes_dir_for(&s.settings_path);
     let folder = super::downloads::tilde_in(&dirs, Some(&rex_rune::platform::dirs::home()));
     let colour = rgb(if super::settings_nav::will_mark(CUSTOM) {
         ink()
     } else {
-        muted()
+        muted_on_card_inset()
     });
     let note = super::settings_nav::row(CUSTOM, &folder, row().w_full().px(INSET).gap(5.))
         .child(text("Custom themes:").font(ui(11.5)).color(colour))
@@ -146,6 +152,16 @@ fn interface(s: &Workspace) -> El {
     let palette = palette();
     let k = palette.kit();
     let percent = (s.settings.ui_scale * 100.).round() as i32;
+    let densities = [
+        Segment::new("Comfortable").icon(&PANES_APART),
+        Segment::new("Compact").icon(&PANES_JOINED),
+    ];
+    let positions = [
+        Segment::new("Top").icon(&TABS_TOP),
+        Segment::new("Sidebar").icon(&SIDEBAR),
+        Segment::new("By state").icon(&BY_STATE),
+    ];
+    let each = segment_width(densities.iter().chain(&positions));
     let corner = match s.settings.notice_position {
         NoticePosition::TopRight => 0,
         NoticePosition::BottomRight => 1,
@@ -176,6 +192,7 @@ fn interface(s: &Workspace) -> El {
                         "Hide toolbar buttons",
                         "Use Commands or keyboard shortcuts.",
                         Switch::new(s.settings.interface.hide_toolbar_buttons)
+                            .flat()
                             .label("Hide toolbar buttons")
                             .hide_label()
                             .on_toggle(|s: &mut Workspace| {
@@ -205,24 +222,17 @@ fn interface(s: &Workspace) -> El {
             "Panes",
             [
                 card([
-                    setting(
+                    setting_wide(
                         "Pane density",
                         "Compact joins panes edge to edge, with no gaps.",
-                        segmented(
+                        segmented_fixed(
                             "pane-density",
-                            &[
-                                Segment::new("Compact").icon(&PANES_JOINED),
-                                Segment::new("Comfortable").icon(&PANES_APART),
-                            ],
-                            Some(usize::from(
-                                s.settings.pane_density == PaneDensity::Comfortable,
-                            )),
+                            each * 2.,
+                            &densities,
+                            Some(usize::from(s.settings.pane_density == PaneDensity::Compact)),
                             |s, i, tx| {
-                                s.settings.pane_density = if i == 0 {
-                                    PaneDensity::Compact
-                                } else {
-                                    PaneDensity::Comfortable
-                                };
+                                s.settings.pane_density =
+                                    [PaneDensity::Comfortable, PaneDensity::Compact][i];
                                 s.save();
                                 tx.instant();
                             },
@@ -231,7 +241,7 @@ fn interface(s: &Workspace) -> El {
                     select_row(
                         "pane-header",
                         "Pane headers",
-                        "Auto shows them on every pane in Comfortable density.",
+                        "Auto uses a row in Comfortable or shares a wide slot header.",
                         &["Auto", "Always", "On hover", "Hidden"],
                         PANE_HEADERS
                             .iter()
@@ -318,6 +328,7 @@ fn interface(s: &Workspace) -> El {
                     "Session sidebar",
                     "Hosts and their sessions beside the terminals.",
                     Switch::new(s.sidebar.is_open())
+                        .flat()
                         .label("Show session sidebar")
                         .hide_label()
                         .on_toggle_tx(|s: &mut Workspace, tx: &mut Tx| {
@@ -331,12 +342,8 @@ fn interface(s: &Workspace) -> El {
                     "Sidebar and By state show tabs in the toolbar when the sidebar is closed.",
                     segmented_fixed(
                         "tab-position",
-                        (3. * SEGMENT).min(row_room(s)),
-                        &[
-                            Segment::new("Top").icon(&TABS_TOP),
-                            Segment::new("Sidebar").icon(&SIDEBAR),
-                            Segment::new("By state").icon(&BY_STATE),
-                        ],
+                        (3. * each).min(row_room(s)),
+                        &positions,
                         Some(s.settings.tab_position() as usize),
                         |s, i, _| {
                             s.set_tab_position(
@@ -384,8 +391,9 @@ fn interface(s: &Workspace) -> El {
                 super::tab_icons::preview(s),
                 setting(
                     "Tabs fill available space",
-                    "Only toolbar tabs share the available width.",
+                    "Horizontal tabs share the available width.",
                     Switch::new(s.settings.interface.tabs_fill_available_space)
+                        .flat()
                         .label("Tabs fill available space")
                         .hide_label()
                         .on_toggle(|s: &mut Workspace| {
@@ -401,6 +409,7 @@ fn interface(s: &Workspace) -> El {
                     "Number tabs",
                     "Each tab's position, as Go to tab counts it.",
                     Switch::new(s.settings.interface.tab_numbers)
+                        .flat()
                         .label("Number tabs")
                         .hide_label()
                         .on_toggle(|s: &mut Workspace| {
@@ -419,6 +428,7 @@ fn interface(s: &Workspace) -> El {
                 "Prompt cool-down",
                 "Wait 10 s before another question can open after you cancel one.",
                 Switch::new(s.settings.prompt_cancel_cooldown)
+                    .flat()
                     .label("Prompt cool-down")
                     .hide_label()
                     .on_toggle(|s: &mut Workspace| {
@@ -470,6 +480,7 @@ fn interface(s: &Workspace) -> El {
         section(
             "Downloads",
             [card([disclosure(
+                s,
                 "download-folder",
                 "Download folder",
                 "Where Download file… saves.",
@@ -506,6 +517,7 @@ type Field = fn(&mut NotificationsConfig) -> &mut bool;
 /// A switch for one notification preference, saved as soon as it flips.
 fn notify_switch(key: &str, label: &str, on: bool, disabled: bool, field: Field) -> El {
     Switch::new(on)
+        .flat()
         .label(label.to_owned())
         .hide_label()
         .disabled(disabled)
@@ -566,9 +578,13 @@ fn notifications(s: &Workspace) -> El {
             n.done,
             |n| &mut n.done,
         ),
-        ("notify-working", "Starts working", "", n.working, |n| {
-            &mut n.working
-        }),
+        (
+            "notify-working",
+            "Starts working",
+            "Begins running or reports progress.",
+            n.working,
+            |n| &mut n.working,
+        ),
     ];
     page([
         section(
@@ -609,15 +625,27 @@ fn notifications(s: &Workspace) -> El {
                         |n| &mut n.system_notifications,
                     ),
                 ),
-                setting(
+                setting_wide(
                     "Play sounds",
                     s.sound_health.text(),
                     row()
                         .gap(8.)
                         .center_y()
-                        .child(button("sound-test", "Play", Pill::Neutral, |s, _| {
-                            s.sound_request(super::sounds::Request::Test);
+                        .children((!s.sound_health.available()).then(|| {
+                            state_chip(
+                                "sound-health",
+                                "Unavailable",
+                                ChipTone::Attention,
+                                s.sound_health.text(),
+                            )
                         }))
+                        .child(if s.sound_health.available() {
+                            button("sound-test", "Play", Pill::Neutral, |s, _| {
+                                s.sound_request(super::sounds::Request::Test)
+                            })
+                        } else {
+                            unavailable("sound-test", "Play", s.sound_health.text())
+                        })
                         .child(notify_switch(
                             "notify-sounds",
                             "Play sounds",
@@ -708,7 +736,11 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
     // Quiet when healthy: only trouble gets words, beside the action that fixes it.
     if !connected {
         actions = actions
-            .child(text("Offline").font(medium(12.)).color(rgb(warning())))
+            .child(
+                text("Offline")
+                    .font(medium(12.))
+                    .color(rgb(warning_on_tint())),
+            )
             .child(button(
                 &format!("host-retry:{i}"),
                 "Retry",
@@ -745,7 +777,7 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
     let mut address = row().gap(6.).center_y().min_w(0.).child(
         text(host.endpoint.clone())
             .font(mono(11.))
-            .color(rgb(muted()))
+            .color(rgb(muted_on_card_inset()))
             .truncate()
             .selectable(true),
     );
@@ -753,7 +785,7 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
         address = address.child(
             text(format!("· {shell}"))
                 .font(mono(11.))
-                .color(rgb(muted())),
+                .color(rgb(muted_on_card_inset())),
         );
     }
     let mut header_info = col()
@@ -778,7 +810,7 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
         header_info = header_info.child(
             text(provenance)
                 .font(ui(11.))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_card_inset()))
                 .truncate()
                 .key(format!("host-shared:{i}")),
         );
@@ -787,7 +819,7 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
         row_frame(true)
             .key(format!("host-row:{i}"))
             .gap(12.)
-            .child(glyph(s.host_icon(i), 16., rgb(muted())))
+            .child(glyph(s.host_icon(i), 16., rgb(muted_on_card_inset())))
             .child(header_info)
             .child(actions),
     ];
@@ -815,6 +847,7 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
             "Let rex do and other clients on this host change the view and mute tabs in this window."
         },
         Switch::new(host.remote_control)
+            .flat()
             .label(format!("Remote control for {}", host.label))
             .hide_label()
             .on_toggle(move |s: &mut Workspace| s.toggle_remote_control(i))
@@ -825,6 +858,7 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
         "Allow script prompts",
         "Let Lua scripts and rex.ui actions on this host ask questions in this window.",
         Switch::new(host.prompts)
+            .flat()
             .label(format!("Allow script prompts for {}", host.label))
             .hide_label()
             .on_toggle_tx(move |s: &mut Workspace, tx: &mut Tx| s.toggle_host_prompts(i, Some(tx)))
@@ -837,35 +871,29 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
 fn hosts(s: &Workspace) -> El {
     let last = s.settings.hosts.len() == 1;
     let cards = (0..s.settings.hosts.len()).map(|i| host_card(s, i, last));
+    let add = button(
+        "settings-add-host",
+        "Add host…",
+        Pill::Neutral,
+        |s, tx| s.perform(Intent::AddHost, tx),
+    );
     let mut sections = vec![
-        section(
-            "This client",
-            [card([disclosure(
-                "client-label",
-                "Client label",
-                "Its name on every host. Takes effect when you reopen the app.",
-                &s.settings.client_label(),
-                |s, tx| s.perform(Intent::ClientLabel, tx),
-            )])],
-        ),
+        section_with_action("Hosts", Some(add), cards.chain([footnote(
+            "Removing a local host only stops this app connecting to it; removing a shared host also removes it from Rex's shared host list. Sessions keep running.",
+        )])),
         super::shared_hosts::section(s),
     ];
-    if let Some(ssh) = super::ssh_agent::section(s) {
-        sections.push(ssh);
-    }
+    sections.extend(super::ssh_agent::section(s));
     sections.push(section(
-        "Hosts",
-        cards.chain([
-            row().px(2.).child(button(
-                "settings-add-host",
-                "Add host…",
-                Pill::Neutral,
-                |s, tx| s.perform(Intent::AddHost, tx),
-            )),
-            footnote(
-                "Removing a local host only stops this app connecting to it; removing a shared host also removes it from Rex's shared host list. Sessions keep running.",
-            ),
-        ]),
+        "This client",
+        [card([disclosure(
+            s,
+            "client-label",
+            "Client label",
+            "Its name on every host. Takes effect when you reopen the app.",
+            &s.settings.client_label(),
+            |s, tx| s.perform(Intent::ClientLabel, tx),
+        )])],
     ));
     page(sections)
 }
@@ -925,32 +953,20 @@ fn experimental(s: &Workspace) -> El {
                     MULTI_SERVER,
                     "Group sessions and tabs from different Rex servers into named workspaces, side by side in one window. Takes effect right away, no restart needed.",
                     Switch::new(s.multi_server_enabled())
+                        .flat()
                         .label(MULTI_SERVER)
                         .hide_label()
                         .on_toggle_tx(Workspace::toggle_multi_server_workspaces)
                         .build(palette().kit())
                         .key("experimental-multi-server-workspaces"),
-                )]),
-                card([
-                    setting(
-                        "1. Create a workspace",
-                        "In the sidebar, press + beside Workspaces.",
-                        create,
-                    )
-                    .key("experimental-howto-create"),
-                    setting(
-                        "2. Add sessions and tabs",
-                        "Drag a session or tab from the sidebar onto the workspace, or right-click it and choose Open in split. A workspace holds up to four.",
-                        el(),
-                    )
-                    .key("experimental-howto-add"),
-                    setting(
-                        "3. Return to one server",
-                        "Click any server or session in the sidebar. Your workspaces stay in the sidebar until you delete them.",
-                        el(),
-                    )
-                    .key("experimental-howto-back"),
-                ]),
+                ), row_frame(false).justify_end().child(create)]),
+                col().w_full().gap(6.).px(INSET).children([
+                    ("create", "1. Create a workspace", "In the sidebar, press + beside Workspaces."),
+                    ("add", "2. Add sessions and tabs", "Drag a session or tab from the sidebar onto the workspace, or right-click it and choose Open in split. A workspace holds up to four."),
+                    ("back", "3. Return to one server", "Click any server or session in the sidebar. Your workspaces stay in the sidebar until you delete them."),
+                ].map(|(key, title, detail)| col().key(format!("experimental-howto-{key}")).gap(2.)
+                    .child(text(title).font(medium(13.)).color(rgb(ink())))
+                    .child(text(detail).font(ui(11.5)).color(rgb(muted_on_card_inset())).wrap()))),
                 footnote(
                     "Turning this off closes nothing on any server. Saved workspaces and pinned tabs stay on disk and return when you turn it on again. Server splits (rex split) stay inside each slot.",
                 ),
@@ -997,9 +1013,13 @@ fn widths(window: f32) -> (f32, f32) {
     (width, NAV_WIDTH.min(width * 0.3))
 }
 
-fn row_room(s: &Workspace) -> f32 {
+pub(super) fn page_width(s: &Workspace) -> f32 {
     let (width, nav_width) = widths(s.viewport[0] / s.ui_scale());
-    width - nav_width - 1. - 2. * (PAGE_INSET + INSET)
+    width - nav_width - 1.
+}
+
+fn row_room(s: &Workspace) -> f32 {
+    page_width(s) - 2. * (PAGE_INSET + INSET)
 }
 
 /// The dialog's surface: the section list, and the page under its header. The page scrolls
@@ -1013,13 +1033,15 @@ fn surface(s: &Workspace, viewport: [f32; 2]) -> El {
         .min((viewport[1] - super::toolbar_reveal::row_height(s) - 2. * CLEARANCE).max(0.));
     let pinned = (section == SettingsSection::Shortcuts)
         .then(|| super::shortcuts_page::filter_field(s, PAGE_INSET));
-    let above = HEADER
+    let above = header_height(height)
         + pinned
             .as_ref()
             .map_or(0., |_| super::shortcuts_page::FILTER);
     let (page_width, page_height) = (width - nav_width - 1., height - above);
     let thumb = s.settings_fx.thumb.clone();
     let offset = s.settings_nav.offset();
+    let header_line = rune::Live::new(if offset.get() > 0. { 1. } else { 0. });
+    let line = header_line.clone();
     let scroller = col()
         .key(format!("settings-scroll:{}", section.key()))
         .grow(1.)
@@ -1028,9 +1050,10 @@ fn surface(s: &Workspace, viewport: [f32; 2]) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .scroll_edge_fade(16.)
+        .scroll_edge_fade(if pinned.is_some() { 10. } else { 16. })
         .on_scroll_offset(move |at: ScrollPos| {
             offset.set(at.offset[1]);
+            line.set(if at.offset[1] > 0. { 1. } else { 0. });
             let hidden = at.max[1];
             if hidden < 1. {
                 thumb.set([0.; 4]);
@@ -1045,7 +1068,12 @@ fn surface(s: &Workspace, viewport: [f32; 2]) -> El {
         .grow(1.)
         .min_w(0.)
         .h_full()
-        .child(super::settings_shell::header(s, section))
+        .child(super::settings_shell::header(
+            s,
+            section,
+            height,
+            &header_line,
+        ))
         .children(pinned)
         .child(
             col()
@@ -1069,8 +1097,8 @@ fn surface(s: &Workspace, viewport: [f32; 2]) -> El {
             };
             s.settings_history(direction, tx);
         })
-        .child(super::settings_shell::sidebar(s, nav_width))
-        .child(el().w(1.).h_full().fill(tint(0.06)))
+        .child(super::settings_shell::sidebar(s, nav_width, height))
+        .child(el().w(1.).h_full().fill(border_subtle()))
         .child(content);
     row()
         .w(width)

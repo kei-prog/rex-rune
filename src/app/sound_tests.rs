@@ -256,6 +256,18 @@ fn sound_settings_search_play_off_missing_state_and_local_only() {
         rt.state.sounds.fake.player.missing = true;
         click(&mut rt, "sound-test");
         assert_eq!(rt.state.sound_health, Health::Missing);
+        settle(&mut rt);
+        let elements = rt.elements();
+        assert!(elements.iter().any(|e| !e.exiting
+            && e.key.as_deref() == Some("sound-health")
+            && e.label.as_deref() == Some("Unavailable")));
+        assert!(elements.iter().any(|e| !e.exiting
+            && e.key.as_deref() == Some("sound-test")
+            && e.disabled
+            && !e.focusable));
+        let attempts = rt.state.sounds.fake.player.lookups.len();
+        click(&mut rt, "sound-test");
+        assert_eq!(rt.state.sounds.fake.player.lookups.len(), attempts);
         click(&mut rt, "notify-sounds");
         assert!(
             rt.state.settings.notifications.play_sounds,

@@ -200,6 +200,15 @@ and the empty session and the window stay until you close them. Opening the
 terminal with no program runs plain `rex-rune`, which opens the saved workspace
 as usual.
 
+### Work with several servers in one window
+
+Turn on **Settings → Experimental → Multi-server workspaces** to open sessions
+side by side. Each slot has its own tabs, even when you also show tabs in the
+sidebar. Click the host and session to switch what a slot shows. Right-click a
+tab for its menu, double-click to rename it or drag it to reorder. Pinned tabs
+stay in the toolbar across workspaces. The **⋯** menu has pane and workspace
+split actions. Closing a slot leaves its terminals running.
+
 ## Configuration
 
 Preferences live in `$XDG_CONFIG_HOME/rex-rune/workspace.json` (on macOS,

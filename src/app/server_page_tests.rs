@@ -307,6 +307,24 @@ fn active_hosts_with_same_server_ids_never_share_facts_or_copy_payloads() {
         clipboard.text().as_ref().map(|v| v.as_str()),
         Some("https://build.tail1234.ts.net/")
     );
+    for kind in [PanelKind::SwitchHost, PanelKind::Hosts(String::new())] {
+        rt.update(|s, _| s.open_panel(kind, "Choose host", &[]));
+        settle(&mut rt);
+        for (i, name) in ["first", "second"].into_iter().enumerate() {
+            let expected = format!("https://{name}.example/");
+            assert_eq!(rt.state.entries()[i].detail, expected);
+            assert!(element_text(&rt, &format!("entry:{i}")).contains(&expected));
+        }
+        for e in rt
+            .elements()
+            .iter()
+            .filter(|e| !e.exiting && e.path.contains("menu-surface"))
+        {
+            for value in [&e.text, &e.help, &e.accessible_name].into_iter().flatten() {
+                assert!(!value.contains("password") && !value.contains("token="));
+            }
+        }
+    }
 }
 
 #[test]
@@ -422,13 +440,13 @@ fn settings_search_history_keyboard_and_copy_are_local_even_over_a_live_pane() {
         assert!(focused(&rt).is_some_and(|f| f.contains("settings-section:server")));
         for label in [
             "Configured address",
+            "Built-in Tailscale",
+            "Tailscale address",
+            "Pair device",
             "Server version",
             "Started at",
             "Session count",
             "Listeners",
-            "Built-in Tailscale",
-            "Tailscale address",
-            "Pair device",
         ] {
             click(&mut rt, "settings-search");
             rt.update(|s, _| {
@@ -744,7 +762,7 @@ fn pair_too_long_keeps_full_selectable_text_without_a_code() {
             .iter()
             .any(|e| e.text.as_deref() == Some(&address))
     );
-    let dialog = rect(&rt, "dialog");
+    let dialog = rect(&rt, "settings-modal");
     let done = rect(&rt, "pair-done");
     assert!(done[1] + done[3] <= dialog[1] + dialog[3]);
     assert!(dialog[1] >= 0. && dialog[1] + dialog[3] <= 480.);
@@ -855,7 +873,7 @@ fn pair_largest_symbol_fits_both_sizes_and_keeps_black_white_in_every_theme() {
                 settle(&mut rt);
                 assert_eq!(pair_data(&rt.state).symbol.as_ref().unwrap().size(), 57);
                 let code = rect(&rt, "pair-code");
-                let dialog = rect(&rt, "dialog");
+                let dialog = rect(&rt, "settings-modal");
                 let done = rect(&rt, "pair-done");
                 assert!(dialog[1] >= 0. && dialog[1] + dialog[3] <= size.1);
                 assert!(done[1] + done[3] <= dialog[1] + dialog[3]);
@@ -944,7 +962,7 @@ fn pair_device_draw() {
     tap(&mut rt, "server-pair");
     let code = rect(&rt, "pair-code");
     let done = rect(&rt, "pair-done");
-    let dialog = rect(&rt, "dialog");
+    let dialog = rect(&rt, "settings-modal");
     assert!(dialog[1] >= 0. && dialog[1] + dialog[3] <= size.1);
     assert!(done[1] + done[3] <= dialog[1] + dialog[3]);
     assert!((code[0] + code[2] / 2. - size.0 / 2.).abs() < 1.);
@@ -1008,4 +1026,63 @@ fn negotiated_api_revision_zero_is_distinct_from_unreported() {
         "{}",
         page_text(&rt)
     );
+}
+
+#[test]
+fn server_summary_and_pairing_are_above_the_fold() {
+    let rt = open(fixture(), (1280., 800.));
+    let [_, top, _, h] = rect(&rt, "settings-scroll:server");
+    for key in [
+        "server-stop",
+        "server-copy-endpoint",
+        "server-tailscale-state",
+        "server-https-state",
+        "server-pair",
+    ] {
+        let [_, y, _, height] = rect(&rt, key);
+        assert!(y >= top && y + height <= top + h, "{key} at {y} + {height}");
+    }
+}
+
+#[test]
+fn server_dialogs_keep_the_page_inert_and_return_to_the_same_control() {
+    let mut ws = fixture();
+    let sent = capture_host(&mut ws, 0);
+    let mut rt = open(ws, (640., 480.));
+    for control in [
+        "server-stop",
+        "server-tailscale-switch",
+        "server-tailscale-sign-out",
+        "server-pair",
+    ] {
+        rt.update(|_, tx| {
+            tx.scroll_center(control);
+            tx.focus(control, true);
+        });
+        settle(&mut rt);
+        let before = rect(&rt, control);
+        assert!(
+            focused(&rt).is_some_and(|path| path.contains(control)),
+            "{control}: {:?}",
+            focused(&rt)
+        );
+        click(&mut rt, control);
+        settle(&mut rt);
+        assert!(has(&rt, "settings-modal"), "{control}");
+        assert_settings_under(&rt);
+        assert_eq!(rect(&rt, control), before);
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(matches!(
+            rt.state.panel.as_ref().unwrap().kind,
+            PanelKind::Settings
+        ));
+        assert_eq!(rect(&rt, control), before);
+        assert!(
+            focused(&rt).is_some_and(|path| path.contains(control)),
+            "{control}: {:?}",
+            focused(&rt)
+        );
+    }
+    assert!(sent.is_empty());
 }

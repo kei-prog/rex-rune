@@ -5,6 +5,10 @@
 ### Changed
 
 - **Rune `b3adba15`** advances the toolkit by 81 commits from `541435f0`. Rune can skip unchanged desktop frames, redraw smaller regions around effects and release stale GPU caches during use ([#6472](https://github.com/anomalyco/rune/pull/6472), [#6502](https://github.com/anomalyco/rune/pull/6502), [#6514](https://github.com/anomalyco/rune/pull/6514), [#6594](https://github.com/anomalyco/rune/pull/6594)). On macOS it flushes the first frame sooner and hides windows before the app's final quit callback ([#6579](https://github.com/anomalyco/rune/pull/6579), [#6596](https://github.com/anomalyco/rune/pull/6596)). Rex keeps its five Rune patches and the [#271](https://github.com/shuv1337/rex-rune/issues/271) fix for scrolled-in AT-SPI rows.
+- A slimmer toolbar puts the session and host on one line and leaves more room for terminals. A lone tab in the macOS title row now has the same menus and gestures as other tabs.
+- Experimental multi-server workspaces show tabs in each slot and keep pinned tabs in the toolbar. Use **⋯** to split panes, swap slots or switch sessions. Tiled panes sit flush inside slots, with one outline showing keyboard focus.
+- Pane buttons stay visible on the focused pane. Hover another header or use **Reveal pane headers** for all controls. In wide workspace slots a lone pane shares the slot header. **Close pane** ends the pane and **Close slot** leaves it running.
+- Double-click a pane divider to split the space equally or click **Zoomed** to restore the other panes. Floating panes keep a visible edge in Compact, and narrow toolbars show the copy selection mode and pending keys.
 
 ## 0.19.0 - 2026-12-12
 

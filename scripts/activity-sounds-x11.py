@@ -168,7 +168,7 @@ try:
             (work / "off-event-audio.json").write_text(json.dumps(audio()))
             assert not audio(), "off events must not invoke even a fake player"
             # Verified in the native capture: Play, immediately before the off switch.
-            desk.x("mousemove", "--window", window, 821, 244)
+            desk.x("mousemove", "--window", window, 822, 296)
             desk.x("click", 1)
             expected.append(["-i", "complete"])
             wait(lambda: audio() == expected, "explicit Play with switch off")

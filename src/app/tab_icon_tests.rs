@@ -477,13 +477,13 @@ fn counts_keep_overflow_downloads_status_and_menu_navigation() {
                 assert!(has(&rt, "previous-tabs") && has(&rt, "next-tabs"));
                 assert!(has(&rt, "download-chip"));
                 assert_eq!(rect(&rt, "title-drag")[2], 48.);
-                let start = rt.state.tab_pos.get()[0];
+                let start = rt.state.tab_strip.pos.get()[0];
                 click(&mut rt, "next-tabs");
                 settle(&mut rt);
-                assert!(rt.state.tab_pos.get()[0] > start);
+                assert!(rt.state.tab_strip.pos.get()[0] > start);
                 click(&mut rt, "previous-tabs");
                 settle(&mut rt);
-                assert_eq!(rt.state.tab_pos.get()[0], start);
+                assert_eq!(rt.state.tab_strip.pos.get()[0], start);
                 rt.update(|s, _| {
                     s.hosts[0]
                         .model

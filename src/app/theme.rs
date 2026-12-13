@@ -3,7 +3,7 @@
 use rex_rune::chrome_theme::{BUILTINS, PaletteSpec, ResolvedTheme};
 use rex_rune::settings::ChromeTheme;
 use rune::{Color, El, Icon, Shadow, Spring, SpringPair, TextStyle, Transition};
-use rune_kit::{Kit, PaletteFocus, PaletteSeed};
+use rune_kit::{Kit, PaletteFocus, PaletteSeed, SwitchLook};
 use std::{
     cell::RefCell,
     sync::{Arc, LazyLock, OnceLock},
@@ -44,25 +44,17 @@ pub fn shadow(x: f32, y: f32, blur: f32, color: Color) -> Shadow {
         inset: false,
     }
 }
-pub fn inset(y: f32, color: Color) -> Shadow {
-    Shadow {
-        x: 0.,
-        y,
-        blur: 0.,
-        spread: 0.,
-        color,
-        inset: true,
-    }
-}
 
 /// One chrome palette: the colour tokens, and the kit pinned to them, built once.
 pub struct Palette {
     spec: PaletteSpec,
     kit: OnceLock<Kit>,
     selection_strength: f32,
-    pub button_end: u32,
-    /// The characters a search matched in a list row's label, on the popover and on the
-    /// selected row: `ACCENT`, moved toward `INK` until it keeps 4.5:1 on each.
+    pub card_inset: u32,
+    pub muted_on_card_inset: u32,
+    pub warning_on_tint: u32,
+    pub danger_on_tint: u32,
+    /// Matching letters use a legible accent at rest and bold INK on the selected row.
     pub match_ink: u32,
     pub match_ink_selected: u32,
     /// The same on a destructive row: `DANGER` on the popover, and `INK` on its selected
@@ -72,9 +64,24 @@ pub struct Palette {
     /// `MUTED` for a sidebar row's second line: nudged toward `INK` where it misses 4.5:1 on
     /// the sidebar, on a hovered row or on the selected row's fill.
     pub muted_on_rail: u32,
-    /// `MUTED` for a word on a toolbar pill: nudged toward `INK` where it misses 4.5:1 on the
-    /// docked or floating toolbar's track, hovered pill or active pill fill.
-    pub muted_on_pill: u32,
+    pub surface_rail: u32,
+    pub stale_on_rail: u32,
+    pub accent_on_list: u32,
+    /// Precompute the eight endpoint colours once per surface and palette.
+    host_colors: [(u32, [u32; 8]); 8],
+    pub surface_track: u32,
+    pub surface_active_tab: u32,
+    pub surface_header: [u32; 2],
+    pub muted_on_track: u32,
+    pub muted_on_slot_tab: u32,
+    pub warning_on_chip: u32,
+    pub danger_on_chip: u32,
+    /// The accent as text ("Done") on tab tracks and slot headers.
+    pub accent_on_chip: u32,
+    pub focus_border: u32,
+    pub header_muted_faded: u32,
+    pub header_icon_rest: u32,
+    pub floating_rim: u32,
     /// `MUTED` for a word on a resting popover row: nudged toward `INK` where it misses 4.5:1
     /// on `POPOVER`.
     pub muted_on_popover: u32,
@@ -123,14 +130,25 @@ impl Palette {
             SELECTION_FILL * selection_strength,
         );
         let overlay = rail_tint(&spec);
-        // The sidebar's own fill, or a classic palette's faint tint over the ground.
+        // Every rail is flush. Palettes without a distinct sidebar get a faint tint.
         let rail = if spec.sidebar == spec.ground {
-            over(overlay, spec.ground, 0.025)
+            over(overlay, spec.ground, 0.03)
         } else {
             spec.sidebar
         };
         // The selected row's fill is the weakest ground in light and dark palettes alike.
-        let muted_on_rail = readable(spec.muted, over(overlay, rail, 0.11), spec.ink, 4.5);
+        let rail_rows = [rail, over(overlay, rail, 0.11)];
+        let muted_on_rail = readable_on_all(spec.muted, &rail_rows, spec.ink, overlay, 4.5);
+        // Current rows keep muted_on_rail. Stale rows need only rest and hover.
+        let stale_on_rail =
+            rex_rune::color::soften(muted_on_rail, &[rail, over(overlay, rail, 0.05)], 0.35, 4.5);
+        let list_surfaces = [
+            rail,
+            rail_rows[1],
+            over(spec.accent, rail, 0.10),
+            spec.popover,
+            selected,
+        ];
         // A toolbar pill sits inside `chip()`'s track, docked over `ground` or floating over
         // `popover`, at rest, hovered (`0.05`) or active (`0.11`).
         let docked_track = spec
@@ -139,17 +157,74 @@ impl Palette {
         let float_track = spec
             .surface_raised
             .unwrap_or_else(|| over(overlay, spec.popover, 0.055));
-        let pill_surfaces = [
+        let surface_track = over(overlay, spec.ground, if spec.dark { 0.04 } else { 0.045 });
+        let surface_active_tab = over(overlay, surface_track, 0.10);
+        let surface_header = [0.02, 0.045].map(|a| over(overlay, spec.card, a));
+        let track = [
+            surface_track,
+            over(overlay, surface_track, 0.09),
+            surface_active_tab,
             spec.ground,
-            docked_track,
-            over(overlay, docked_track, 0.05),
-            over(overlay, docked_track, 0.11),
             spec.popover,
+            docked_track,
             float_track,
-            over(overlay, float_track, 0.05),
-            over(overlay, float_track, 0.11),
+            over(overlay, docked_track, 0.08),
+            over(overlay, float_track, 0.08),
         ];
-        let muted_on_pill = readable_on_all(spec.muted, &pill_surfaces, spec.ink, overlay, 4.5);
+        let headers = [
+            surface_header[0],
+            surface_header[1],
+            over(overlay, surface_header[0], 0.08),
+            over(overlay, surface_header[1], 0.08),
+            surface_active_tab,
+        ];
+        // A floating header lets a little of the terminal through. Check the
+        // brightest possible backdrop on dark chrome and the darkest on light.
+        let pane_surfaces = [
+            spec.card,
+            spec.popover,
+            spec.ground,
+            surface_header[0],
+            surface_header[1],
+            over(
+                spec.popover,
+                if spec.dark { 0xffffff } else { 0 },
+                if spec.dark { 0.96 } else { 0.98 },
+            ),
+        ];
+        let on_header =
+            |color, floor| readable_on_all(color, &pane_surfaces, spec.ink, overlay, floor);
+        let readable_chip = |tone| {
+            let mut surfaces = track.to_vec();
+            surfaces.extend(headers);
+            surfaces.extend(list_surfaces);
+            for bg in pane_surfaces {
+                let rest = over(tone, bg, 0.12);
+                surfaces.extend([rest, over(tone, bg, 0.18), over(tone, rest, 0.08)]);
+            }
+            rex_rune::color::readable_tone(tone, &surfaces, spec.dark, 4.55)
+        };
+        let accent_on_chip = {
+            let mut surfaces = track.to_vec();
+            surfaces.extend(headers);
+            rex_rune::color::readable_tone(spec.accent, &surfaces, spec.dark, 4.55)
+        };
+        let card_inset = over(overlay, spec.popover, if spec.dark { 0.04 } else { 0.045 });
+        // Status chips and buttons share their ink. Include the hover and pressed fills
+        // and the extra layer of a Settings card, not just the bare popover.
+        let on_tint = |tone| {
+            let backgrounds = [spec.card, spec.popover, card_inset];
+            let fills = backgrounds.map(|bg| {
+                [
+                    bg,
+                    over(tone, bg, 0.12),
+                    over(tone, bg, 0.16),
+                    over(tone, bg, 0.18),
+                    over(tone, bg, 0.20),
+                ]
+            });
+            rex_rune::color::readable_tone(tone, fills.as_flattened(), spec.dark, 4.55)
+        };
         let muted_on_popover = readable(spec.muted, spec.popover, spec.ink, 4.5);
         let muted_on_selected = readable(spec.muted, selected, spec.ink, 4.5);
         // The filter button's active neutral tint sits on the rail (resting 10%, hover 11%);
@@ -158,21 +233,59 @@ impl Palette {
         let filter_ink = readable_on_all(spec.accent, &filter_surfaces, spec.ink, overlay, 3.);
         Self {
             selection_strength,
+            card_inset,
+            muted_on_card_inset: readable_on_all(
+                spec.muted,
+                // Downloads and prompt input wells use 4.5% even on dark palettes.
+                &[spec.popover, card_inset, over(overlay, spec.popover, 0.045)],
+                spec.ink,
+                overlay,
+                4.55,
+            ),
+            warning_on_tint: on_tint(spec.warning),
+            danger_on_tint: on_tint(spec.danger),
             muted_on_rail,
-            muted_on_pill,
+            surface_rail: rail,
+            stale_on_rail,
+            accent_on_list: readable_on_all(spec.accent, &list_surfaces, spec.ink, overlay, 4.55),
+            host_colors: [
+                rail,
+                surface_track,
+                spec.ground,
+                spec.popover,
+                surface_active_tab,
+                surface_header[0],
+                surface_header[1],
+                selected,
+            ]
+            .map(|bg| (bg, rex_rune::color::host_glyph_colors(bg, spec.dark))),
+            surface_track,
+            surface_active_tab,
+            surface_header,
+            muted_on_track: readable_on_all(spec.muted, &track, spec.ink, overlay, 4.55),
+            muted_on_slot_tab: readable_on_all(spec.muted, &headers, spec.ink, overlay, 4.55),
+            warning_on_chip: readable_chip(spec.warning),
+            danger_on_chip: readable_chip(spec.danger),
+            accent_on_chip,
+            focus_border: {
+                let mut surfaces = pane_surfaces.to_vec();
+                surfaces.extend([card_inset, over(overlay, spec.popover, 0.10)]);
+                readable_on_all(spec.accent, &surfaces, spec.ink, overlay, 3.05)
+            },
+            header_muted_faded: on_header(over(spec.muted, spec.card, 0.85), 4.55),
+            header_icon_rest: on_header(over(spec.muted, spec.card, 0.70), 3.1),
+            floating_rim: on_header(
+                spec.border_strong
+                    .unwrap_or_else(|| over(overlay, spec.card, 0.16)),
+                3.05,
+            ),
             muted_on_popover,
             muted_on_selected,
             filter_ink,
             match_ink: readable(spec.accent, spec.popover, spec.ink, 4.55),
-            match_ink_selected: readable(spec.accent, selected, spec.ink, 4.55),
+            match_ink_selected: spec.ink,
             match_danger: readable(spec.danger, spec.popover, spec.ink, 4.55),
             match_danger_selected: spec.ink,
-            button_end: rex_rune::color::readable(
-                mix(spec.accent2, spec.accent, 0.55),
-                spec.on_accent,
-                spec.accent,
-                4.5,
-            ),
             spec,
             kit: OnceLock::new(),
         }
@@ -214,11 +327,22 @@ pub fn muted() -> u32 {
 pub fn muted_on_rail() -> u32 {
     palette().muted_on_rail
 }
-pub fn muted_on_pill() -> u32 {
-    palette().muted_on_pill
-}
 pub fn muted_on_popover() -> u32 {
     palette().muted_on_popover
+}
+
+/// Destructive labels and validation errors share the match ink on a bare popover.
+pub fn danger_on_popover() -> u32 {
+    palette().match_danger
+}
+pub fn muted_on_card_inset() -> u32 {
+    palette().muted_on_card_inset
+}
+pub fn warning_on_tint() -> u32 {
+    palette().warning_on_tint
+}
+pub fn danger_on_tint() -> u32 {
+    palette().danger_on_tint
 }
 pub fn muted_on_selected() -> u32 {
     palette().muted_on_selected
@@ -260,7 +384,7 @@ pub fn on_accent() -> u32 {
 }
 
 /// How much of its tone the `SELECTION` fill is.
-pub const SELECTION_FILL: f32 = 0.18;
+pub const SELECTION_FILL: f32 = 0.16;
 
 /// Keep small text readable even on a keycap stacked over the selected row.
 /// Compute this once per palette, keeping the normal wash wherever it fits.
@@ -323,20 +447,22 @@ pub fn keycap_ink() -> u32 {
     mix(ink(), muted(), 0.5)
 }
 
-pub const TOOLBAR: f32 = 52.;
-pub const GUTTER: f32 = 8.;
+pub const TOOLBAR: f32 = 40.;
+pub const GUTTER: f32 = 6.;
+pub const PANE_MARGIN: f32 = 6.;
 pub const MARGIN: f32 = 10.;
 pub const CARD_RADIUS: f32 = 12.;
-pub const CARD_HEADER: f32 = 30.;
+pub const CARD_HEADER: f32 = 28.;
+pub const TILE_HEADER: f32 = 26.;
 
 /// Springs for chrome: quick and calm.
 pub const SNAPPY: Spring = Spring {
-    duration: 0.28,
+    duration: 0.22,
     bounce: 0.0,
 };
 pub const POP: Spring = Spring {
-    duration: 0.32,
-    bounce: 0.12,
+    duration: 0.26,
+    bounce: 0.08,
 };
 /// For things that must not move (terminal content). Only `Spring::NONE` lands at once.
 pub const STILL: Spring = Spring::NONE;
@@ -349,7 +475,13 @@ pub fn no_presence() -> Transition {
 
 /// A popover's entrance from its anchor: a little scale and a fade on a gentle spring.
 pub fn pop_in() -> Transition {
-    Transition::scale(0.96).springs(SpringPair::new(POP, SNAPPY))
+    Transition::scale(0.97).springs(SpringPair::new(
+        POP,
+        Spring {
+            duration: 0.18,
+            bounce: 0.,
+        },
+    ))
 }
 
 /// The colour `tint` lays over a surface: white on dark chrome, `INK` on light.
@@ -366,6 +498,10 @@ impl Palette {
         })
         .alpha(a)
     }
+    fn strong_border(&self) -> Color {
+        self.border_strong
+            .map_or_else(|| self.tint(if self.dark { 0.13 } else { 0.18 }), rgb)
+    }
     fn scrim(&self) -> Color {
         Color::BLACK.alpha(if self.dark { 0.5 } else { 0.32 })
     }
@@ -379,7 +515,7 @@ impl Palette {
                     fg: rgb(p.ink),
                     accent: rgb(p.accent),
                 },
-                PaletteFocus::Custom(rgb(p.accent)),
+                PaletteFocus::Custom(rgb(p.focus_border)),
             );
             k.dark = p.dark;
             let c = &mut k.c;
@@ -400,7 +536,23 @@ impl Palette {
             (c.border_base, c.border_muted, c.border_weak) =
                 (p.tint(0.12), p.tint(0.08), p.tint(0.06));
             (c.border_strong, c.border_hover) = (p.tint(0.2), p.tint(0.2));
-            c.border_focus = rgb(p.accent);
+            c.border_focus = rgb(p.focus_border);
+            c.bg_accent = rgb(p.accent);
+            c.layer_03 = p.tint(if p.dark { 0.10 } else { 0.09 });
+            c.layer_04 = rgb(mix(
+                rail_tint(p),
+                p.popover,
+                if p.dark { 0.16 } else { 0.14 },
+            ));
+            c.knob = if p.dark { rgb(p.ink) } else { Color::WHITE };
+            c.knob_on = rgb(p.on_accent);
+            k.metrics.switch_look = Some(SwitchLook {
+                sheen: false,
+                knob_depth: false,
+                track_border: 1.,
+                track_border_off: p.strong_border(),
+                track_border_on: c.bg_accent,
+            });
             (c.text_base, c.text_strong, c.icon_base) = (rgb(p.ink), rgb(p.ink), rgb(p.ink));
             for slot in [
                 &mut c.text_muted,
@@ -454,59 +606,68 @@ pub fn chip(e: El) -> El {
         .continuous_corners()
 }
 
-/// A saved host's colour, legible on each of `surfaces` (a control's resting and hovered
-/// fills) in this palette.
-pub fn host_dot_color_on(endpoint: &str, surfaces: &[u32]) -> u32 {
-    rex_rune::color::host_dot_on(endpoint, surfaces, palette().dark)
-}
-
-/// The dot that tells hosts apart in multi-server chrome, legible on every fill its control
-/// takes under the pointer or the highlight. It is decoration: the host's name always sits
-/// beside it.
-pub fn host_dot_on(key: impl Into<String>, endpoint: &str, surfaces: &[u32], size: f32) -> El {
-    rune::el()
-        .key(key.into())
-        .size(size, size)
-        .radius(size / 2.)
-        .fill(rgb(host_dot_color_on(endpoint, surfaces)))
-        .inert()
-}
-
-/// What a host dot sits on in a workspace slot's picker, as Rune paints it: the picker's fill
-/// over the card, then its hover overlay over that fill. The focused slot's picker is
-/// `ACCENT` at 14% with 20% more under the pointer; the others a quiet overlay at 5% and 9%.
-pub fn slot_picker_surfaces(focused: bool) -> [u32; 2] {
+pub fn border_subtle() -> Color {
     let p = palette();
-    let (tone, rest, hover) = if focused {
-        (p.accent, 0.14, 0.20)
+    p.border_subtle
+        .map_or_else(|| p.tint(if p.dark { 0.08 } else { 0.11 }), rgb)
+}
+
+pub fn border_strong() -> Color {
+    palette().strong_border()
+}
+
+pub fn chip_ink(tone: u32) -> u32 {
+    let p = palette();
+    if tone == p.warning {
+        p.warning_on_chip
+    } else if tone == p.danger {
+        p.danger_on_chip
+    } else if tone == p.accent {
+        p.accent_on_chip
     } else {
-        (if p.dark { 0xffffff } else { p.ink }, 0.05, 0.09)
-    };
-    let resting = mix(tone, p.card, rest);
-    [resting, mix(tone, resting, hover)]
+        tone
+    }
 }
 
-/// What a host dot sits on in a pinned toolbar pill, as Rune paints it. The pill sits in the
-/// tab track's chip, over the ground in the toolbar's row or the popover when it floats; for
-/// each, the track, the hovered pill, the active pill and the active pill hovered (its 9%
-/// hover overlay over its own 11% fill).
-pub fn pinned_pill_surfaces() -> [u32; 8] {
-    let p = palette();
-    let overlay = if p.dark { 0xffffff } else { p.ink };
-    let mut surfaces = [0; 8];
-    for (i, under) in [p.ground, p.popover].into_iter().enumerate() {
-        let track = p
-            .surface_raised
-            .unwrap_or_else(|| mix(overlay, under, 0.055));
-        let active = mix(overlay, track, 0.11);
-        surfaces[i * 4..i * 4 + 4].copy_from_slice(&[
-            track,
-            mix(overlay, track, 0.09),
-            active,
-            mix(overlay, active, 0.09),
-        ]);
+/// Activity words share their semantic colour on the rail and in the two lists.
+pub fn activity_ink(tone: u32, secondary: u32) -> u32 {
+    if tone == muted() {
+        secondary
+    } else if tone == accent() {
+        palette().accent_on_list
+    } else {
+        chip_ink(tone)
     }
-    surfaces
+}
+
+/// The shape distinguishes a local socket from a remote server. Hue distinguishes
+/// machines even when two endpoints hash to the same colour.
+pub fn host_glyph(
+    s: &super::workspace::Workspace,
+    key: String,
+    endpoint: &str,
+    surface: u32,
+) -> El {
+    let p = palette();
+    let hosts = &s.settings.hosts;
+    let color = if hosts.len() < 2 {
+        p.muted_on_track
+    } else {
+        let index =
+            rex_rune::color::host_glyph_index(endpoint, hosts.iter().map(|h| h.endpoint.as_str()));
+        p.host_colors
+            .iter()
+            .find(|(bg, _)| *bg == surface)
+            .map_or(p.muted_on_track, |(_, colors)| colors[index])
+    };
+    let icon = if endpoint.starts_with("unix://") {
+        &MONITOR
+    } else {
+        &SERVER
+    };
+    super::widgets::glyph(icon, 13., rgb(color))
+        .key(key)
+        .inert()
 }
 
 /// The outline of a workspace drop zone: the accent where it keeps 3:1 on everything the
@@ -523,19 +684,18 @@ pub fn drop_cue_border() -> u32 {
     }
 }
 
-/// What a host dot sits on in a popup list row: the popover, and the selection's tint.
-pub fn list_row_surfaces() -> [u32; 2] {
-    let p = palette();
-    [p.popover, mix(p.accent, p.popover, selection(false).0.a)]
-}
-
 /// The canvas and accent preview shared by the picker and its Settings control.
 pub fn swatch(p: &PaletteSpec) -> El {
+    swatch_pair(p.ground, p.accent)
+}
+
+pub(super) fn swatch_pair(background: u32, accent: u32) -> El {
     rune::row()
+        .key("theme-swatch")
         .size(24., 14.)
         .clip_rounded(4.)
-        .child(rune::el().size(12., 14.).fill(rgb(p.ground)))
-        .child(rune::el().size(12., 14.).fill(rgb(p.accent)))
+        .child(rune::el().size(12., 14.).fill(rgb(background)))
+        .child(rune::el().size(12., 14.).fill(rgb(accent)))
         .child(
             rune::el()
                 .pin(Some(0.), Some(0.), Some(0.), Some(0.))
@@ -545,13 +705,18 @@ pub fn swatch(p: &PaletteSpec) -> El {
 }
 
 pub fn glass(e: El, radius: f32, blur: bool) -> El {
+    let p = palette();
     let e = e
-        .fill(rgb(popover()).alpha(if palette().dark { 0.95 } else { 0.98 }))
-        .border_gradient(1., tint(0.16), tint(0.05))
+        .fill(rgb(p.popover).alpha(if p.dark { 0.97 } else { 0.99 }))
+        .border(1., p.strong_border())
         .radius(radius)
         .continuous_corners()
-        .box_shadow(shadow(0., 24., 60., drop_shadow(0.6)))
-        .box_shadow(shadow(0., 2., 6., drop_shadow(0.35)));
+        .box_shadow(shadow(
+            0.,
+            10.,
+            26.,
+            Color::BLACK.alpha(if p.dark { 0.42 } else { 0.14 }),
+        ));
     if blur { e.backdrop_blur(22.) } else { e }
 }
 
@@ -570,8 +735,20 @@ icon!(
     r#"path d="m4 6 4 4-4 4""#,
     r#"path d="M10.5 14.5h5.5""#
 );
-icon!(CHEVRON, "rex-chevron", r#"path d="m7 8.5 3 3 3-3""#);
-// The find bar's steps: wider than the disclosure chevron, to sit beside the close cross.
+icon!(
+    WAITING,
+    "rex-waiting",
+    r#"path d="M8.6 3.6a1.6 1.6 0 0 1 2.8 0l6.4 11.2a1.6 1.6 0 0 1-1.4 2.4H3.6a1.6 1.6 0 0 1-1.4-2.4Z""#,
+    r#"path d="M10 7.4v4m0 2.5v.1""#
+);
+icon!(
+    ERROR,
+    "rex-error",
+    r#"circle cx="10" cy="10" r="8""#,
+    r#"path d="M10 5.8v5.3m0 2.8v.1""#
+);
+icon!(CHEVRON, "rex-chevron", r#"path d="m6 8.25 4 4 4-4""#);
+// The find bar's steps sit beside the close cross.
 icon!(STEP_UP, "rex-step-up", r#"path d="m6 12 4-4 4 4""#);
 icon!(STEP_DOWN, "rex-step-down", r#"path d="m6 8 4 4 4-4""#);
 icon!(RIGHT, "rex-right", r#"path d="m8.5 6.5 3.5 3.5-3.5 3.5""#);
@@ -586,19 +763,26 @@ icon!(
 icon!(
     CLOSE,
     "rex-close",
-    r#"path d="m6.5 6.5 7 7""#,
-    r#"path d="m13.5 6.5-7 7""#
+    r#"path d="m5.75 5.75 8.5 8.5""#,
+    r#"path d="m14.25 5.75-8.5 8.5""#
+);
+// Inside a slot the pane's Close needs a different silhouette from Close slot.
+icon!(
+    CLOSE_PANE,
+    "rex-close-pane",
+    r#"rect x="3" y="4" width="14" height="12" rx="2""#,
+    r#"path d="m7.75 7.75 4.5 4.5m0-4.5-4.5 4.5""#
 );
 // The window's own buttons, beside Close where the desktop's layout names them.
 icon!(
     WINDOW_MINIMIZE,
     "rex-window-minimize",
-    r#"path d="M6.5 13.5h7""#
+    r#"path d="M5.75 14.25h8.5""#
 );
 icon!(
     WINDOW_MAXIMIZE,
     "rex-window-maximize",
-    r#"rect x="6.5" y="6.5" width="7" height="7" rx="1.25""#
+    r#"rect x="5.75" y="5.75" width="8.5" height="8.5" rx="1.25""#
 );
 // A maximized window's: the window in front and the edge of the one behind it.
 icon!(
@@ -706,19 +890,23 @@ icon!(
 icon!(
     RESTORE,
     "rex-restore",
-    r#"path d="M11.5 4.5v4h4""#,
-    r#"path d="m11.5 8.5 4-4""#,
-    r#"path d="M8.5 15.5v-4h-4""#,
-    r#"path d="m8.5 11.5-4 4""#
+    r#"path d="M12.25 3.75v4h4""#,
+    r#"path d="m12.25 7.75 4-4""#,
+    r#"path d="M7.75 16.25v-4h-4""#,
+    r#"path d="m7.75 12.25-4 4""#
 );
-// Two workspace slots trading places: an arrow each way.
 icon!(
-    SWAP_SLOTS,
-    "rex-swap-slots",
-    r#"path d="M4.5 7.5h11""#,
-    r#"path d="m12.5 4.5 3 3-3 3""#,
-    r#"path d="M15.5 12.5h-11""#,
-    r#"path d="m7.5 9.5-3 3 3 3""#
+    WORKSPACE_GRID,
+    "rex-workspace-grid",
+    r#"rect x="3" y="4" width="14" height="12" rx="2.5""#,
+    r#"path d="M9.5 4v12M9.5 10H17""#
+);
+icon!(
+    MORE,
+    "rex-more",
+    r#"circle cx="4.5" cy="10" r="0.7""#,
+    r#"circle cx="10" cy="10" r="0.7""#,
+    r#"circle cx="15.5" cy="10" r="0.7""#
 );
 icon!(MINUS, "rex-minus", r#"path d="M6 10h8""#);
 // A popup button's badge: the value opens a list.
@@ -816,6 +1004,210 @@ mod tests {
     }
 
     #[test]
+    fn raw_light_warning_ink_and_colliding_host_hues_need_correction() {
+        use rex_rune::color::host_glyph_index;
+        assert!(contrast(0xa45b09, 0xe6dfd8) < 4.5);
+        assert!(contrast(0xa45b09, 0xe6e8ee) < 4.5);
+        let hosts: Vec<_> = (0..)
+            .map(|n| format!("ssh://host-{n}"))
+            .filter(|h| host_glyph_index(h, std::iter::empty()) == 1)
+            .take(8)
+            .collect();
+        let indices: std::collections::HashSet<_> = hosts
+            .iter()
+            .map(|h| host_glyph_index(h, hosts.iter().map(String::as_str)))
+            .collect();
+        assert_eq!(indices.len(), 8);
+    }
+
+    fn assert_settings(p: &Palette, name: &str) {
+        for fg in [p.muted_on_popover, p.match_danger] {
+            assert!(
+                contrast(fg, p.popover) >= 4.5,
+                "{name}: popover text {fg:06x}"
+            );
+        }
+        let overlay = if p.dark { 0xffffff } else { p.ink };
+        let inset = over(overlay, p.popover, if p.dark { 0.04 } else { 0.045 });
+        assert_eq!(p.card_inset, inset);
+        assert_eq!(p.match_ink_selected, p.ink);
+        let selected = over(p.accent, p.popover, 0.16 * p.selection_strength);
+        assert!(
+            contrast(p.muted_on_selected, selected) >= 4.5,
+            "{name}: selected"
+        );
+        for bg in [
+            p.popover,
+            inset,
+            over(overlay, p.popover, 0.04),
+            over(overlay, p.popover, 0.045),
+        ] {
+            assert!(
+                contrast(p.muted_on_card_inset, bg) >= 4.5,
+                "{name}: card text"
+            );
+        }
+        for bg in [
+            p.ground,
+            p.card,
+            p.popover,
+            inset,
+            over(overlay, p.popover, 0.10),
+        ] {
+            assert!(contrast(p.focus_border, bg) >= 3., "{name}: focus ring");
+        }
+        for bg in [p.card, p.popover, inset] {
+            for alpha in [0., 0.12, 0.16, 0.18, 0.20] {
+                for (tone, fg) in [(p.warning, p.warning_on_tint), (p.danger, p.danger_on_tint)] {
+                    assert!(
+                        contrast(fg, over(tone, bg, alpha)) >= 4.5,
+                        "{name}: {fg:06x} on {tone:06x} at {alpha}"
+                    );
+                }
+            }
+        }
+        let k = p.kit();
+        let look = k.metrics.switch_look.unwrap();
+        assert!(!look.sheen && !look.knob_depth);
+        assert_eq!(look.track_border, 1.);
+        assert_eq!(look.track_border_off, p.strong_border());
+        assert_eq!(
+            k.c.layer_04,
+            rgb(over(overlay, p.popover, if p.dark { 0.16 } else { 0.14 }))
+        );
+        assert_eq!(k.c.knob, if p.dark { rgb(p.ink) } else { Color::WHITE });
+        assert_eq!(k.c.knob_on, rgb(p.on_accent));
+        assert_eq!(k.c.bg_accent, rgb(p.accent));
+        assert_eq!(k.c.border_focus, rgb(p.focus_border));
+    }
+
+    #[test]
+    fn settings_controls_follow_ghostty_colours() {
+        use rex_rune::chrome_theme::derive::derive_from_terminal;
+        for id in ["s2-dark", "catppuccin_latte"] {
+            let terminal = ChromeTheme::from_id(id).preset().theme();
+            let spec = derive_from_terminal(&terminal, &Default::default());
+            assert_settings(&Palette::new(spec), id);
+        }
+    }
+
+    #[test]
+    fn rail_and_activity_ink_read_on_builtin_and_ghostty_surfaces() {
+        let check = |p: &Palette| {
+            let rail = p.surface_rail;
+            let neutral = rail_tint(p);
+            let selected = over(p.accent, p.popover, SELECTION_FILL * p.selection_strength);
+            let readable = |fg, bg| {
+                assert!(contrast(fg, bg) >= 4.5, "{fg:06x} on {bg:06x}");
+            };
+            readable(p.muted_on_popover, p.popover);
+            readable(p.muted_on_selected, selected);
+            for alpha in [0.0, 0.05, 0.10, 0.11] {
+                let bg = over(neutral, rail, alpha);
+                readable(p.muted_on_rail, bg);
+                if alpha <= 0.05 {
+                    readable(p.stale_on_rail, bg);
+                    assert!(contrast(p.stale_on_rail, bg) <= contrast(p.muted_on_rail, bg));
+                }
+                assert!(contrast(p.filter_ink, bg) >= 3.);
+                for fg in [p.warning_on_chip, p.danger_on_chip, p.accent_on_list] {
+                    readable(fg, bg);
+                    readable(fg, p.popover);
+                    readable(fg, selected);
+                }
+            }
+            for (tint, fg) in [(p.warning, p.warning_on_chip), (p.danger, p.danger_on_chip)] {
+                for bg in [p.card, p.popover] {
+                    readable(fg, over(tint, bg, 0.12));
+                    readable(fg, over(tint, bg, 0.18));
+                }
+            }
+        };
+        for chrome in ChromeTheme::all() {
+            check(&palette_of(&chrome));
+        }
+        for (bg, fg, accent) in [
+            (0x101824, 0xbfcbd6, 0x7cc4ff),
+            (0xf2efe8, 0x45454c, 0x203cbc),
+        ] {
+            let terminal = rex_rune::terminal_theme::TerminalTheme::parse(
+                "Sample",
+                &format!(
+                    "background = #{bg:06x}\nforeground = #{fg:06x}\npalette = 4=#{accent:06x}"
+                ),
+            )
+            .unwrap();
+            check(&Palette::new(
+                rex_rune::chrome_theme::derive::derive_from_terminal(
+                    &terminal,
+                    &Default::default(),
+                ),
+            ));
+        }
+        // The old translucent secondary line and raw warning both fail on Latte.
+        let p = palette_of(&ChromeTheme::from_id("catppuccin_latte"));
+        assert_ne!(p.stale_on_rail, p.muted_on_rail);
+        let selected = over(p.accent, p.popover, SELECTION_FILL * p.selection_strength);
+        assert!(contrast(over(p.ink, selected, 0.75), selected) < 4.5);
+        assert!(contrast(p.warning, over(p.warning, p.popover, 0.12)) < 4.5);
+    }
+
+    #[test]
+    fn raw_fade_opacity_would_fail_the_header_contrast_floors() {
+        let latte = ChromeTheme::all()
+            .find(|c| c.id() == "catppuccin_latte")
+            .unwrap();
+        let p = palette_of(&latte);
+        assert!(contrast(over(p.muted, p.card, 0.85), p.card) < 4.5);
+        assert!(contrast(over(p.muted, p.card, 0.7 * 0.85), p.card) < 3.);
+        assert!(contrast(over(p.accent, p.ground, 0.5), p.ground) < 3.);
+    }
+
+    fn assert_header_contrast(p: &Palette, name: &str) {
+        for bg in [
+            p.card,
+            p.popover,
+            p.ground,
+            p.surface_header[0],
+            p.surface_header[1],
+            over(
+                p.popover,
+                if p.dark { 0xffffff } else { 0 },
+                if p.dark { 0.96 } else { 0.98 },
+            ),
+        ] {
+            assert!(
+                contrast(p.header_muted_faded, bg) >= 4.5,
+                "{name}: faded name"
+            );
+            assert!(contrast(p.header_icon_rest, bg) >= 3., "{name}: actions");
+            assert!(contrast(p.floating_rim, bg) >= 3., "{name}: floating rim");
+            assert!(contrast(p.focus_border, bg) >= 3., "{name}: floating focus");
+            for alpha in [0.12, 0.18] {
+                assert!(
+                    contrast(p.warning_on_chip, over(p.warning, bg, alpha)) >= 4.5,
+                    "{name}: retry at {alpha}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn headers_preserve_contrast_with_ghostty_colours() {
+        use rex_rune::{chrome_theme::derive::derive_from_terminal, terminal_theme::TerminalTheme};
+        for (background, foreground) in [(0x101418, 0x777777), (0xfdf6e3, 0x989898)] {
+            let seed = TerminalTheme {
+                background: Some(background),
+                foreground: Some(foreground),
+                palette: vec![(3, background), (4, background)],
+                ..Default::default()
+            };
+            let p = Palette::new(derive_from_terminal(&seed, &Default::default()));
+            assert_header_contrast(&p, "Ghostty");
+        }
+    }
+
+    #[test]
     fn every_palette_is_legible_and_pairs_with_its_terminal_theme() {
         assert!((contrast(0xffffff, 0x000000) - 21.).abs() < 1e-5);
         assert_eq!(BUILTINS.len(), 50);
@@ -825,21 +1217,19 @@ mod tests {
             set_palette(p.clone());
             let name = chrome.name();
             assert_eq!(p.kit().dark, p.dark);
-            assert!(
-                contrast(p.button_end, p.on_accent) >= 4.5,
-                "{name}: button gradient ink"
-            );
+            assert_settings(&p, name);
             assert!(
                 contrast(p.on_accent, over(p.accent, p.ground, SEARCH_CURRENT)) >= 4.5,
                 "{name}: current search match"
             );
             assert!(contrast(p.on_accent, p.accent) >= 4.5, "{name}: button ink");
             let overlay = if p.dark { 0xffffff } else { p.ink };
+            assert_header_contrast(&p, name);
             assert!(contrast(p.muted, p.card) >= 4.5, "{name}: muted on card");
             assert!(contrast(p.ink, p.popover) >= 4.5, "{name}: ink on popover");
             let keys = keycap_ink();
             let rail = if p.sidebar == p.ground {
-                over(overlay, p.sidebar, 0.025)
+                over(overlay, p.sidebar, 0.03)
             } else {
                 p.sidebar
             };
@@ -848,6 +1238,9 @@ mod tests {
             let (hover, selected) = (over(overlay, rail, 0.05), over(overlay, rail, 0.11));
             for under in [rail, hover, selected] {
                 assert!(contrast(p.muted_on_rail, under) >= 4.5, "{name}: line 2");
+            }
+            for under in [rail, hover] {
+                assert!(contrast(p.stale_on_rail, under) >= 4.5, "{name}: stale row");
             }
             assert!(
                 contrast(p.muted, selected) < 4.5 || p.muted_on_rail == p.muted,
@@ -869,24 +1262,6 @@ mod tests {
             let float_track = p
                 .surface_raised
                 .unwrap_or_else(|| over(overlay, p.popover, 0.055));
-            let pill_surfaces = [
-                p.ground,
-                docked_track,
-                over(overlay, docked_track, 0.05),
-                over(overlay, docked_track, 0.11),
-                p.popover,
-                float_track,
-                over(overlay, float_track, 0.05),
-                over(overlay, float_track, 0.11),
-            ];
-            for under in pill_surfaces {
-                assert!(contrast(p.muted_on_pill, under) >= 4.5, "{name}: pill word");
-            }
-            assert!(
-                pill_surfaces.iter().any(|&s| contrast(p.muted, s) < 4.5)
-                    || p.muted_on_pill == p.muted,
-                "{name}: pill MUTED itself where it reads"
-            );
             // A muted activity word on a popover row reads at rest and on `SELECTION`.
             let popover_selected = over(p.accent, p.popover, selection(false).0.a);
             assert!(
@@ -956,64 +1331,128 @@ mod tests {
                     "{name}: drop cue border on {surface:06x}"
                 );
             }
-            let raised = p.surface_raised.unwrap_or(p.ground);
-            // Rune paints a hover overlay over the element's own fill (`.hover`), so the
-            // focused picker under the pointer is 20% accent over 14% accent over the card.
-            let resting = mix(p.accent, p.card, 0.14);
-            let focused = [resting, mix(p.accent, resting, 0.20)];
-            assert_eq!(
-                slot_picker_surfaces(true),
-                focused,
-                "{name}: focused picker"
-            );
-            let tone = if p.dark { 0xffffff } else { p.ink };
-            let track = p
-                .surface_raised
-                .unwrap_or_else(|| mix(tone, p.ground, 0.055));
-            let active = mix(tone, track, 0.11);
-            assert_eq!(
-                pinned_pill_surfaces()[..4],
-                [
-                    track,
-                    mix(tone, track, 0.09),
-                    active,
-                    mix(tone, active, 0.09)
-                ],
-                "{name}: pinned pill in the toolbar's row"
-            );
-            let groups: [(&str, Vec<u32>); 6] = [
-                ("base", vec![p.card, p.popover, raised]),
-                ("focused slot picker", focused.to_vec()),
-                ("slot picker", slot_picker_surfaces(false).to_vec()),
-                ("pinned pill", pinned_pill_surfaces().to_vec()),
-                ("list row", list_row_surfaces().to_vec()),
-                (
-                    "every surface",
-                    [p.card, p.popover, raised]
-                        .into_iter()
-                        .chain(focused)
-                        .chain(slot_picker_surfaces(false))
-                        .chain(pinned_pill_surfaces())
-                        .chain(list_row_surfaces())
-                        .collect(),
-                ),
-            ];
-            for i in 0..64 {
-                let endpoint = format!("ssh://host-{i}");
-                for surface in [p.card, p.popover, raised] {
+            let track = over(overlay, p.ground, if p.dark { 0.04 } else { 0.045 });
+            assert_eq!(p.surface_track, track);
+            let header = [0.02, 0.045].map(|a| over(overlay, p.card, a));
+            assert_eq!(p.surface_header, header);
+            for surface in [p.ground, p.card, header[1]] {
+                assert!(contrast(p.focus_border, surface) >= 3., "{name}: focus");
+            }
+            for surface in [
+                track,
+                over(overlay, track, 0.09),
+                p.surface_active_tab,
+                p.popover,
+                p.ground,
+            ] {
+                assert!(contrast(p.muted_on_track, surface) >= 4.5, "{name}: track");
+            }
+            for surface in header {
+                for bg in [surface, over(overlay, surface, 0.08), p.surface_active_tab] {
+                    assert!(contrast(p.muted_on_slot_tab, bg) >= 4.5, "{name}: slot");
+                }
+            }
+            // "Done" is accent text on every tab surface, resting and hovered.
+            for bg in [
+                track,
+                over(overlay, track, 0.09),
+                header[0],
+                header[1],
+                over(overlay, header[0], 0.08),
+                over(overlay, header[1], 0.08),
+                p.surface_active_tab,
+                p.ground,
+                p.popover,
+                docked_track,
+                float_track,
+                over(overlay, docked_track, 0.08),
+                over(overlay, float_track, 0.08),
+            ] {
+                assert!(
+                    contrast(p.accent_on_chip, bg) >= 4.55,
+                    "{name}: Done {:06x} on {bg:06x}",
+                    p.accent_on_chip
+                );
+            }
+            if p.accent >> 8 != p.accent & 0xffff {
+                let [_, a, b] = rex_rune::color::oklab(p.accent);
+                let [_, x, y] = rex_rune::color::oklab(p.accent_on_chip);
+                let drift = (a * y - b * x).atan2(a * x + b * y).to_degrees().abs();
+                assert!(drift <= 15., "{name}: Done hue changed by {drift} degrees");
+            }
+            for (color, tone) in [(p.warning_on_chip, p.warning), (p.danger_on_chip, p.danger)] {
+                let [_, a, b] = rex_rune::color::oklab(tone);
+                let [_, x, y] = rex_rune::color::oklab(color);
+                // Neutral greys have no hue. Check the packed channels rather
+                // than the angle of OKLab conversion noise around zero.
+                if tone >> 8 == tone & 0xffff {
+                    assert_eq!(color >> 8, color & 0xffff, "{name}: neutral chip");
+                } else {
+                    let drift = (a * y - b * x).atan2(a * x + b * y).to_degrees().abs();
+                    assert!(drift <= 15., "{name}: chip hue changed by {drift} degrees");
+                }
+                if !p.dark {
                     assert!(
-                        contrast(host_dot_color_on(&endpoint, &[surface]), surface) >= 3.,
-                        "{name}: host dot for {endpoint}"
+                        x.hypot(y) >= a.hypot(b).min(0.08) - 0.002,
+                        "{name}: chip chroma"
                     );
                 }
-                for (group, surfaces) in &groups {
-                    let dot = host_dot_color_on(&endpoint, surfaces);
-                    for &surface in surfaces {
-                        assert!(
-                            contrast(dot, surface) >= 3.,
-                            "{name}: host dot for {endpoint} on the {group} ({surface:06x})"
-                        );
-                    }
+                for bg in [
+                    track,
+                    over(overlay, track, 0.09),
+                    header[0],
+                    header[1],
+                    over(overlay, header[0], 0.08),
+                    over(overlay, header[1], 0.08),
+                    p.surface_active_tab,
+                    p.ground,
+                    p.popover,
+                    docked_track,
+                    float_track,
+                    over(overlay, docked_track, 0.08),
+                    over(overlay, float_track, 0.08),
+                    over(tone, p.card, 0.12),
+                    over(tone, p.card, 0.18),
+                    over(tone, over(tone, p.card, 0.12), 0.08),
+                    over(tone, p.popover, 0.12),
+                    over(tone, p.popover, 0.18),
+                    over(tone, over(tone, p.popover, 0.12), 0.08),
+                ] {
+                    assert!(
+                        contrast(color, bg) >= 4.55,
+                        "{name}: chip {color:06x} on {bg:06x}"
+                    );
+                }
+            }
+            for surface in [
+                track,
+                p.ground,
+                p.popover,
+                rail,
+                p.surface_active_tab,
+                header[0],
+                header[1],
+                popover_selected,
+            ] {
+                let glyphs = p
+                    .host_colors
+                    .iter()
+                    .find(|(bg, _)| *bg == surface)
+                    .unwrap()
+                    .1;
+                assert_eq!(
+                    glyphs
+                        .into_iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len(),
+                    8,
+                    "{name}"
+                );
+                for glyph in glyphs {
+                    assert!(
+                        (4.5..=7.).contains(&contrast(glyph, surface)),
+                        "{name}: glyph {glyph:06x} on {surface:06x}"
+                    );
                 }
             }
             let gap = (hue(p.warning) - hue(p.danger)).abs();

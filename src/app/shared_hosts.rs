@@ -972,9 +972,9 @@ fn diagnostic_noun(diagnostics: &[SharedHostDiagnostic]) -> &'static str {
 
 fn severity_label(severity: &str) -> (&'static str, u32) {
     if severity.eq_ignore_ascii_case("error") {
-        ("Error", danger())
+        ("Error", danger_on_tint())
     } else {
-        ("Warning", warning())
+        ("Warning", warning_on_tint())
     }
 }
 
@@ -1097,6 +1097,7 @@ pub fn section(s: &Workspace) -> El {
             "Use shared Rex host list",
             "Sync hosts with this machine's Rex server (rex hosts and init.lua).",
             Switch::new(s.settings.sync_shared_hosts)
+                .flat()
                 .label("Use shared Rex host list")
                 .hide_label()
                 .on_toggle_tx(|s: &mut Workspace, tx: &mut Tx| {
@@ -1134,7 +1135,7 @@ pub fn section(s: &Workspace) -> El {
                             .child(
                                 text(diag.message.clone())
                                     .font(ui(12.))
-                                    .color(rgb(muted()))
+                                    .color(rgb(muted_on_card_inset()))
                                     .wrap(),
                             ),
                     ),
@@ -1168,7 +1169,12 @@ pub fn section(s: &Workspace) -> El {
                                     .color(rgb(ink()))
                                     .truncate(),
                             )
-                            .child(text(detail).font(ui(11.5)).color(rgb(muted())).wrap()),
+                            .child(
+                                text(detail)
+                                    .font(ui(11.5))
+                                    .color(rgb(muted_on_card_inset()))
+                                    .wrap(),
+                            ),
                     )
                     .child(state_chip(
                         &format!("shared-host-unconnectable-chip:{idx}"),

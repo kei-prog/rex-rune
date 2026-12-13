@@ -105,8 +105,8 @@ pub enum PaneHeader {
     /// Over the top of a pane while the pointer rests there; the terminal keeps its size.
     OnHover,
     Hidden,
-    /// With the density: on the cards of a split or zoomed tab in Comfortable, never in
-    /// Compact, and a single pane stays edge to edge.
+    /// A row in Comfortable, shared with the slot on a wide unsplit workspace tile.
+    /// Compact omits it. A lone tiled pane stays edge to edge.
     #[default]
     #[serde(other)]
     Auto,

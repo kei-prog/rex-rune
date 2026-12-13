@@ -86,11 +86,8 @@ fn all_and_online_apply_and_close_the_list() {
         rt.state.panel.as_ref().map(|p| &p.kind),
         Some(PanelKind::HostFilter)
     ));
-    assert_eq!(
-        rect(&rt, "menu-surface")[2],
-        260.,
-        "the list is 260 pt wide"
-    );
+    let [x, _, width, _] = rect(&rt, "menu-surface");
+    assert_eq!([x, width], [0., 236.], "flush to the default rail");
     assert_eq!(
         rt.state
             .entries()
@@ -445,7 +442,11 @@ fn a_200_pt_sidebar_and_a_640_by_480_window_keep_the_filter_legible_and_inside()
     click(&mut rt, "sidebar-host-filter");
     settle(&mut rt);
     let popover = rect(&rt, "menu-surface");
-    assert!((popover[2] - 260.).abs() < 1.);
+    assert_eq!([popover[0], popover[2]], [sidebar[0], 236.]);
+    let hit = rect(&rt, "host-filter-check:0");
+    let visual = rect(&rt, "host-filter-box:0");
+    assert_eq!(hit[2..], [28., 28.]);
+    assert_eq!(visual, [hit[0] + 5., hit[1] + 5., 18., 18.]);
     assert!(
         popover[0] >= 0.
             && popover[1] >= 0.

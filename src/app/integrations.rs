@@ -261,6 +261,9 @@ pub struct Integrations {
     pub status: AgentStatus,
     /// A preview or change is running; actions wait for it.
     pub busy: bool,
+    /// The initiating button is inert during the dry run, so Rune cannot
+    /// infer which control to focus when the subsequent confirmation closes.
+    preview_trigger: Option<String>,
     /// `rex` invocations headless tests would have made.
     pub ran: Vec<Vec<String>>,
     pub omp: OmpEnv,
@@ -271,6 +274,7 @@ impl Default for Integrations {
         Integrations {
             status: AgentStatus::default(),
             busy: false,
+            preview_trigger: None,
             ran: Vec::new(),
             omp: if cfg!(test) {
                 OmpEnv::default()
@@ -369,11 +373,12 @@ impl Workspace {
     }
 
     /// Preview a change: a dry run whose steps the confirmation lists.
-    pub fn preview_agents(&mut self, change: AgentChange) {
+    fn preview_agents(&mut self, change: AgentChange, trigger: impl Into<String>) {
         if self.integrations.busy {
             return;
         }
         self.integrations.busy = true;
+        self.integrations.preview_trigger = Some(trigger.into());
         let args = change.args(self.settings.agent_session_naming, true);
         self.spawn_rex(args, move |s, result, _| {
             s.show_agent_preview(change, result)
@@ -382,6 +387,7 @@ impl Workspace {
 
     pub fn show_agent_preview(&mut self, change: AgentChange, result: Result<String, String>) {
         self.integrations.busy = false;
+        let trigger = self.integrations.preview_trigger.take();
         let reply = result.and_then(|out| {
             serde_json::from_str::<ChangeReply>(&out)
                 .map_err(|e| format!("Couldn't read what rex would change: {e}"))
@@ -407,6 +413,13 @@ impl Workspace {
                     &title,
                     &[],
                 );
+                if let Some(panel) = self
+                    .panel
+                    .as_mut()
+                    .filter(|p| matches!(p.kind, PanelKind::AgentChange { .. }))
+                {
+                    panel.anchor_to = trigger;
+                }
             }
             Err(words) => self.notify(words),
         }
@@ -446,10 +459,13 @@ impl Workspace {
                 .map(|h| h.id.clone())
                 .collect();
             if !agents.is_empty() {
-                self.preview_agents(AgentChange::Setup {
-                    agents,
-                    force: false,
-                });
+                self.preview_agents(
+                    AgentChange::Setup {
+                        agents,
+                        force: false,
+                    },
+                    "agent-naming",
+                );
             }
         }
     }
@@ -477,9 +493,6 @@ impl Workspace {
 fn wait(e: El, busy: bool) -> El {
     if busy { e.opacity(0.45).inert() } else { e }
 }
-
-/// The agent names' column, so every row's state chip starts at one x.
-const NAME_COLUMN: f32 = 104.;
 
 /// What an agent's chip says, how it reads, and the sentence behind the word when the word
 /// alone doesn't say what is wrong.
@@ -512,45 +525,45 @@ fn agent_row(s: &Workspace, harness: &Harness) -> El {
     // An agent that isn't on this machine steps back; there is nothing to do for it.
     let absent = installed == Installed::No && !harness.detected;
     let name = agent_name(&id).to_owned();
-    let mut line = row()
-        .gap(10.)
-        .center_y()
-        .grow(1.)
-        .min_w(0.)
+    let mut line = row_frame(false)
+        .key(format!("agent:{id}"))
+        .gap(8.)
         .child(program_glyph(
             super::program_icons::program_icon(Some(&id), None, None),
             16.,
-            rgb(muted()),
+            rgb(muted_on_card_inset()),
         ))
         .child(
-            row().w(NAME_COLUMN).child(
-                text(name.clone())
-                    .font(ui(13.))
-                    .color(rgb(if absent { muted() } else { ink() }))
-                    .truncate()
-                    .help_when_truncated(name),
-            ),
-        )
-        .child(state_chip(
-            &format!("agent-state:{id}"),
-            state,
-            tone,
-            if tone == ChipTone::Attention { "" } else { why },
-        ));
-    // Trouble says what is wrong beside its word, not only in a tooltip.
+            text(name.clone())
+                .font(ui(13.))
+                .color(rgb(if absent { muted_on_card_inset() } else { ink() }))
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .truncate()
+                .help_when_truncated(name),
+        );
+    // Keep the actual conflict reason visible alongside the action it affects.
     if tone == ChipTone::Attention && !why.is_empty() {
         line = line.child(
             text(why)
                 .font(ui(11.5))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_card_inset()))
+                .max_w(148.)
+                .shrink()
+                .min_w(0.)
                 .truncate()
                 .help_when_truncated(why),
         );
     }
-    let mut actions = row().gap(8.).center_y();
+    let mut actions =
+        row()
+            .gap(8.)
+            .center_y()
+            .child(state_chip(&format!("agent-state:{id}"), state, tone, why));
     let busy = s.integrations.busy;
     let setup = |label: &str, force: bool| {
-        let agents = vec![id.clone()];
+        let agent = id.clone();
         wait(
             pill(
                 &format!("agent-setup:{id}"),
@@ -558,10 +571,13 @@ fn agent_row(s: &Workspace, harness: &Harness) -> El {
                 Pill::Neutral,
                 CONTROL,
                 move |s, _| {
-                    s.preview_agents(AgentChange::Setup {
-                        agents: agents.clone(),
-                        force,
-                    })
+                    s.preview_agents(
+                        AgentChange::Setup {
+                            agents: vec![agent.clone()],
+                            force,
+                        },
+                        format!("agent-setup:{agent}"),
+                    )
                 },
             ),
             busy,
@@ -574,7 +590,7 @@ fn agent_row(s: &Workspace, harness: &Harness) -> El {
         _ => {}
     }
     if harness.has_rex_files() {
-        let agents = vec![id.clone()];
+        let agent = id.clone();
         actions = actions.child(wait(
             pill(
                 &format!("agent-remove:{id}"),
@@ -582,18 +598,18 @@ fn agent_row(s: &Workspace, harness: &Harness) -> El {
                 Pill::Neutral,
                 CONTROL,
                 move |s, _| {
-                    s.preview_agents(AgentChange::Remove {
-                        agents: agents.clone(),
-                    })
+                    s.preview_agents(
+                        AgentChange::Remove {
+                            agents: vec![agent.clone()],
+                        },
+                        format!("agent-remove:{agent}"),
+                    )
                 },
             ),
             busy,
         ));
     }
-    row_frame(false)
-        .key(format!("agent:{id}"))
-        .child(line)
-        .child(actions)
+    line.child(actions)
 }
 
 /// `A`, `A and B`, `A, B and C`.
@@ -656,28 +672,37 @@ pub fn section(s: &Workspace) -> El {
     let note = footnote(
         "Installs a Rex skill and, where the agent has them, session hooks. Every change is shown first.",
     );
-    let refresh = pill(
-        "agents-refresh",
-        "Check again",
-        Pill::Neutral,
-        CONTROL,
-        |s, _| {
-            s.integrations.status = AgentStatus::Unknown;
-            s.refresh_integrations();
-        },
-    );
+    let refresh = matches!(
+        s.integrations.status,
+        AgentStatus::Unavailable(_) | AgentStatus::Ready(_)
+    )
+    .then(|| {
+        pill(
+            "agents-refresh",
+            "Check again",
+            Pill::Neutral,
+            CONTROL,
+            |s, _| {
+                s.integrations.status = AgentStatus::Unknown;
+                s.refresh_integrations();
+            },
+        )
+    });
     let agents = match &s.integrations.status {
         AgentStatus::Unknown | AgentStatus::Checking => vec![
             card([row_frame(false).child(
                 text("Checking agents…")
                     .key("agents-checking")
                     .font(ui(13.))
-                    .color(rgb(muted())),
+                    .color(rgb(muted_on_card_inset())),
             )]),
             note,
         ],
         AgentStatus::Unavailable(words) => {
-            vec![card([setting("Agents unavailable", words, refresh)]), note]
+            vec![
+                card([setting("Agents unavailable", words, rune::el())]),
+                note,
+            ]
         }
         AgentStatus::Ready(harnesses) => {
             let known = AGENTS
@@ -686,31 +711,22 @@ pub fn section(s: &Workspace) -> El {
             let others = harnesses
                 .iter()
                 .filter(|h| !AGENTS.iter().any(|(id, _)| *id == h.id));
-            // The page's actions end where its rows' controls do, the one for every agent
-            // last.
-            let mut all = row()
-                .w_full()
-                .justify_end()
-                .gap(8.)
-                .px(INSET)
-                .child(refresh);
+            let mut blocks = vec![card(
+                known.chain(others).map(|harness| agent_row(s, harness)),
+            )];
             if let Some(change) = setup_all(harnesses) {
-                all = all.child(wait(
+                blocks.push(row().w_full().justify_end().px(INSET).child(wait(
                     pill(
                         "agents-setup-all",
                         "Set up all detected…",
                         Pill::Primary,
-                        CONTROL,
-                        move |s, _| s.preview_agents(change.clone()),
+                        28.,
+                        move |s, _| s.preview_agents(change.clone(), "agents-setup-all"),
                     ),
                     s.integrations.busy,
-                ));
+                )));
             }
-            let mut blocks = vec![
-                card(known.chain(others).map(|harness| agent_row(s, harness))),
-                all,
-                note,
-            ];
+            blocks.push(note);
             // Said once for the group, not on every row that shares.
             for (path, agents) in shared_skills(harnesses) {
                 blocks.push(
@@ -726,7 +742,7 @@ pub fn section(s: &Workspace) -> El {
         }
     };
     page([
-        settings_kit::section("Coding agents", agents),
+        settings_kit::section_with_action("Coding agents", refresh, agents),
         settings_kit::section(
             "Agent behavior",
             [
@@ -734,6 +750,7 @@ pub fn section(s: &Workspace) -> El {
                     "Let agents name sessions",
                     "Agents name the session after the task they are working on.",
                     Switch::new(s.settings.agent_session_naming)
+                        .flat()
                         .label("Let agents name sessions")
                         .hide_label()
                         .on_toggle(|s: &mut Workspace| s.toggle_session_naming())
@@ -748,15 +765,15 @@ pub fn section(s: &Workspace) -> El {
     ])
 }
 
-fn step_line(s: &Workspace, step: &Step) -> El {
+fn step_line(s: &Workspace, index: usize, step: &Step) -> El {
     let verb = match step.change.as_str() {
-        "created" => "Create",
-        "updated" => "Update",
-        "removed" => "Remove",
-        "unchanged" => "Keep",
-        "absent" => "Already gone:",
-        "conflict" => "Conflict:",
-        "skipped" => "Skip",
+        "create" | "created" => "Create",
+        "update" | "updated" => "Update",
+        "remove" | "removed" => "Remove",
+        "keep" | "unchanged" => "Keep",
+        "absent" => "Already gone",
+        "conflict" => "Conflict",
+        "skip" | "skipped" => "Skip",
         other => other,
     };
     let path = step.path.as_deref().map(home_relative).unwrap_or_default();
@@ -770,14 +787,52 @@ fn step_line(s: &Workspace, step: &Step) -> El {
             }
         }
     }
-    let mut line = format!("{verb} {} {path}", step.kind);
+    let tone = match step.change.as_str() {
+        "remove" | "removed" | "conflict" => ChipTone::Attention,
+        _ => ChipTone::Off,
+    };
+    let mut line = row()
+        .w_full()
+        .min_h(28.)
+        .center_y()
+        .gap(6.)
+        .child(state_chip(&format!("agent-verb:{index}"), verb, tone, ""))
+        .child(text(step.kind.clone()).font(ui(12.)).color(rgb(ink())))
+        .child(
+            text(path.clone())
+                .font(mono(12.5))
+                .color(rgb(ink()))
+                .selectable(true)
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .truncate_middle()
+                .help_when_truncated(path),
+        );
     if !agents.is_empty() {
-        line.push_str(&format!(" · {}", agents.join(", ")));
+        let names = format!("· {}", agents.join(", "));
+        line = line.child(
+            text(names.clone())
+                .font(ui(11.5))
+                .color(rgb(muted_on_card_inset()))
+                .max_w(190.)
+                .truncate()
+                .help_when_truncated(names),
+        );
     }
+    let mut step_row = col()
+        .key(format!("agent-step:{index}"))
+        .w_full()
+        .child(line);
     if let Some(reason) = &step.reason {
-        line.push_str(&format!(" ({reason})"));
+        step_row = step_row.child(
+            text(reason.clone())
+                .font(ui(11.5))
+                .color(rgb(warning_on_tint()))
+                .wrap_anywhere(),
+        );
     }
-    text(line).font(ui(12.)).color(rgb(ink())).wrap()
+    step_row
 }
 
 /// The preview of an agent change: what `rex` reported it would do, and Keep / Apply.
@@ -786,12 +841,28 @@ pub fn confirm(s: &Workspace, title: &str, change: &AgentChange, steps: &[Step])
         .iter()
         .filter(|st| !matches!(st.change.as_str(), "absent" | "unchanged" | "skipped"))
         .collect();
-    let mut list = col().gap(6.);
+    let mut list = col()
+        .w_full()
+        .min_h(0.)
+        .shrink()
+        .gap(4.)
+        .px(8.)
+        .py(4.)
+        .radius(8.)
+        .fill(rgb(ground()))
+        .border(1., border_subtle())
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        });
     if shown.is_empty() {
-        list = list.child(text("Nothing to change.").font(ui(13.)).color(rgb(muted())));
+        list = list.child(
+            text("Nothing to change.")
+                .font(ui(13.))
+                .color(rgb(muted_on_card_inset())),
+        );
     }
-    for step in &shown {
-        list = list.child(step_line(s, step));
+    for (index, step) in shown.iter().enumerate() {
+        list = list.child(step_line(s, index, step));
     }
     let mut note = String::new();
     if let AgentChange::Setup { force: true, .. } = change {
@@ -829,17 +900,25 @@ pub fn confirm(s: &Workspace, title: &str, change: &AgentChange, steps: &[Step])
         .child(text(title.to_owned()).font(strong(15.)).color(rgb(ink())))
         .child(list);
     if !note.is_empty() {
-        body = body.child(text(note).font(ui(12.)).color(rgb(muted())).wrap());
+        body = body.child(
+            text(note)
+                .font(ui(12.))
+                .color(rgb(muted_on_card_inset()))
+                .wrap(),
+        );
     }
     body.child(
         row()
             .gap(8.)
             .justify_end()
             .child(
-                pill("agents-keep", "Keep as is", Pill::Neutral, 32., |s, tx| {
-                    s.cancel_panel(tx)
-                })
-                .default_button()
+                super::dialogs::safe_default(pill(
+                    "agents-keep",
+                    "Keep as is",
+                    Pill::Neutral,
+                    32.,
+                    |s, tx| s.cancel_panel(tx),
+                ))
                 .tab_index(1),
             )
             .child(

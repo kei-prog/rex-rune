@@ -7,7 +7,7 @@
 //! sign-in link is opened only when the person presses Open, never when it arrives.
 use super::{
     server_page::{address_row, endpoint_is_local_or_ssh, fact, last_state, pair_row},
-    settings_kit::{self as kit, button, card, footnote},
+    settings_kit::{self as kit, ChipTone, button, card, footnote, state_chip},
     theme::*,
     widgets::Pill,
     workspace::{HostId, Workspace},
@@ -288,6 +288,7 @@ fn members_row(reported: &Tailscale, manageable: bool, busy: bool, host: &str) -
         "Allow tailnet members",
         detail,
         Switch::new(allowed)
+            .flat()
             .label(format!("Allow tailnet members for {host}"))
             .hide_label()
             .disabled(!interactive || busy)
@@ -376,6 +377,7 @@ pub fn section(
     let remote = super::server_page::tailscale_address(model);
     let switch = manage.ok().map(|t| {
         Switch::new(Phase::of(t).is_on())
+            .flat()
             .label(format!("Built-in Tailscale for {host}"))
             .hide_label()
             .disabled(busy)
@@ -383,17 +385,35 @@ pub fn section(
             .build(palette().kit())
             .key("server-tailscale-switch")
     });
+    let status = |label, key, state, control: Option<El>| {
+        let tone = match state {
+            "Running" | "Available" if model.connected => ChipTone::Good,
+            "Needs sign-in" | "Needs machine approval" if model.connected => ChipTone::Attention,
+            _ => ChipTone::Off,
+        };
+        kit::setting_wide(
+            label,
+            "",
+            row()
+                .gap(8.)
+                .center_y()
+                .child(state_chip(
+                    key,
+                    &last_state(state, model.connected),
+                    tone,
+                    "",
+                ))
+                .children(control),
+        )
+    };
     let mut rows = vec![
-        fact(
+        status(
             "Built-in Tailscale",
-            last_state(state, model.connected),
+            "server-tailscale-state",
+            state,
             switch,
         ),
-        fact(
-            "Tailscale HTTPS",
-            last_state(https_state, model.connected),
-            None,
-        ),
+        status("Tailscale HTTPS", "server-https-state", https_state, None),
         address_row(
             "server-copy-tailnet",
             "Tailscale address",

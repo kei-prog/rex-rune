@@ -4,7 +4,7 @@ use super::{
     activity_list::{Presentation, elapsed},
     matching,
     panel::{Entry, Intent, PanelKind},
-    sidebar::host_header,
+    sidebar::{self, host_header},
     tab_icons,
     tabs::{TabAction, muted_mark, number_digits, number_width, tab_number, target_ring},
     terminals::{Run, Section, Terminal},
@@ -101,24 +101,23 @@ impl Workspace {
 }
 
 const HEADER: f32 = 28.;
-const TERMINAL: f32 = 50.;
-const GAP: f32 = 4.;
+const TERMINAL: f32 = 44.;
+const GAP: f32 = 2.;
 const BETWEEN: f32 = 12.;
 
 /// Append to the existing scroller after Workspaces. Counts include folded rows.
-pub fn list(s: &Workspace, mut list: El) -> (El, f32, usize) {
+pub fn list(s: &Workspace, mut list: El) -> (El, usize, usize) {
     let now = Instant::now();
     let mut rows = s.terminals_by_state(now);
+    let total = rows.len();
     rows.retain(|t| s.host_visible_in_sidebar(t.tab.host));
     let mut counts = vec![0; s.hosts.len()];
-    let mut height = 0.;
     for section in rows.chunk_by(|a, b| a.section == b.section) {
         let label = section[0].section.label();
         let mut group = col()
             .key(format!("terminal-section:{label}"))
             .gap(GAP)
             .child(header(label, Some(section.len())));
-        height += HEADER;
         let mut foldable = false;
         for (i, t) in section.iter().enumerate() {
             counts[t.tab.host] += 1;
@@ -129,30 +128,25 @@ pub fn list(s: &Workspace, mut list: El) -> (El, f32, usize) {
                 }
             }
             group = group.child(terminal_row(s, t, now));
-            height += GAP + TERMINAL;
         }
         if foldable {
             group = group.child(show_all(s.terminal_list.expanded));
-            height += GAP + HEADER;
         }
         list = list.child(group.pb(BETWEEN));
-        height += BETWEEN;
     }
     let mut machines = col()
         .key("machines")
         .gap(2.)
         .child(header("Machines", None));
-    height += HEADER;
     let mut hidden = 0;
     for (index, count) in counts.into_iter().enumerate() {
         if s.host_visible_in_sidebar(index) {
             machines = machines.child(host_header(s, index, Some(count)));
-            height += 2. + HEADER;
         } else {
             hidden += 1;
         }
     }
-    (list.child(machines.pb(BETWEEN)), height + BETWEEN, hidden)
+    (list.child(machines.pb(BETWEEN)), hidden, total)
 }
 
 fn header(label: &'static str, count: Option<usize>) -> El {
@@ -196,6 +190,7 @@ fn show_all(expanded: bool) -> El {
         .hover(tint(0.05))
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
+        .tab_index(-1)
         .on_press(|s: &mut Workspace, tx: &mut Tx| {
             s.terminal_list.expanded = !s.terminal_list.expanded;
             tx.blur();
@@ -207,15 +202,22 @@ fn show_all(expanded: bool) -> El {
 /// only the part the user can see.
 fn second_line(s: &Workspace, t: &Terminal<'_>) -> String {
     let machine = &s.settings.hosts[t.tab.host].label;
-    match t
+    let session = &t.tab.session.label;
+    let mut line = if *session == t.name {
+        machine.clone()
+    } else {
+        format!("{session} · {machine}")
+    };
+    if let Some(message) = t
         .message
         .as_deref()
         .and_then(|m| m.lines().next())
         .filter(|m| !m.is_empty())
     {
-        Some(message) => format!("{machine} · {message}"),
-        None => machine.clone(),
+        line.push_str(" · ");
+        line.push_str(message);
     }
+    line
 }
 
 fn terminal_row(s: &Workspace, t: &Terminal<'_>, now: Instant) -> El {
@@ -244,7 +246,7 @@ fn terminal_row(s: &Workspace, t: &Terminal<'_>, now: Instant) -> El {
     } else {
         0.
     };
-    let room = s.sidebar.width() - MARGIN - 16. - 20. - indent - mark - 40.;
+    let room = sidebar::width(s) - 16. - 20. - indent - mark - 40.;
     let count = s
         .settings
         .interface
@@ -271,7 +273,11 @@ fn terminal_row(s: &Workspace, t: &Terminal<'_>, now: Instant) -> El {
             .min_w(0.),
     );
     if let Some((word, tone)) = &t.word {
-        first = first.child(text(word.to_string()).font(medium(10.5)).color(rgb(*tone)));
+        first = first.child(
+            text(word.to_string())
+                .font(medium(10.5))
+                .color(rgb(activity_ink(*tone, muted_on_rail()))),
+        );
     }
     if t.muted {
         first = first.child(muted_mark(window));
@@ -312,12 +318,13 @@ fn terminal_row(s: &Workspace, t: &Terminal<'_>, now: Instant) -> El {
         .label(label)
         .h(TERMINAL)
         .px(10.)
-        .pt(9.)
+        .pt(6.)
         .gap(3.)
         .radius(8.)
         .continuous_corners()
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
+        .tab_index(-1)
         .pointer_buttons([PointerButton::Middle])
         .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             if tx.button() == PointerButton::Middle {
@@ -338,19 +345,15 @@ fn terminal_row(s: &Workspace, t: &Terminal<'_>, now: Instant) -> El {
             if let Some(tab) = s.known_terminal_target(&menu) {
                 s.tab_menu(tab.host, &tab.session, &tab.window, (p.x, p.y));
             }
-        })
-        .child(first)
-        .child(second);
-    row = if active {
-        row.fill(tint(0.11))
-            .border_gradient(1., tint(0.15), tint(0.04))
-    } else {
-        row.hover(tint(0.05))
-    };
+        });
     if s.tab_targeted(host, window) {
         row = row.child(target_ring(window, 8.));
+    } else if active {
+        row = row.child(sidebar::current_fill("sidebar-current"));
+    } else {
+        row = row.hover(tint(0.06));
     }
-    row
+    row.child(first).child(second)
 }
 
 impl Workspace {

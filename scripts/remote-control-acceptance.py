@@ -251,11 +251,11 @@ try:
     api(other, "session.close_window", session_id=sessions[other], window_id=worker_win)
     wait(lambda: worker_win not in muted_windows(), "closed worker tab was not pruned from workspace.json")
     print("PASS remote client.tab.mute: unattended with Settings open, off-screen host, persisted, idempotent, unmuted and pruned on close", flush=True)
-    # Settings is 816x680, centered under the 52 pt toolbar of the 1440x900 window (its corner
-    # is at 312, 136); the seventh navigation row is Remote Hosts, 102 pt in and 300 pt down from
+    # Settings is 816x680, centered under the 40 pt toolbar of the 1440x900 window (its corner
+    # is at 312, 130); the seventh navigation row is Remote Hosts, 102 pt in and 300 pt down from
     # that corner. `the_acceptance_scripts_settings_click_lands_on_remote_hosts` in
     # src/app/settings_tests.rs holds this point to that row.
-    desk.x("mousemove", "--window", window, 414, 436)
+    desk.x("mousemove", "--window", window, 414, 430)
     desk.x("click", 1)
     time.sleep(.4)
     desk.capture(window, "settings-remote-hosts")

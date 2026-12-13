@@ -175,8 +175,13 @@ def click(x, y):
 def capture(name):
     desk.capture(window, name)
     ocr = work / "captures" / f"{name}-ocr.png"
-    subprocess.run(["magick", str(work / "captures" / f"{name}.png"), "-crop", "600x620+310+64", "-resize", "300%", "-colorspace", "Gray", "-negate", str(ocr)], check=True)
-    words = subprocess.check_output(["tesseract", str(ocr), "stdout"], text=True, stderr=subprocess.DEVNULL)
+    # The health chip is a separate line of small text at the trailing edge.
+    chip = name in ("absent", "available")
+    region = "78x16+812+561" if chip else "600x620+310+64"
+    subprocess.run(["magick", str(work / "captures" / f"{name}.png"), "-crop", region, "+repage",
+                    "-resize", "400%" if chip else "300%", "-colorspace", "Gray", "-negate", str(ocr)], check=True)
+    mode = ["--psm", "7"] if chip else []
+    words = subprocess.check_output(["tesseract", str(ocr), "stdout", *mode], text=True, stderr=subprocess.DEVNULL)
     (work / "captures" / f"{name}.txt").write_text(words)
     return words
 

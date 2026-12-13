@@ -634,6 +634,7 @@ impl Workspace {
     }
 
     /// Whether `window` on the active host shows "Done" until seen.
+    #[cfg(test)]
     pub fn unseen(&self, window: &str) -> bool {
         self.unseen_on(self.active, window)
     }
@@ -648,6 +649,27 @@ impl Workspace {
         host: usize,
         session: &str,
     ) -> Option<(Cow<'static, str>, u32, String)> {
+        self.attention_word(host, &self.hosts[host].model.views.get(session)?.windows)
+    }
+
+    /// A closed disclosure uses the very same priority and mute rules as its children.
+    pub(super) fn collapsed_word(&self, host: usize) -> Option<(Cow<'static, str>, u32, String)> {
+        let model = &self.hosts[host].model;
+        self.attention_word(
+            host,
+            model
+                .sessions
+                .iter()
+                .filter_map(|session| model.views.get(&session.session_id))
+                .flat_map(|view| &view.windows),
+        )
+    }
+
+    fn attention_word<'a>(
+        &self,
+        host: usize,
+        windows: impl IntoIterator<Item = &'a session::Window>,
+    ) -> Option<(Cow<'static, str>, u32, String)> {
         let model = &self.hosts[host].model;
         // What a host said before its connection dropped is not news: the Activity list
         // and the toolbar chip leave such hosts out too.
@@ -656,11 +678,8 @@ impl Workspace {
         }
         let generated = self.generated_titles();
         let working = self.settings.notifications.show_working_in_tabs;
-        model
-            .views
-            .get(session)?
-            .windows
-            .iter()
+        windows
+            .into_iter()
             .filter_map(|window| {
                 let id = window.window_id.as_deref()?;
                 if !self.tab_activity_shown(host, id) {

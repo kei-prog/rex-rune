@@ -216,6 +216,12 @@ impl Workspace {
         let selected = self.activity_selection();
         self.settings.activity_view = view;
         self.restore_activity_selection(selected);
+        // Regrouping changes row heights even when the same tab keeps its index.
+        if let Some(panel) = &mut self.panel
+            && matches!(panel.kind, PanelKind::Activity)
+        {
+            panel.reveal = true;
+        }
         self.save();
     }
 
@@ -372,6 +378,7 @@ impl Workspace {
                     .entry((index, order))
                     .and_modify(|best: &mut u8| *best = (*best).min(rank))
                     .or_insert(rank);
+                entry.group_icon = Some(self.host_icon(index));
                 entry.group = place.clone();
                 entry.group_name = Some(place.clone());
                 entry.group_key = Some(format!("activity:{index}:{session}"));

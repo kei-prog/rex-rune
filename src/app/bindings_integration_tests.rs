@@ -449,7 +449,15 @@ fn settings_shows_effective_sequences_sources_and_pending_chip_cancels() {
     });
     rt.frame(0.);
     let words: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(words.iter().any(|s| s == "then"));
+    assert!(words.iter().any(|s| s == "›"));
+    assert!(
+        rt.elements().iter().any(|e| e
+            .label
+            .as_deref()
+            .is_some_and(|label| label.contains("Ctrl B, C"))
+            && e.path.contains("shortcut-keys:client.tab.new")),
+        "the accessible binding still names both chords"
+    );
     assert!(words.iter().any(|s| s == "shortcuts.json"));
     assert!(words.iter().any(|s| s == "Switch session"));
     assert!(words.iter().any(|s| s == "Not set"));

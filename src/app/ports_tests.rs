@@ -526,3 +526,41 @@ fn ports_remote_ssh_draw() {
 fn ports_empty_api14_draw() {
     draw("empty-api14", UNIX, 14);
 }
+
+#[test]
+fn a_partial_ssh_result_keeps_the_process_extension_and_scope_next_to_actions() {
+    use super::pane_verb_tests::rect;
+    let (mut ws, _rx) = fixture(SSH);
+    let name = format!(
+        "serve-{}-index.test.py",
+        "abc".repeat(7) + "needle" + &"x".repeat(26)
+    );
+    ws.hosts[0].model.ports.insert(
+        "block:b".into(),
+        report("partial", &[(3000, "127.0.0.1")], &name),
+    );
+    ws.show_ports(Some("block:b".into()));
+    let mut rt = runtime_at(ws, (640., 480.));
+    for _ in 0..30 {
+        rt.frame(1. / 60.);
+    }
+    assert_eq!(rect(&rt, "ports-partial")[3], 20.);
+    assert_eq!(rect(&rt, "ports-preamble-rule")[3], 1.);
+    let scope = rect(&rt, "port-scope:0");
+    let copy = rect(&rt, "Copy");
+    assert_eq!(copy[3], 24.);
+    assert!(scope[0] + scope[2] <= copy[0]);
+    let words = element_text(&rt, "entry:0");
+    assert!(words.iter().any(|text| text == "loopback on Build box"));
+    let process = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("port-process:0"))
+        .unwrap();
+    assert!(process.text_cut);
+    assert_eq!(process.help.as_deref(), Some(name.as_str()));
+    assert_eq!(process.text.as_deref(), Some(name.as_str()));
+    rt.ime(Ime::Commit("needle".into()));
+    rt.frame(1. / 60.);
+    assert_eq!(rt.state.entries().len(), 1);
+}

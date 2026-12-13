@@ -987,6 +987,40 @@ fn a_finished_row_offers_only_show_in_folder_and_nothing_is_shown_without_a_clic
 }
 
 #[test]
+fn empty_downloads_offers_only_a_live_supported_pane_and_waits_for_a_click() {
+    for (revision, live) in [(12, true), (13, false), (13, true)] {
+        let (mut ws, rx, _dir) = workspace_13();
+        ws.hosts[0].model.protocol.api_revision = Some(revision);
+        let (sender, _pty) = flume::unbounded();
+        if live {
+            live_terminal(&mut ws, "block:b", &sender);
+        }
+        ws.perform(Intent::Downloads, &mut rune::Tx::default());
+        let mut rt = runtime_at(ws, (640., 480.));
+        press(&mut rt, Key::Enter);
+        assert!(has(&rt, "downloads-popover"));
+        let offered = live && revision >= 13 && rex_rune::platform::downloads::available().is_ok();
+        assert_eq!(has(&rt, "download-file"), offered);
+        if offered {
+            click(&mut rt, "download-file");
+            assert!(has(&rt, "field:0"));
+            assert_eq!(
+                rt.state
+                    .panel
+                    .as_ref()
+                    .unwrap()
+                    .target
+                    .as_ref()
+                    .unwrap()
+                    .block,
+                "block:b"
+            );
+        }
+        assert!(asked(&rx).is_empty());
+    }
+}
+
+#[test]
 fn commands_downloads_opens_the_popover_with_nothing_running() {
     let (mut ws, _rx, _dir) = workspace_13();
     ws.picker(false);
@@ -1337,7 +1371,24 @@ fn the_chip_shortens_in_a_narrow_window_and_the_active_tab_stays_in_view() {
     });
     settle(&mut rt);
     let chip = rect_of(&rt, "download-chip").unwrap();
-    assert!(chip[2] < 80., "short in 700 pt: {chip:?}");
+    assert!(
+        chip[2] < 64.,
+        "a short percent leaves room for tabs: {chip:?}"
+    );
+    let elements = rt.elements();
+    let arrow = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("↓"))
+        .unwrap()
+        .rect;
+    let percent = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("5%"))
+        .unwrap()
+        .rect;
+    let left = arrow[0] - chip[0];
+    let right = chip[0] + chip[2] - percent[0] - percent[2];
+    assert!(left >= 5. && (left - right).abs() <= 2., "{left} / {right}");
     assert!(
         shows(&rt, "5%") && !shows(&rt, "img-a.iso"),
         "{:?}",
@@ -1378,6 +1429,7 @@ fn the_popover_opens_under_the_chip_and_from_commands_at_the_bars_right_end() {
         rt.frame(1. / 60.);
     }
     let popover = rect_of(&rt, "downloads-popover").expect("the popover");
+    assert_popup_shadow(&rt, "downloads-popover", "downloads-content");
     assert!(
         (popover[0] - chip[0]).abs() < 1.5,
         "popover at {popover:?}, chip at {chip:?}"

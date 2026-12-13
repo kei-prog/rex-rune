@@ -113,7 +113,7 @@ pub fn dialog(s: &Workspace, d: &Dialog, viewport: [f32; 2], px: f32) -> El {
             body = body.child(
                 text("This address is too long to show as a code.")
                     .font(ui(13.))
-                    .color(rgb(warning()))
+                    .color(rgb(warning_on_tint()))
                     .wrap(),
             );
         }
@@ -122,12 +122,12 @@ pub fn dialog(s: &Workspace, d: &Dialog, viewport: [f32; 2], px: f32) -> El {
             .child(settings_kit::value(d.address.clone()).key("pair-address").w_full().wrap().wrap_anywhere()
                 .max_h(80.).scroll(rune::ScrollSpec { stick_bottom:false })))
             .child(text("Scan with Rex on the other device. It must be able to reach this last-reported address, for example on the same Tailscale network.")
-                .font(ui(12.)).color(rgb(muted())).wrap());
+                .font(ui(12.)).color(rgb(muted_on_card_inset())).wrap());
     } else {
         // Host switches, disconnects and changed reports immediately hide the captured code.
         // Do not silently substitute a different host's code in an already open dialog.
         body = body.child(text("Pairing is no longer available for this host. Close this dialog and check Server settings.")
-            .font(ui(13.)).color(rgb(muted())).wrap());
+            .font(ui(13.)).color(rgb(muted_on_card_inset())).wrap());
     }
     body = body.child(
         row().justify_end().child(
@@ -137,5 +137,5 @@ pub fn dialog(s: &Workspace, d: &Dialog, viewport: [f32; 2], px: f32) -> El {
             .default_button(),
         ),
     );
-    dialogs::modal_frame(s, body)
+    dialogs::modal_over_settings(s, viewport, body)
 }

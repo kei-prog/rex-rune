@@ -1295,3 +1295,29 @@ fn recent_paths_settings_draw_large() {
 fn recent_paths_settings_draw_minimum() {
     draw_recents((640., 480.), "recent-paths-settings-640", true);
 }
+
+#[test]
+fn the_typed_path_and_truncation_are_separate_and_refusal_offers_recovery() {
+    use super::pane_verb_tests::rect;
+    let (mut ws, rx) = fixture();
+    open(&mut ws);
+    let mut answer = response();
+    answer.truncated = true;
+    reply(&mut ws, &request(&rx), Ok(answer));
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    for rule in ["typed-path-rule", "directory-truncation-rule"] {
+        assert_eq!(rect(&rt, rule)[3], 1.);
+    }
+    rt.update(|s, _| edit(s, "~/bad\nname"));
+    settle(&mut rt);
+    let message = element_text(&rt, "directory-warning");
+    assert!(message.iter().any(|line| line == error(&rt.state)));
+    assert!(
+        message
+            .iter()
+            .any(|line| line.contains("choose another folder"))
+    );
+    assert!(rt.state.entries().is_empty());
+    assert!(rx.is_empty());
+}

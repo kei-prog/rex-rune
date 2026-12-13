@@ -439,6 +439,9 @@ fn header_buttons_retry_strip_right_click_and_ne_corner_stay_disjoint() {
     // Verify top-right NE corner L-strips do NOT overlap the Close button.
     let close_rect = rect_of(&rt, "pane-close:block:f");
     let ne_h = rect_of(&rt, "layer-grip:floating:ne:h");
+    let north = rect_of(&rt, "layer-grip:floating:n");
+    assert!(!rects_overlap(close_rect, north));
+    assert_eq!((north[3], ne_h[3]), (7., 7.));
     let ne_v = rect_of(&rt, "layer-grip:floating:ne:v");
     assert!(
         !rects_overlap(close_rect, ne_h),
@@ -1103,6 +1106,35 @@ fn minimum_640x480_extremes_stay_sendable_and_lone_full_bleed_has_no_grips() {
     draw(&mut rt);
     let _ = intended.try_iter().count();
 
+    let card = panes::card_rect(&rt.state, [0.15, 0.12, 0.5, 0.5]);
+    assert_pane_frame(&rt, "pane:block:f", card, 6., true);
+    let pose = rt.presented_pose("pane:block:f").unwrap();
+    let [shadow] = pose.shadows() else {
+        panic!("expected one floating shadow");
+    };
+    assert_eq!((shadow.x, shadow.y, shadow.blur), (0., 12., 32.));
+    assert!(!shadow.inset);
+    let elements = rt.elements();
+    let pane = elements
+        .iter()
+        .position(|e| e.key.as_deref() == Some("pane:block:f"))
+        .unwrap();
+    assert!(
+        !elements[pane].clips,
+        "the card must not mask its own shadow"
+    );
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.parent == Some(pane) && e.clips && e.rect == elements[pane].rect)
+    );
+    assert!(
+        rt.presented_pose("pane:block:a")
+            .unwrap()
+            .shadows()
+            .is_empty()
+    );
+    assert_eq!(grip_count(&rt), 12);
     // Drag SE corner way past the bottom-right window edge.
     let se = rect_of(&rt, "layer-grip:floating:se:h");
     let (sx, sy) = (se[0] + se[2] / 2.0, se[1] + se[3] / 2.0);
@@ -1111,6 +1143,20 @@ fn minimum_640x480_extremes_stay_sendable_and_lone_full_bleed_has_no_grips() {
     rt.pointer_move(sx + 2000.0, sy + 2000.0);
     draw(&mut rt);
     assert!(has_el(&rt, "layer-drag-ghost:floating"));
+    let get = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    let ghost = get("layer-drag-ghost:floating");
+    assert!(
+        ghost.inert && ghost.radius == 6. && ghost.clips,
+        "clip the marks to the ghost"
+    );
+    assert!((ghost.fill.a - 0.08).abs() < 0.01);
+    assert!((get("pane:block:f").border_color.unwrap().a - 0.35).abs() < 0.01);
+    assert_pane_frame(&rt, "pane:block:f", card, 6., true);
     rt.pointer_up(sx + 2000.0, sy + 2000.0);
     draw(&mut rt);
     let sent = resizes(&intended);

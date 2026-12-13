@@ -78,6 +78,27 @@ fn updater_controls_are_channel_gated_and_show_progress_error_and_restart() {
     }
     assert!(has(&rt, "updates-install-now"));
     assert!(has(&rt, "updates-copy-command"));
+    let elements = rt.elements();
+    let action = |key: &str| {
+        elements
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    let install = action("updates-install-now");
+    assert_eq!(install.radius, 8.);
+    assert_eq!(
+        install.fill,
+        crate::app::theme::rgb(crate::app::theme::accent())
+    );
+    for key in ["updates-whats-new", "updates-dismiss"] {
+        let left = action(key);
+        assert!(left.rect[0] + left.rect[2] <= install.rect[0]);
+        assert!(
+            (left.rect[1] + 0.5 * left.rect[3] - install.rect[1] - 0.5 * install.rect[3]).abs()
+                < 0.5
+        );
+    }
     assert!(!rt.state.settings.updates.install_automatically);
     click(&mut rt, "updates-install-auto-switch");
     assert!(
@@ -102,6 +123,8 @@ fn updater_controls_are_channel_gated_and_show_progress_error_and_restart() {
     });
     rt.frame(1. / 60.);
     assert!(has(&rt, "updates-install-now"));
+    assert_eq!(element_text(&rt, "updates-install-failed"), ["Failed"]);
+    assert_eq!(element_text(&rt, "updates-install-now"), ["Retry"]);
     assert!(
         rt.elements()
             .iter()

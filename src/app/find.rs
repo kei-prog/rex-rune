@@ -14,7 +14,7 @@
 //! text searched in that terminal, without taking the keyboard from the program.
 use super::{
     input::search_key,
-    pane_header::{self, BUTTON, Placement, UNAVAILABLE},
+    pane_header::{self, Placement, UNAVAILABLE},
     term::Term,
     theme::*,
     widgets::glyph,
@@ -30,8 +30,9 @@ pub const NEXT: &str = "client.search.next";
 pub const PREVIOUS: &str = "client.search.previous";
 
 /// The bar: at most this wide, narrower in a pane that is.
-pub const WIDTH: f32 = 320.;
-pub const HEIGHT: f32 = 34.;
+pub const WIDTH: f32 = 328.;
+pub const HEIGHT: f32 = 36.;
+const BUTTON: f32 = 28.;
 /// From the bar to the terminal's left or right edge.
 pub const INSET: f32 = 6.;
 /// The least the apron shows around the bar, above, below and on its open side.
@@ -166,9 +167,8 @@ impl Pane {
     }
 }
 
-/// Whether `block`'s exception strip floats in its top-right corner: a terminal that is not
-/// live, in a pane with no header row, or title row, to hold the strip.
-pub fn lowered_in(
+/// Match the strip's placement when choosing a corner for the selected match.
+fn lowered_in(
     s: &Workspace,
     cx: super::slots::SlotCtx<'_>,
     window: &Window,
@@ -176,10 +176,37 @@ pub fn lowered_in(
     t: &Term,
 ) -> bool {
     !t.status().live
-        && !matches!(
-            pane_header::placement_in(s, cx, window, block),
-            Placement::Row | Placement::Title
-        )
+        && match pane_header::placement_in(s, cx, window, block) {
+            Placement::Slot => false,
+            Placement::Row => {
+                use rex_rune::{layers, layout};
+                let Some(pane) = layout::placements(window, None)
+                    .0
+                    .into_iter()
+                    .find(|p| p.block == block)
+                else {
+                    return false;
+                };
+                let bleed = pane_header::placement_full_bleed(s, window, &pane);
+                let width = if bleed {
+                    cx.area[2]
+                } else {
+                    super::panes::placement_rect(s, cx.area, window, &pane)[2]
+                };
+                let flat = bleed
+                    || (cx.id.is_some() && !layers::floating(&window.layers[pane.layer_index]));
+                let word = super::panes::pane_word_of(s, cx.model, block);
+                let extras = pane_header::extras(
+                    word.as_ref().map(|(word, _)| word.as_ref()),
+                    layout::is_zoomed(window, block),
+                    true,
+                    width,
+                );
+                pane_header::retry_below(width, pane_header::lead(s, flat), extras)
+            }
+            Placement::Title => super::title_row::retry_floats(s),
+            Placement::Floating | Placement::None => true,
+        }
 }
 
 impl Term {
@@ -338,10 +365,10 @@ pub fn bar(
     // Nothing while the field is empty or the first pass is still running.
     let count = match results {
         Some(_) if edit.text.is_empty() => None,
-        Some(r) if r.total == 0 => Some(("No matches".to_owned(), danger())),
+        Some(r) if r.total == 0 => Some(("No matches".to_owned(), chip_ink(danger()))),
         Some(r) => Some((
             format!("{}/{}", r.index.map_or(0, |i| i + 1), r.total),
-            muted(),
+            muted_on_popover(),
         )),
         None => None,
     };
@@ -389,6 +416,11 @@ pub fn bar(
     } else {
         row().w(width).pin(left, above, right, below)
     };
+    let border = if results.is_some() && total == 0 && !edit.text.is_empty() {
+        chip_ink(danger())
+    } else {
+        palette().focus_border
+    };
     bar.key(format!("search:{block}"))
         .h(HEIGHT)
         .pl(2.)
@@ -397,8 +429,9 @@ pub fn bar(
         .radius(8.)
         .continuous_corners()
         .fill(rgb(popover()))
-        .border(1., tint(0.12))
-        .box_shadow(shadow(0., 4., 16., drop_shadow(0.45)))
+        .border(1., border_strong())
+        .focus_within_ring(1.5, -1.5, rgb(border))
+        .box_shadow(shadow(0., 6., 18., drop_shadow(0.34)))
         // The bar is chrome: it springs to another corner. It comes and goes at once.
         .animated_changes()
         .motion(SNAPPY)
@@ -472,9 +505,9 @@ mod tests {
     #[test]
     fn the_bar_keeps_its_corner_until_the_selected_match_is_under_it() {
         let pane = pane();
-        assert_eq!(pane.bar(Corner::TopRight), [314., 3., 320., 34.]);
+        assert_eq!(pane.bar(Corner::TopRight), [306., 12., 328., 36.]);
         // Nothing selected on screen, a match at the left, and one below the bar's rows.
-        for pieces in [vec![], vec![(0, 0, 5)], vec![(2, 70, 75)]] {
+        for pieces in [vec![], vec![(0, 0, 5)], vec![(3, 70, 75)]] {
             assert_eq!(
                 pane.settle(Corner::TopRight, &pieces),
                 Corner::TopRight,
@@ -484,12 +517,14 @@ mod tests {
         // On the first row at the right: under the bar, so the bar goes below.
         let under = [(0, 60, 63)];
         assert_eq!(pane.settle(Corner::TopRight, &under), Corner::BottomRight);
-        assert_eq!(pane.bar(Corner::BottomRight), [314., 443., 320., 34.]);
-        // The second row is the bar's too, though the bar ends 3 pt short of its bottom.
-        assert_eq!(
-            pane.settle(Corner::TopRight, &[(1, 60, 63)]),
-            Corner::BottomRight
-        );
+        assert_eq!(pane.bar(Corner::BottomRight), [306., 432., 328., 36.]);
+        // With 3 pt clearance on either side, the 36 pt bar now needs three rows.
+        for row in [1, 2] {
+            assert_eq!(
+                pane.settle(Corner::TopRight, &[(row, 60, 63)]),
+                Corner::BottomRight
+            );
+        }
         // It stays below while matches there are clear of it, wherever the next match is.
         for pieces in [vec![(0, 60, 63)], vec![(5, 0, 3)], vec![]] {
             assert_eq!(
@@ -506,11 +541,11 @@ mod tests {
 
     #[test]
     fn the_bar_takes_whole_rows_and_columns() {
-        // 8 by 20 pt cells: two rows hold the 34 pt bar, from a column boundary to the edge.
+        // 8 by 20 pt cells: three rows hold the 36 pt bar, from a column boundary to the edge.
         let pane = pane();
-        assert_eq!(pane.apron(Corner::TopRight), [304., 0., 336., 40.]);
-        assert_eq!(pane.apron(Corner::TopLeft), [0., 0., 336., 40.]);
-        assert_eq!(pane.apron(Corner::BottomRight), [304., 440., 336., 40.]);
+        assert_eq!(pane.apron(Corner::TopRight), [296., 0., 344., 60.]);
+        assert_eq!(pane.apron(Corner::TopLeft), [0., 0., 344., 60.]);
+        assert_eq!(pane.apron(Corner::BottomRight), [296., 420., 344., 60.]);
         // Cells that don't divide the pane: the apron still starts on a row and a column, a
         // bottom one runs past the last whole row to the pane's edge, and the bar sits
         // inside it with room on every side.
@@ -553,13 +588,13 @@ mod tests {
 
     #[test]
     fn a_match_that_wraps_or_a_short_pane_sends_the_bar_elsewhere() {
-        // Three rows: the two right corners share the middle one.
+        // The two three-row aprons share the middle row of a five-row pane.
         let short = Pane {
-            size: (640., 60.),
+            size: (640., 100.),
             ..pane()
         };
         assert_eq!(
-            short.settle(Corner::TopRight, &[(1, 60, 63)]),
+            short.settle(Corner::TopRight, &[(2, 60, 63)]),
             Corner::TopLeft
         );
         // A match from the end of row 0 onto row 1 is clear of neither top corner.
@@ -573,11 +608,21 @@ mod tests {
             Corner::BottomRight
         );
         // With every corner over the match the bar stays where it is.
-        let everywhere = [(1, 0, 79)];
+        let everywhere = [(2, 0, 79)];
         assert_eq!(
             short.settle(Corner::TopRight, &everywhere),
             Corner::TopRight
         );
+        // In just three rows there is no vertical escape, even for a wrapped match.
+        let tiny = Pane {
+            size: (640., 60.),
+            ..pane()
+        };
+        assert_eq!(
+            tiny.settle(Corner::TopRight, &[(1, 60, 63)]),
+            Corner::TopLeft
+        );
+        assert_eq!(tiny.settle(Corner::TopRight, &wrapped), Corner::TopRight);
     }
 
     #[test]
@@ -586,16 +631,16 @@ mod tests {
             size: (200., 480.),
             ..pane()
         };
-        assert_eq!(narrow.bar(Corner::TopRight), [6., 3., 188., 34.]);
-        assert_eq!(narrow.bar(Corner::TopLeft), [6., 3., 188., 34.]);
-        assert_eq!(narrow.apron(Corner::TopRight), [0., 0., 200., 40.]);
+        assert_eq!(narrow.bar(Corner::TopRight), [6., 12., 188., 36.]);
+        assert_eq!(narrow.bar(Corner::TopLeft), [6., 12., 188., 36.]);
+        assert_eq!(narrow.apron(Corner::TopRight), [0., 0., 200., 60.]);
         let lowered = Pane {
             lowered: true,
             ..pane()
         };
         // The first row boundary under the strip is at 40 pt.
-        assert_eq!(lowered.apron(Corner::TopRight), [304., 40., 336., 40.]);
-        assert_eq!(lowered.bar(Corner::TopRight), [314., 43., 320., 34.]);
+        assert_eq!(lowered.apron(Corner::TopRight), [296., 40., 344., 60.]);
+        assert_eq!(lowered.bar(Corner::TopRight), [306., 52., 328., 36.]);
         // Row 0 is clear of a lowered bar; row 2 (40 to 60 pt) is under it.
         assert_eq!(
             lowered.settle(Corner::TopRight, &[(0, 60, 63)]),

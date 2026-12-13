@@ -83,6 +83,7 @@ pub(super) fn preview(
 /// A switch for one of the terminal settings, saved as soon as it flips.
 fn toggle(key: &str, label: &str, on: bool, field: fn(&mut TerminalConfig) -> &mut bool) -> El {
     rune_kit::Switch::new(on)
+        .flat()
         .label(label.to_owned())
         .hide_label()
         .on_toggle(move |s: &mut Workspace| {
@@ -353,11 +354,11 @@ fn terminal_font(s: &Workspace) -> El {
                 .color(rgb(if super::settings_nav::will_mark(label) {
                     ink()
                 } else {
-                    muted()
+                    muted_on_card_inset()
                 }))
                 .wrap(),
         );
-    super::settings_nav::row(label, helper, row_frame(true))
+    super::settings_nav::row(label, helper, row_frame(true).py(4.))
         .child(title)
         .child(button(
             "font-choose",
@@ -429,17 +430,17 @@ fn typography(s: &Workspace, inks: &Inks) -> El {
                     |s, _| s.change_font(1.),
                 ),
             ),
+            disclosure(
+                s,
+                "open-advanced-font",
+                "Advanced font settings",
+                "",
+                &super::font_page::summary(s),
+                |s, tx| s.open_advanced_fonts(tx),
+            ),
         ])]
         .into_iter()
-        // What terminals are drawn in now goes right under the card whose row it explains.
-        .chain(drawn.map(|words| footnote(words).key("font-drawn")))
-        .chain([card([disclosure(
-            "open-advanced-font",
-            "Advanced font settings",
-            "",
-            &super::font_page::summary(s),
-            |s, tx| s.open_advanced_fonts(tx),
-        )])]),
+        .chain(drawn.map(|words| footnote(words).key("font-drawn"))),
     )
 }
 
@@ -451,21 +452,42 @@ fn padding_row(key: &str, label: &str, value: f32, vertical: bool) -> El {
             tx.instant();
         }
     };
-    setting(
-        label,
-        if vertical {
-            "Space above and below the terminal."
-        } else {
-            "Space to the left and right of the terminal."
-        },
-        stepper(key, format!("{value} pt"), step(-1.), step(1.)),
-    )
+    let help = if vertical {
+        "Space above and below the terminal."
+    } else {
+        "Space to the left and right of the terminal."
+    };
+    let words = super::settings_kit::words(label, help).w(112.);
+    let frame = row_frame(true)
+        .py(1.)
+        .flex_wrap()
+        .gaps(4., 6.)
+        .justify_end();
+    super::settings_nav::row(label, help, frame)
+        .child(words)
+        .child(stepper(key, format!("{value} pt"), step(-1.), step(1.)).label(label.to_owned()))
+}
+
+fn padding_card(s: &Workspace) -> El {
+    let (x, y) = s.settings.padding();
+    let horizontal = padding_row("pane-padding", "Horizontal padding", x, false);
+    let vertical = padding_row("pane-padding-y", "Vertical padding", y, true);
+    if super::settings_view::page_width(s) < 420. {
+        card([horizontal, vertical])
+    } else {
+        card([row()
+            .w_full()
+            .center_y()
+            .child(horizontal.w(0.).grow(1.))
+            .child(vertical.w(0.).grow(1.))])
+    }
 }
 
 pub fn terminal(s: &Workspace) -> El {
     let inks = Inks::of(s);
     let shells = s.settings.hosts.iter().enumerate().map(|(i, host)| {
         disclosure(
+            s,
             &format!("host-shell:{i}"),
             &host.label,
             "",
@@ -478,22 +500,9 @@ pub fn terminal(s: &Workspace) -> El {
         section(
             "Layout",
             [
-                card([
-                    padding_row(
-                        "pane-padding",
-                        "Horizontal padding",
-                        s.settings.padding().0,
-                        false,
-                    ),
-                    padding_row(
-                        "pane-padding-y",
-                        "Vertical padding",
-                        s.settings.padding().1,
-                        true,
-                    ),
-                ]),
+                padding_card(s),
                 footnote(
-                    "Space around each terminal's content, from 0 to 32 pt on each axis. Changing padding resizes only panes this client already owns.",
+                    "Padding ranges from 0 to 32 pt per axis. Only panes this client owns resize.",
                 ),
             ],
         ),
@@ -512,7 +521,7 @@ pub fn terminal(s: &Workspace) -> El {
                     ),
                     setting(
                         "Keep program backgrounds",
-                        "Draw a background colour a program sets for its pane (OSC 11) instead of the theme's.",
+                        "On this client, show the background a program sets for its pane (OSC 11).",
                         toggle(
                             "program-background",
                             "Keep program backgrounds",
@@ -522,7 +531,7 @@ pub fn terminal(s: &Workspace) -> El {
                     ),
                 ]),
                 footnote(
-                    "Theme is declared to Rex for panes this client owns or nobody owns. Follow server declares nothing until this client has declared a theme once; from then on it resets those panes to Rex's colours, once each per connection. Keep program backgrounds is local to this client.",
+                    "Themes apply to panes this client owns or nobody owns. Follow server sends nothing until you set a theme, then resets each pane to Rex's colours once per connection.",
                 ),
             ],
         ),
@@ -546,6 +555,7 @@ pub fn terminal(s: &Workspace) -> El {
                     "Show recently used paths",
                     "",
                     rune_kit::Switch::new(s.settings.terminal.show_recent_paths)
+                        .flat()
                         .label("Show recently used paths")
                         .hide_label()
                         .on_toggle(|s: &mut Workspace| {
@@ -560,6 +570,7 @@ pub fn terminal(s: &Workspace) -> El {
             ],
         ),
     ])
+    .gap(12.)
 }
 impl Workspace {
     pub fn set_show_recent_paths(&mut self, show: bool) {

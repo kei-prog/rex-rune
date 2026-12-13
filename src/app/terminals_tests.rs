@@ -66,6 +66,7 @@ fn the_rail_folds_runs_counts_all_and_never_prefetches_or_acknowledges() {
     assert!(!has(&rt, "tab-track"));
     assert!(shown(&rt, "41%"));
     assert_eq!(element_text(&rt, "machine-count:1"), ["6"]);
+    assert_eq!(element_text(&rt, "sidebar-session-count"), ["12 terminals"]);
     click(&mut rt, "terminals-show-all");
     settle(&mut rt);
     assert!(has(&rt, &folded));
@@ -140,6 +141,34 @@ fn the_filter_keeps_the_active_machine_but_the_finder_includes_hidden_hosts() {
 }
 
 #[test]
+fn the_finder_searches_the_rails_exact_session_machine_and_first_report_line() {
+    let (mut ws, rx) = fixture();
+    ws.hosts[0].model.sessions[1].label = "Orchard".into();
+    ws.hosts[1].model.sessions[1].label = "build".into();
+    record(&mut ws, 0, "build", ProgramState::Blocked, None);
+    record(&mut ws, 1, "build", ProgramState::Blocked, None);
+    ws.set_tab_position(TabPosition::ByState);
+    let done = ws.unseen_done.clone();
+    let bells = ws.unseen_bells.clone();
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    let line = "Orchard · test-0 · Run the migration?";
+    for (host, expected) in [(0, line), (1, "test-1 · Run the migration?")] {
+        let id = key(&rt.state, host, "build");
+        assert!(element_text(&rt, &id).iter().any(|text| text == expected));
+        let entries = rt.state.terminal_entries(expected);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id.as_deref(), Some(id.as_str()));
+        assert_eq!(entries[0].activity.as_ref().unwrap().place, expected);
+    }
+    assert_eq!(rt.state.terminal_entries("Orchard").len(), 1);
+    assert!(rt.state.terminal_entries("Hidden line").is_empty());
+    assert_eq!(rt.state.unseen_done, done);
+    assert_eq!(rt.state.unseen_bells, bells);
+    assert!(rx.iter().all(flume::Receiver::is_empty));
+}
+
+#[test]
 fn offline_machines_retry_without_listing_stale_tabs() {
     let (mut ws, rx) = fixture();
     ws.hosts[1].model.connected = false;
@@ -147,6 +176,8 @@ fn offline_machines_retry_without_listing_stale_tabs() {
     let mut rt = runtime_at(ws, (1024., 1200.));
     settle(&mut rt);
     assert!(has(&rt, "host:1"));
+    assert_eq!(element_text(&rt, "host-offline:1"), ["Offline"]);
+    assert_eq!(element_text(&rt, "sidebar-session-count"), ["6 terminals"]);
     assert!(!has(&rt, "host-new-session:1") && !has(&rt, "machine-count:1"));
     assert!(rt.state.terminal_entries("test-1").is_empty());
     click(&mut rt, "retry-host:1");

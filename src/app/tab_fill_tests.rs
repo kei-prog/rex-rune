@@ -123,7 +123,7 @@ fn tab_fill_uses_only_spare_width_and_off_restores_baseline() {
             if let Some(before) = chip {
                 let after = rect(&rt, "download-chip");
                 assert_eq!(&after[1..], &before[1..]);
-                assert_eq!(after[0] + after[2] + 8., rect(&rt, "title-drag")[0]);
+                assert_eq!(after[0] + after[2] + 6., rect(&rt, "title-drag")[0]);
                 assert_eq!(
                     element(&rt, "download-chip").rect,
                     element(&rt, "download-chip").visible
@@ -206,13 +206,13 @@ fn tab_fill_overflow_scroll_reveal_click_and_context_menu() {
         assert!(has(&rt, "previous-tabs") && has(&rt, "next-tabs"));
         assert_eq!(rect(&rt, "title-drag")[2], 48.);
         assert_eq!(rect(&rt, "tab:extra-7")[2], 96.);
-        let start = rt.state.tab_pos.get()[0];
+        let start = rt.state.tab_strip.pos.get()[0];
         click(&mut rt, "next-tabs");
         settle(&mut rt);
-        assert!(rt.state.tab_pos.get()[0] > start);
+        assert!(rt.state.tab_strip.pos.get()[0] > start);
         click(&mut rt, "previous-tabs");
         settle(&mut rt);
-        assert_eq!(rt.state.tab_pos.get()[0], start);
+        assert_eq!(rt.state.tab_strip.pos.get()[0], start);
         rt.update(|s, _| {
             s.hosts[0]
                 .model
@@ -222,7 +222,7 @@ fn tab_fill_overflow_scroll_reveal_click_and_context_menu() {
                 .active_window_id = Some("extra-7".into())
         });
         settle(&mut rt);
-        assert!(rt.state.tab_pos.get()[0] > start);
+        assert!(rt.state.tab_strip.pos.get()[0] > start);
         let last = element(&rt, "tab:extra-7");
         let strip = rect(&rt, "tabs");
         // At 640 pt with Downloads and a long identity, a whole 96 pt pill cannot
@@ -435,7 +435,7 @@ fn tab_fill_switch_is_searchable_saved_and_local_at_both_sizes() {
         assert!(
             rt.elements()
                 .iter()
-                .any(|e| e.text.as_deref() == Some("Only toolbar tabs share the available width."))
+                .any(|e| e.text.as_deref() == Some("Horizontal tabs share the available width."))
         );
         for on in [true, false, true] {
             click(&mut rt, "tabs-fill");

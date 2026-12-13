@@ -5,9 +5,9 @@ use super::{
     keycaps::{keycap, spell},
     panel::SettingsSection,
     settings_kit::{INSET, on_return, search_box},
-    settings_nav::{HEADER, PAGE_INSET},
+    settings_nav::{PAGE_INSET, header_height},
     theme::*,
-    widgets::{glyph, highlight, match_spans},
+    widgets::{glyph, list_highlight, match_spans},
     workspace::Workspace,
 };
 use rune::{Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
@@ -120,8 +120,14 @@ icon!(
     r#"path d="M6.75 12h6.5""#
 );
 
-/// The glyph on a section's tile. Terminal and Remote Hosts use the glyphs the tab strip and
-/// the session sidebar use for a terminal and a server.
+icon!(
+    HOSTS,
+    "rex-settings-hosts",
+    r#"circle cx="10" cy="10" r="7.25""#,
+    r#"ellipse cx="10" cy="10" rx="3.25" ry="7.25""#,
+    r#"path d="M3 10h14""#
+);
+
 pub(super) fn section_icon(section: SettingsSection) -> &'static Icon {
     match section {
         SettingsSection::Interface => &INTERFACE,
@@ -129,27 +135,26 @@ pub(super) fn section_icon(section: SettingsSection) -> &'static Icon {
         SettingsSection::Shortcuts => &SHORTCUTS,
         SettingsSection::Integrations => &INTEGRATIONS,
         SettingsSection::Notifications => &NOTIFICATIONS,
-        SettingsSection::Server | SettingsSection::Hosts => &SERVER,
+        SettingsSection::Server => &SERVER,
+        SettingsSection::Hosts => &HOSTS,
         SettingsSection::Updates => &UPDATES,
         SettingsSection::About => &ABOUT,
         SettingsSection::Experimental => &EXPERIMENTAL,
     }
 }
 
-/// A section's glyph on its tile: a 22 pt rounded square, lit in `ACCENT` for the section on
-/// screen.
 fn tile(section: SettingsSection, on: bool) -> El {
-    let (fill, ink_color) = if on {
-        selection(false)
-    } else {
-        (tint(0.07), rgb(muted()))
-    };
-    el().size(22., 22.)
+    el().key("settings-section-tile")
+        .size(24., 24.)
         .radius(6.)
         .continuous_corners()
-        .fill(fill)
+        .fill(tint(0.07))
         .center()
-        .child(glyph(section_icon(section), 20., ink_color))
+        .child(glyph(
+            section_icon(section),
+            16.,
+            rgb(if on { ink() } else { muted_on_card_inset() }),
+        ))
 }
 
 /// The first section of each sidebar group after the first: the window and its colours;
@@ -192,7 +197,7 @@ fn search_field(s: &Workspace) -> El {
 }
 
 /// The section list, in gapped groups, each section behind its tile.
-fn sections(s: &Workspace) -> El {
+fn sections(s: &Workspace, height: f32) -> El {
     let mut list = col()
         .key("settings-sections")
         .role("tablist")
@@ -215,23 +220,23 @@ fn sections(s: &Workspace) -> El {
             .cursor(Cursor::Pointer)
             .focusable(true)
             .focus_selected(selected)
-            .focus_ring(2., 0., rgb(accent()))
+            .focus_ring(2., 0., rgb(palette().focus_border))
             .on_press(move |s: &mut Workspace| s.navigate(section))
             .child(tile(section, selected))
             .child(
                 text(section.title())
                     .font(if selected { medium(13.) } else { ui(13.) })
-                    .color(rgb(if selected { ink() } else { muted() })),
+                    .color(rgb(if selected { ink() } else { muted_on_popover() })),
             );
         if selected {
             // Settings opens with the keyboard here, not in the search field before it.
             item = item.autofocus();
         }
         if starts_group(section) {
-            item = item.mt(12.);
+            item = item.mt(if height < 560. { 4. } else { 12. });
         }
         item = if selected {
-            item.fill(tint(0.09))
+            item.fill(tint(0.10)).border(1., border_strong()).px(5.)
         } else {
             item.hover(tint(0.05))
         };
@@ -247,7 +252,7 @@ fn results(s: &Workspace) -> El {
         return text("No settings match.")
             .key("settings-no-hits")
             .font(ui(12.5))
-            .color(rgb(muted()))
+            .color(rgb(muted_on_popover()))
             .px(6.)
             .pt(6.);
     }
@@ -259,28 +264,29 @@ fn results(s: &Workspace) -> El {
         .gap(2.);
     for (index, hit) in nav.hits().iter().enumerate() {
         let selected = index == nav.selected();
-        // A name too long for the sidebar goes on to a second line before it is cut.
-        let mut words = col().grow(1.).shrink().min_w(0.).child(
-            text(hit.label.clone())
-                .font(if selected { medium(13.) } else { ui(13.) })
-                .color(rgb(ink()))
-                .spans(match_spans(
-                    &hit.label,
-                    &hit.highlights,
-                    true,
-                    false,
-                    selected,
-                ))
-                .max_lines(2),
-        );
+        let label = text(hit.label.clone())
+            .font(if selected { medium(13.) } else { ui(13.) })
+            .color(rgb(ink()))
+            .spans(match_spans(
+                &hit.label,
+                &hit.highlights,
+                true,
+                false,
+                selected,
+            ));
+        let mut words = col().grow(1.).shrink().min_w(0.).child(if hit.row {
+            label.max_lines(2)
+        } else {
+            label.truncate().help_when_truncated(hit.label.clone())
+        });
         if !hit.place.is_empty() {
             words = words.child(
                 text(hit.place.clone())
-                    .font(ui(11.))
+                    .font(ui(11.5))
                     .color(if selected {
-                        rgb(ink()).alpha(0.75)
+                        rgb(muted_on_selected())
                     } else {
-                        rgb(muted())
+                        rgb(muted_on_popover())
                     })
                     .truncate(),
             );
@@ -310,52 +316,66 @@ fn results(s: &Workspace) -> El {
             .on_press(move |s: &mut Workspace, tx: &mut Tx| s.open_settings_hit(index, tx))
             // The selection's slot is always there, so the row's content never moves.
             .child(if selected {
-                highlight("sel:settings-hits", 8., false)
+                // The search field owns focus; hits are its active descendants.
+                list_highlight("sel:settings-hits", false, true)
             } else {
                 el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
             })
-            .child(tile(hit.page.section(), false))
-            .child(words);
+            .children((!hit.row).then(|| tile(hit.page.section(), false)))
+            .child(words)
+            .children((!hit.row).then(|| {
+                glyph(
+                    &RIGHT,
+                    14.,
+                    rgb(if selected {
+                        muted_on_selected()
+                    } else {
+                        muted_on_popover()
+                    }),
+                )
+            }));
         list = list.child(item);
     }
-    col()
-        .key("settings-hits-scroll")
+    list
+}
+
+/// The sidebar keeps one scrollbar for the section list and its search replacement.
+/// It lives in the trailing gutter, outside the rows' hit boxes.
+pub fn sidebar(s: &Workspace, width: f32, height: f32) -> El {
+    let (key, list) = if s.settings_nav.query().is_empty() {
+        ("settings-sections-scroll", sections(s, height))
+    } else {
+        ("settings-hits-scroll", results(s))
+    };
+    let fx = &s.settings_nav.rail;
+    let scroll = col()
+        .key(key)
+        .w_full()
         .grow(1.)
         .min_h(0.)
-        .w_full()
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
         .scroll_edge_fade(10.)
-        .child(list)
-}
-
-/// The sidebar: Search Settings over the section list, or over what a search found.
-pub fn sidebar(s: &Workspace, width: f32) -> El {
-    let searching = !s.settings_nav.query().is_empty();
+        .on_scroll_offset(fx.auto_thumb(-6., 3.))
+        .child(list);
     col()
         .key("settings-sidebar")
         .w(width)
         .h_full()
         .px(10.)
-        .pt((HEADER - 30.) / 2.)
+        .pt((header_height(height) - 30.) / 2.)
         .pb(10.)
         .gap(13.)
         .child(search_field(s))
-        .child(if searching {
-            results(s)
-        } else {
+        .child(
             col()
-                .key("settings-sections-scroll")
+                .w_full()
                 .grow(1.)
                 .min_h(0.)
-                .w_full()
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_edge_fade(10.)
-                .child(sections(s))
-        })
+                .child(scroll)
+                .child(fx.thumb_el().key("settings-rail-thumb").radius(4.)),
+        )
 }
 
 /// Back or Forward in the header: dimmed and out of reach while there is nowhere to go.
@@ -385,7 +405,7 @@ fn history_button(s: &Workspace, direction: isize) -> El {
             .hover(tint(0.08))
             .press(tint(0.12))
             .focusable(true)
-            .focus_ring(2., 0., rgb(accent()))
+            .focus_ring(2., 0., rgb(palette().focus_border))
             .help(format!("{label} · {keys}"))
             .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                 s.settings_history(direction, tx);
@@ -410,10 +430,21 @@ fn title(page: super::settings_nav::Page) -> El {
 }
 
 /// The header over the page: Back and Forward, the title, and Close.
-pub fn header(s: &Workspace, page: super::settings_nav::Page) -> El {
+pub fn header(
+    s: &Workspace,
+    page: super::settings_nav::Page,
+    height: f32,
+    line: &rune::Live<f32>,
+) -> El {
     row()
         .key("settings-header")
-        .h(HEADER)
+        .h(header_height(height))
+        .child(
+            el().pin(Some(0.), None, Some(0.), Some(0.))
+                .h(1.)
+                .fill(border_subtle())
+                .live_opacity(line),
+        )
         .px(PAGE_INSET)
         .gap(INSET)
         .center_y()

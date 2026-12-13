@@ -207,6 +207,19 @@ pub struct PortProcess {
     pub label: String,
 }
 
+impl PortProcess {
+    /// Keep the middle searchable even when the display label had to elide it.
+    pub fn basename(&self) -> &str {
+        process_components([
+            self.script.as_deref(),
+            self.argv0.as_deref(),
+            Some(&self.name),
+        ])
+        .next()
+        .unwrap_or_default()
+    }
+}
+
 /// Validated, deduplicated, sorted, and bounded listening-ports snapshot for one terminal block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PortSnapshot {
@@ -404,18 +417,39 @@ fn parse_process(item: &Value) -> Option<PortProcess> {
     })
 }
 
+fn process_components(candidates: [Option<&str>; 3]) -> impl Iterator<Item = &str> {
+    candidates.into_iter().flatten().filter_map(|candidate| {
+        candidate
+            .trim()
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+    })
+}
+
 /// Derive a process display label as the last path component (splitting on `/` and `\`, trimming
 /// trailing separators) of the first non-empty of `script`, `argv0`, `name`, sanitized and capped
-/// at 48 characters.
+/// at 48 characters, retaining both the start of the name and its extension.
 pub fn derive_process_label(
     script: Option<&str>,
     argv0: Option<&str>,
     name: Option<&str>,
 ) -> String {
-    for candidate in [script, argv0, name].into_iter().flatten() {
-        let trimmed = candidate.trim().trim_end_matches(['/', '\\']);
-        let component = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-        let cleaned = sanitize_text(component, MAX_LABEL_CHARS);
+    for component in process_components([script, argv0, name]) {
+        let cleaned = sanitize_text(component, MAX_PATH_CHARS);
+        let len = cleaned.chars().count();
+        if len > MAX_LABEL_CHARS {
+            let prefix = MAX_LABEL_CHARS / 2;
+            let suffix = MAX_LABEL_CHARS - prefix - 1;
+            return cleaned
+                .chars()
+                .take(prefix)
+                .chain(['…'])
+                .chain(cleaned.chars().skip(len - suffix))
+                .collect();
+        }
         if !cleaned.is_empty() {
             return cleaned;
         }

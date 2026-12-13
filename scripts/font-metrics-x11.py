@@ -93,7 +93,7 @@ try:
     print("PASS default grid", plain, flush=True)
     advanced()
     desk.capture(window, "advanced-before")
-    click(876, 259)  # Line height +; Return keeps using the focused control as it moves.
+    click(876, 246)  # Line height +; Return keeps using the focused control as it moves.
     desk.key("Return", "Return", "Return")
     wait(lambda: pref().get("line_height") == 20, "line height control did not save +20%")
     wait(lambda: size()["rows"] == 24, "owned terminal did not resize to 24 rows")
@@ -101,10 +101,10 @@ try:
     assert tall["columns"] == plain["columns"], tall
     print("PASS live +20% height changes owned rows only", tall, flush=True)
     # Open the unit popup, now 15 pt lower because the preview has taller rows.
-    click(858, 372)
+    click(858, 359)
     desk.key("Down", "Return")
     wait(lambda: pref().get("spacing_unit") == "percent", "spacing unit did not become Percent")
-    click(876, 323)
+    click(876, 310)
     desk.key("Return", "Return", "Return")
     wait(lambda: pref().get("spacing") == 20, "spacing control did not save +20%")
     wait(lambda: size()["columns"] == 93, "owned terminal did not resize to 93 columns")
@@ -125,7 +125,7 @@ try:
     time.sleep(.3)
     unowned = size()
     assert unowned["owner"] != wide["owner"], "peer did not take ownership"
-    click(876, 274)  # Line height + to 25%, while another client owns the pane.
+    click(876, 261)  # Line height + to 25%, while another client owns the pane.
     wait(lambda: pref().get("line_height") == 25, "unowned local preference did not save")
     time.sleep(.6)
     assert size() == unowned, (size(), unowned)
@@ -134,7 +134,7 @@ try:
     (work / "results.json").write_text(json.dumps({"default": plain, "height20": tall, "spacing20": wide,
                                                    "unowned": size(), "preferences": pref()}, indent=2))
     # Restore +20% locally, then close Settings. Only explicit PTY input reclaims ownership.
-    click(784, 277)
+    click(784, 264)
     wait(lambda: pref().get("line_height") == 20, "restore +20% failed")
     desk.key("Escape", "Escape", "Escape")
     ready, received = work / "raw-ready", work / "mouse.bin"
@@ -154,17 +154,18 @@ try:
     desk.key("Return")
     wait(ready.exists, "raw program did not start")
     wait(lambda: size()["owner"] == wide["owner"], "explicit input did not reclaim ownership")
-    desk.x("mousemove", "--window", window, round(8 + 20.5 * 10.8), round(60 + 3.5 * 26))
+    x0, y0 = accept.grid_origin()
+    desk.x("mousemove", "--window", window, round(x0 + 20.5 * 10.8), round(y0 + 3.5 * 26))
     desk.x("click", 1)
     desk.capture(window, "grid-metrics-20-forced-bar")
     wait(received.exists, "raw program did not finish")
     assert received.read_bytes() == b"\x1b[<0;21;4M\x1b[<0;21;4m", received.read_bytes()
     print("PASS real PTY mouse reports use the adjusted cell geometry", flush=True)
     # Selection uses those same cells; copy-on-selection/PRIMARY stay off.
-    desk.x("mousemove", "--window", window, round(8 + 2.1 * 10.8), round(60 + 1.5 * 26))
+    desk.x("mousemove", "--window", window, round(x0 + 2.1 * 10.8), round(y0 + 1.5 * 26))
     desk.x("mousedown", 1)
-    desk.x("mousemove", "--window", window, round(8 + 5 * 10.8), round(60 + 1.5 * 26))
-    desk.x("mousemove", "--window", window, round(8 + 9.8 * 10.8), round(60 + 1.5 * 26))
+    desk.x("mousemove", "--window", window, round(x0 + 5 * 10.8), round(y0 + 1.5 * 26))
+    desk.x("mousemove", "--window", window, round(x0 + 9.8 * 10.8), round(y0 + 1.5 * 26))
     desk.x("mouseup", 1)
     desk.capture(window, "grid-metrics-20-selection")
     # The real installed-font catalog, not the headless list fixture. No choice is saved.

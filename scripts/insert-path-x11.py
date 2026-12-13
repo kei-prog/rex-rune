@@ -56,8 +56,15 @@ def capture(name):
     original = work / "captures" / f"{name}.png"
     subprocess.run(["import", "-window", window, str(original)], env=desk.env, check=True)
     ocr = work / "captures" / f"{name}-ocr.png"
-    subprocess.run(["magick", str(original), "-resize", "300%", "-colorspace", "Gray", "-negate", str(ocr)], check=True)
-    words = subprocess.check_output(["tesseract", str(ocr), "stdout"], text=True, stderr=subprocess.DEVNULL)
+    # The PTY behind the popup echoes the fixture directory "rex-m31-recents".
+    # Only read the centered popup when checking the Recent heading or folder rows.
+    crop = []
+    if name in ("go-browser", "recents-640", "recents-1024", "recents-disabled"):
+        height = 134 if name == "go-browser" else 230
+        crop = ["-gravity", "North", "-crop", f"448x{height}+0+62", "+repage"]
+    subprocess.run(["magick", str(original), *crop, "-resize", "300%", "-colorspace", "Gray", "-negate", str(ocr)], check=True)
+    mode = ["--psm", "6"] if crop else []
+    words = subprocess.check_output(["tesseract", str(ocr), "stdout", *mode], text=True, stderr=subprocess.DEVNULL)
     (work / "captures" / f"{name}.txt").write_text(words)
     return words
 

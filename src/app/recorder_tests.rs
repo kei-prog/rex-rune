@@ -160,6 +160,13 @@ fn a_recorded_key_works_at_once_survives_a_restart_and_never_touches_shortcuts_j
 
     ctrl_shift_key(&mut rt, 'j');
     assert_eq!(typed(&rt), ["ctrl+shift+j"]);
+    settle(&mut rt);
+    let cap = rect(&rt, "shortcut-readout");
+    let cancel = rect(&rt, "shortcut-cancel");
+    assert!(
+        cap[2] > 40. && cap[0] + cap[2] + 24. < cancel[0],
+        "{cap:?} {cancel:?}"
+    );
     assert!(status(&rt).starts_with("Enter saves"), "{}", status(&rt));
     assert!(has(&rt, "shortcut-save"));
     // Nothing is in effect until it is saved.
@@ -254,6 +261,20 @@ fn a_recorded_key_works_at_once_survives_a_restart_and_never_touches_shortcuts_j
         !rt.state.settings.recorded_shortcuts.is_empty(),
         "asked first"
     );
+    assert_settings_under(&rt);
+    let scroll = rt.state.settings_nav.offset().get();
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert_eq!(rt.state.settings_nav.offset().get(), scroll);
+    assert!(
+        focused(&rt).is_some_and(|p| p.ends_with(MENU)),
+        "{:?}",
+        focused(&rt)
+    );
+    click(&mut rt, MENU);
+    settle(&mut rt);
+    rt.update(|s, tx| s.perform(Intent::Shortcuts(recorder::Menu::ResetAll), tx));
+    settle(&mut rt);
     // Return keeps them: the default button is Keep shortcuts.
     press(&mut rt, Key::Enter);
     settle(&mut rt);
@@ -502,6 +523,23 @@ fn escape_cancel_and_a_press_elsewhere_leave_the_keymap_as_it_was() {
     rt.update(|s, _| s.open_section(SettingsSection::About));
     assert!(rt.state.recorder.is_none());
     std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_second_press_on_the_binding_does_not_remove_it() {
+    let mut rt = open(workspace());
+    rt.update(|s, _| s.shortcut_filter = rune::TextEdit::new("Zoom pane"));
+    settle(&mut rt);
+    let [left, top, width, height] = rect(&rt, "shortcut-key:pane.zoom:0");
+    let (x, y) = (left + width - 42., top + height / 2.);
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert!(has(&rt, "shortcut-remove"));
+        assert!(rt.state.settings.recorded_shortcuts.is_empty());
+        assert!(runs(&rt.state, &["ctrl+shift+enter"]).is_some());
+    }
 }
 
 #[test]
@@ -854,14 +892,44 @@ fn four_chords_fit_the_recorder_and_saved_row_at_minimum_size() {
         ctrl_shift_key(&mut rt, c);
     }
     let field = rect(&rt, FIELD);
+    assert!((144. ..=208.).contains(&field[2]) && field[3] == 28.);
+    let title = rect(&rt, "shortcut-recording-title");
+    assert!(
+        title[2] >= 180. && title[0] + title[2] <= field[0],
+        "{title:?} beside {field:?}"
+    );
+    let save = rect(&rt, "shortcut-save");
+    assert!(save[1] >= field[1] + field[3] && save[3] == 22.);
     let readout = rect(&rt, "shortcut-readout");
     assert!(readout[0] >= field[0] && readout[0] + readout[2] <= field[0] + field[2]);
     press(&mut rt, Key::Enter);
     settle(&mut rt);
     let frame = rect(&rt, "shortcut:client.tab.previous_global");
     let keys = rect(&rt, "shortcut-key:client.tab.previous_global:0");
+    assert!(frame[3] <= 56. && keys[2] <= 168., "{frame:?} {keys:?}");
+    assert_eq!(
+        element_text(&rt, "shortcut-key:client.tab.previous_global:0")
+            .iter()
+            .filter(|word| *word == "›")
+            .count(),
+        3
+    );
     assert!(keys[0] >= frame[0] && keys[0] + keys[2] <= frame[0] + frame[2]);
     assert!(keys[1] >= frame[1] && keys[1] + keys[3] <= frame[1] + frame[3]);
+    rt.update(|_, tx| tx.scroll_into_view("shortcut-key:client.tab.previous_global:0"));
+    settle(&mut rt);
+    let keys = rect(&rt, "shortcut-key:client.tab.previous_global:0");
+    let (x, y) = (keys[0] + keys[2] - 130., keys[1] + 14.);
+    assert!(x >= keys[0], "{keys:?}");
+    let generation = rt.state.keymap_generation;
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        let remove = rect(&rt, "shortcut-remove");
+        assert!(remove[0] + remove[2] <= keys[0]);
+        assert_eq!(rt.state.keymap_generation, generation);
+    }
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 

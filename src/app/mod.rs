@@ -71,6 +71,7 @@ mod ssh_install;
 mod ssh_setup;
 mod stats;
 mod tab_icons;
+mod tab_rail;
 mod tabs;
 mod term;
 mod terminal_list;
@@ -153,7 +154,8 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             .child(sidebar::sidebar_edge(s));
     }
     // Device pixels per point, so terminal box drawing lands on whole pixels.
-    body = body.child(panes::area(s, cx.env().scale * scale));
+    let mut toasts = dialogs::toasts(s, viewport);
+    body = body.child(panes::area(s, cx.env().scale * scale, &mut toasts));
     let mut root = el()
         .key("root")
         .absolute(0., 0.)
@@ -176,7 +178,9 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             toolbar::toolbar(s)
         }
     };
-    if toolbar_reveal::shows_title_strip(s) {
+    if toolbar_reveal::shows_title_strip(s)
+        && toolbar_reveal::placement(s) == toolbar_reveal::Placement::None
+    {
         root = root.child(title_row::title_strip(s).absolute(0., 0.));
     }
     root = match toolbar_reveal::placement(s) {
@@ -185,11 +189,21 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         // The title strip draws them.
         toolbar_reveal::Placement::None if toolbar_reveal::shows_title_strip(s) => root,
         toolbar_reveal::Placement::None => {
-            root.children(toolbar::floating_status(s).map(toolbar_reveal::sequence_float))
+            root.children(toolbar::floating_status(s).map(|status| {
+                let status = if let Some(stack) = &toasts
+                    && s.settings.notice_position == rex_rune::settings::NoticePosition::TopRight
+                {
+                    status.max_w(stack.status_room())
+                } else {
+                    status
+                };
+                s.rearrange
+                    .measure_status(toolbar_reveal::sequence_float(status))
+            }))
         }
     };
-    if let Some(toasts) = dialogs::toasts(s) {
-        root = root.child(toasts);
+    if let Some(toasts) = toasts {
+        root = root.child(toasts.place(s, viewport));
     }
     let open = match &s.panel {
         Some(panel) if matches!(panel.kind, panel::PanelKind::Fonts(_)) => {
@@ -386,6 +400,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         s.last_tab = reveal;
         changed = true;
     }
+    changed |= s.reveal_slot_tabs(tx);
     if s.expire_notices() {
         changed = true;
     }

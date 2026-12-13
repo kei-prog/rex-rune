@@ -267,6 +267,7 @@ pub fn section(s: &Workspace) -> El {
                 "Automatic update checks",
                 toggle_detail,
                 Switch::new(switch_on)
+                    .flat()
                     .label("Check for updates automatically")
                     .hide_label()
                     .disabled(!auto_allowed)
@@ -298,12 +299,15 @@ pub fn section(s: &Workspace) -> El {
                 Pill::Primary,
                 |s, tx| s.restart_after_update(tx),
             )
+        } else if matches!(u.installation, Installation::Failed(_)) {
+            settings_kit::state_chip(
+                "updates-install-failed",
+                "Failed",
+                settings_kit::ChipTone::Attention,
+                &detail,
+            )
         } else {
-            value(if matches!(u.installation, Installation::Working(_)) {
-                "Updating…"
-            } else {
-                "Not installed"
-            })
+            value("Updating…")
         };
         sections.push(settings_kit::section(
             "Installation",
@@ -318,29 +322,35 @@ pub fn section(s: &Workspace) -> El {
         let notes_url = avail.notes_url.clone();
         let version_for_dismiss = avail.version.clone();
         let can_install = u.can_install(&avail);
-        let mut actions = col().gap(8.);
-        if can_install && !u.installation.busy() && !u.checking {
-            actions = actions.child(button(
-                "updates-install-now",
-                "Update now",
-                Pill::Primary,
-                |s, _| {
-                    s.install_update_now();
-                },
-            ));
-        }
-        actions = actions.child(button(
-            "updates-whats-new",
-            "What's new",
-            Pill::Neutral,
-            move |s, _| s.open_link(notes_url.clone()),
-        ));
-        if !avail.dismissed {
-            actions = actions.child(button(
-                "updates-dismiss",
-                "Dismiss for this version",
+        let mut actions = row_frame(false)
+            .gap(8.)
+            .key("updates-actions")
+            .child(button(
+                "updates-whats-new",
+                "What's new",
                 Pill::Neutral,
-                move |s, _| s.dismiss_update_version(&version_for_dismiss),
+                move |s, _| s.open_link(notes_url.clone()),
+            ));
+        if !avail.dismissed {
+            actions = actions.child(
+                button("updates-dismiss", "Dismiss", Pill::Neutral, move |s, _| {
+                    s.dismiss_update_version(&version_for_dismiss)
+                })
+                .label("Dismiss for this version")
+                .help("Dismiss for this version"),
+            );
+        }
+        if can_install && !u.installation.busy() && !u.checking {
+            let retry = matches!(u.installation, Installation::Failed(_));
+            actions = actions.child(el().grow(1.)).child(settings_kit::on_return(
+                pill(
+                    "updates-install-now",
+                    if retry { "Retry" } else { "Update now" },
+                    Pill::Primary,
+                    28.,
+                    |s, _| s.install_update_now(),
+                ),
+                |s, _| s.install_update_now(),
             ));
         }
         let detail = match &avail.unsupported_floor {
@@ -354,7 +364,7 @@ pub fn section(s: &Workspace) -> El {
             setting(
                 &format!("Rex Rune {}", rex_rune::format_version(&avail.version)),
                 &detail,
-                actions,
+                el(),
             )
             .key("updates-available-row"),
         ];
@@ -367,8 +377,8 @@ pub fn section(s: &Workspace) -> El {
                         words("Upgrade command", "").child(
                             text(cmd)
                                 .font(mono(11.5))
-                                .color(rgb(muted()))
-                                .wrap()
+                                .color(rgb(muted_on_card_inset()))
+                                .wrap_anywhere()
                                 .selectable(true),
                         ),
                     )
@@ -383,6 +393,7 @@ pub fn section(s: &Workspace) -> El {
                     )),
             );
         }
+        rows.push(actions);
         sections.push(settings_kit::section("Available update", [card(rows)]));
     }
 
@@ -391,6 +402,7 @@ pub fn section(s: &Workspace) -> El {
             "Install updates automatically",
             "Install verified updates after a check and offer restart. Never restarts for you. Requires automatic checks.",
             Switch::new(s.settings.updates.install_automatically)
+                .flat()
                 .label("Install updates automatically").hide_label()
                 .disabled(!switch_on)
                 .on_toggle(|s: &mut Workspace| {
@@ -403,7 +415,7 @@ pub fn section(s: &Workspace) -> El {
 }
 
 /// Non-blocking toast card for an available update, with What's new, Updates…, and Dismiss.
-pub fn toast_card(s: &Workspace) -> Option<El> {
+pub fn toast_card(s: &Workspace) -> Option<(El, f32)> {
     let avail = s.updates.visible_notice(s.settings.updates.check)?;
     let guidance = s.updates.guidance(&avail.version);
     let summary = match &avail.unsupported_floor {
@@ -417,12 +429,14 @@ pub fn toast_card(s: &Workspace) -> Option<El> {
     let version = avail.version;
     let version_dismiss = version.clone();
 
-    Some(
+    // The icon, button, gaps and side padding leave 260 pt for the summary.
+    let lines = rune::text::measure(&summary, &[], ui(12.5), Some(260.)).1;
+    Some((
         glass(
             col()
                 .key("toast-update")
                 .role("status")
-                .w_full()
+                .w(340.)
                 .pl(14.)
                 .pr(8.)
                 .py(10.)
@@ -430,7 +444,6 @@ pub fn toast_card(s: &Workspace) -> Option<El> {
             12.,
             false,
         )
-        .fill(rgb(popover()).alpha(0.96))
         .transition(pop_in())
         .preserve_focus_on_press(true)
         .child(
@@ -438,12 +451,9 @@ pub fn toast_card(s: &Workspace) -> Option<El> {
                 .w_full()
                 .gap(10.)
                 .center_y()
-                .child(
-                    el().size(7., 7.)
-                        .radius(3.5)
-                        .fill(rgb(accent()))
-                        .box_shadow(shadow(0., 0., 8., rgb(accent()).alpha(0.6))),
-                )
+                .child(super::dialogs::notice_icon(
+                    super::workspace::NoticeTone::Update,
+                ))
                 .child(
                     text(summary)
                         .font(ui(12.5))
@@ -471,7 +481,7 @@ pub fn toast_card(s: &Workspace) -> Option<El> {
         )
         .child(
             row()
-                .pl(17.)
+                .pl(24.)
                 .gap(8.)
                 .center_y()
                 .child(
@@ -499,7 +509,8 @@ pub fn toast_card(s: &Workspace) -> Option<El> {
                     .preserve_focus_on_press(true),
                 ),
         ),
-    )
+        lines.max(24.) + 20. + 8. + 24.,
+    ))
 }
 
 impl Workspace {

@@ -1,5 +1,5 @@
 //! Activity is an index, not a read receipt or a subscription.
-use super::pane_verb_tests::{Camera, framed_terminal};
+use super::pane_verb_tests::{Camera, framed_terminal, rect};
 use super::*;
 use crate::app::{
     actions,
@@ -7,7 +7,7 @@ use crate::app::{
     notify::NoteTarget,
 };
 use rex_rune::connection::activity::{BlockedKind, ProgramState, StatusRecord};
-use rex_rune::settings::ActivityView;
+use rex_rune::settings::{ActivityView, TabPosition};
 use serde_json::{Value, json};
 
 pub(super) fn fixture() -> (Workspace, Vec<flume::Receiver<HostCommand>>) {
@@ -64,6 +64,235 @@ pub(super) fn fixture() -> (Workspace, Vec<flume::Receiver<HostCommand>>) {
     }
     (ws, receivers)
 }
+#[test]
+fn polled_activity_and_finder_reveal_the_whole_row_above_the_fade() {
+    for size in [(640., 480.), (1280., 800.)] {
+        for view in [
+            Some(ActivityView::Priority),
+            Some(ActivityView::Session),
+            None,
+        ] {
+            let (mut ws, _rx) = fixture();
+            ws.chrome.palette = crate::app::theme::palette_of(
+                &rex_rune::settings::ChromeTheme::from_id("catppuccin_latte"),
+            );
+            let model = &mut ws.hosts[0].model;
+            let windows = &mut model.views.get_mut("other").unwrap().windows;
+            let build = windows[0].clone();
+            for i in 0..24 {
+                let mut extra = build.clone();
+                extra.window_id = Some(format!("build-{i}"));
+                windows.push(extra);
+            }
+            if let Some(view) = view {
+                ws.settings.activity_view = view;
+                ws.show_activity();
+            } else {
+                ws.set_tab_position(TabPosition::ByState);
+                ws.switch_or_find();
+            }
+            let mut rt = polled_runtime_at(ws, size);
+            settle(&mut rt);
+            // The finder initially follows the focused terminal.
+            rt.update(|s, _| s.select_row(0));
+            settle(&mut rt);
+            let entries = rt.state.entries();
+            assert!(entries.len() > 24);
+            let panel = rt.state.panel.as_ref().unwrap();
+            let key = |i: usize| panel.entry_key(i, entries[i].id.as_deref());
+            let single = view == Some(ActivityView::Session);
+            assert_eq!(entries[0].group_icon.is_some(), single);
+            let first = super::tab_icon_tests::element(&rt, &key(0));
+            assert_eq!(first.rect[3], if single { 36. } else { 44. });
+            let prefix = format!("{}/", first.path);
+            let word = |text: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| {
+                        !e.exiting && e.path.starts_with(&prefix) && e.text.as_deref() == Some(text)
+                    })
+                    .unwrap_or_else(|| panic!("missing {text} on {view:?}"))
+            };
+            let state = word("Needs approval");
+            assert!(
+                (first.rect[0] + first.rect[2] - state.rect[0] - state.rect[2] - 9.).abs() < 1.,
+                "a chevron column displaced the word in {view:?}"
+            );
+            let p = &rt.state.chrome.palette;
+            assert_eq!(
+                state.text_color,
+                Some(crate::app::theme::rgb(p.warning_on_chip))
+            );
+            let place = &entries[0].activity.as_ref().unwrap().place;
+            if !place.is_empty() {
+                assert_eq!(
+                    word(place).text_color,
+                    Some(crate::app::theme::rgb(p.muted_on_selected))
+                );
+            }
+            let list = rect(&rt, "results-scroll");
+            let bottom = list[1] + list[3];
+            let last = entries.len() - 1;
+            let targets = [(last - 3, key(last - 3)), (last, key(last))];
+            assert!(rect(&rt, &targets[0].1)[1] > bottom);
+            for (i, key) in targets {
+                rt.update(|s, _| s.select_row(i));
+                settle(&mut rt);
+                let row = rect(&rt, &key);
+                assert!(
+                    row[1] >= list[1] && row[1] + row[3] <= bottom - 11.9,
+                    "{size:?} {view:?} {i}: {row:?} on {list:?}"
+                );
+            }
+        }
+    }
+}
+
+fn last_blocked_tab() -> (Runtime<Workspace>, Vec<flume::Receiver<HostCommand>>) {
+    let (mut ws, rx) = fixture();
+    ws.hosts[1].model.connected = false;
+    ws.unseen_done.clear();
+    ws.unseen_bells.clear();
+    let model = &mut ws.hosts[0].model;
+    model.activity.retain(|id, _| id == "blocked");
+    let windows = &mut model.views.get_mut("s").unwrap().windows;
+    let blocked = windows[1].clone();
+    for i in 1..12 {
+        let mut extra = blocked.clone();
+        extra.window_id = Some(format!("blocked-{i}"));
+        windows.push(extra);
+    }
+    ws.settings.activity_view = ActivityView::Session;
+    ws.show_activity();
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    assert_eq!(rt.state.entries().len(), 12);
+    for _ in 1..12 {
+        press(&mut rt, Key::Down);
+    }
+    settle(&mut rt);
+    (rt, rx)
+}
+
+#[test]
+fn polled_activity_reveals_the_same_last_tab_after_regrouping() {
+    let (mut rt, _rx) = last_blocked_tab();
+    let last = target(&rt.state, 0, "s", "blocked-11");
+    let check = |rt: &Runtime<Workspace>, height| {
+        assert_eq!(rt.state.activity_selection().as_ref(), Some(&last));
+        let [_, top, _, h] = rect(rt, "results-scroll");
+        let [_, y, _, row] = rect(rt, "entry:11");
+        assert_eq!(row, height);
+        assert!(
+            y >= top && y + row <= top + h - 11.9,
+            "{y} + {row} on {top} + {h}"
+        );
+    };
+    check(&rt, 36.);
+    press(&mut rt, Key::Tab);
+    settle(&mut rt);
+    check(&rt, 44.);
+    std::fs::remove_file(&rt.state.settings_path).unwrap();
+}
+
+#[test]
+fn regrouping_under_a_parked_pointer_keeps_the_keyboard_target_until_motion() {
+    for click_after_move in [false, true] {
+        let (mut rt, rx) = last_blocked_tab();
+        let [left, top, w, h] = rect(&rt, "results-scroll");
+        let (x, y) = (left + w / 2., top + h - 94.);
+        rt.pointer_move(x, y);
+        settle(&mut rt);
+        let hovered = rt.state.panel.as_ref().unwrap().selected;
+        assert!(hovered < 11);
+        for _ in hovered..11 {
+            press(&mut rt, Key::Down);
+        }
+        settle(&mut rt);
+        let last = target(&rt.state, 0, "s", "blocked-11");
+        assert_eq!(rt.state.activity_selection().as_ref(), Some(&last));
+        press(&mut rt, Key::Tab);
+        settle(&mut rt);
+        assert_eq!(rt.state.activity_selection(), Some(last));
+        let row = super::tab_icon_tests::element(&rt, "entry:11");
+        let [_, top, _, h] = rect(&rt, "results-scroll");
+        assert_eq!(row.rect[3], 44.);
+        assert!(row.rect[1] >= top && row.rect[1] + 44. <= top + h - 11.9);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.rect == row.rect && e.border_color.is_some())
+        );
+        let [left, top, w, h] = rect(&rt, "entry:10");
+        assert!(x >= left && x + 1. < left + w && y >= top && y < top + h);
+        let expected = if click_after_move {
+            rt.pointer_move(x + 1., y);
+            settle(&mut rt);
+            assert_eq!(
+                rt.state.activity_selection(),
+                Some(target(&rt.state, 0, "s", "blocked-10"))
+            );
+            rt.pointer_down(x + 1., y);
+            rt.pointer_up(x + 1., y);
+            "blocked-10"
+        } else {
+            press(&mut rt, Key::Enter);
+            "blocked-11"
+        };
+        settle(&mut rt);
+        let navigated: Vec<_> = rx[0]
+            .try_iter()
+            .filter_map(|cmd| match cmd {
+                HostCommand::Navigate {
+                    session, window, ..
+                } => Some((session, window)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(navigated, [("s".into(), Some(expected.into()))]);
+        assert!(
+            !rx[1]
+                .try_iter()
+                .any(|c| matches!(c, HostCommand::Navigate { .. }))
+        );
+        std::fs::remove_file(&rt.state.settings_path).unwrap();
+    }
+}
+
+#[test]
+fn activity_ignores_held_motion_and_touch_panning_without_activating_rows() {
+    use rune::TouchPhase::*;
+    let (mut rt, rx) = last_blocked_tab();
+    let [left, top, w, h] = rect(&rt, "results-scroll");
+    let (x, y) = (left + w / 2., top + h - 30.);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - 100.);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.activity_selection(),
+        Some(target(&rt.state, 0, "s", "blocked-11"))
+    );
+    // Rune sends a free move on mouse release. It must not trigger a press.
+    rt.pointer_up(x, y - 100.);
+    settle(&mut rt);
+    let selected = rt.state.activity_selection().unwrap();
+    let before = rect(&rt, "results")[1];
+    rt.touch(1, Started, x, y - 150., 0.);
+    for i in 1..=6 {
+        rt.touch(1, Moved, x, y - 150. + i as f32 * 20., f64::from(i) * 0.02);
+        rt.frame(1. / 60.);
+    }
+    rt.touch(1, Ended, x, y - 30., 0.15);
+    settle(&mut rt);
+    assert!(rect(&rt, "results")[1] > before);
+    assert_eq!(rt.state.activity_selection(), Some(selected));
+    assert!(
+        !rx.iter()
+            .flat_map(|r| r.try_iter())
+            .any(|c| matches!(c, HostCommand::Navigate { .. }))
+    );
+}
+
 #[test]
 fn swept_status_is_visible_but_is_not_news_or_a_done_latch() {
     for (state, word, chip) in [
@@ -138,6 +367,39 @@ fn coverage_only_names_current_gaps_and_disconnected_hosts() {
     );
     ws.hosts[0].model.connected = false;
     assert_eq!(ws.activity_coverage(), "2 hosts are not connected.");
+}
+
+#[test]
+fn inspecting_empty_activity_only_reports_the_cached_coverage() {
+    let (mut ws, rx) = fixture();
+    for host in &mut ws.hosts {
+        host.model.activity.clear();
+    }
+    ws.unseen_done.clear();
+    let bells = ws.unseen_bells.clone();
+    ws.show_activity();
+    let mut rt = runtime_at(ws, (640., 480.));
+    for (online, reading, incomplete) in [
+        (true, true, false),
+        (true, false, true),
+        (false, false, false),
+        (true, false, false),
+    ] {
+        rt.update(|s, _| {
+            s.hosts[1].model.connected = online;
+            for host in &mut s.hosts {
+                host.model.activity_reading = reading;
+                host.model.activity_incomplete = incomplete;
+            }
+        });
+        settle(&mut rt);
+        let clean = online && !reading && !incomplete;
+        assert_eq!(shown(&rt, "Nothing needs you."), clean);
+        assert_eq!(shown(&rt, "No activity reported yet."), !clean);
+        assert_eq!(rt.state.unseen_bells, bells);
+        assert!(rt.state.unseen_done.is_empty());
+        assert!(rx.iter().all(flume::Receiver::is_empty));
+    }
 }
 
 #[test]
@@ -1028,11 +1290,7 @@ fn empty_filter_and_pointer_selection_use_the_shared_popup() {
         s.show_activity();
     });
     settle(&mut rt);
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| e.text.as_deref() == Some("Nothing needs you."))
-    );
+    assert!(shown(&rt, "No activity reported yet."));
     assert!(rt.state.entries().is_empty());
 }
 

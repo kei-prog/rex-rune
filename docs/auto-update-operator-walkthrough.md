@@ -21,7 +21,7 @@ Each step is marked **[Agent]** (an agent can do it alone) or **[User]** (only t
 
 | When | What | Why only the owner |
 | --- | --- | --- |
-| Every release | One click: approve the `release` environment for the tag's run. | It is the control that guards the signing keys. |
+| Every release (when a required reviewer is configured) | One click: approve the `release` environment for the tag's run. | Guards the signing keys when enabled (currently no required reviewer is configured). |
 | Once (after PR U2) | Add two DNS records for `pkg.shuv.dev`. | DNS ownership. |
 | Once (after PR U2) | Run one script on the offline machine and hand over three files. | The OpenPGP primary key never touches an online machine. |
 | Once per machine, optional | `sudo` to move a machine from the user install to the pacman package. | Root on the owner's machines. |
@@ -78,9 +78,9 @@ Built today. Steps 1 to 5 can run any time; step 6 starts the clock.
    git tag -a vX.Y.Z -m 'Rex Rune X.Y.Z' && git push origin vX.Y.Z
    ```
 
-7. **CI builds and attests.** Both architectures are rebuilt and tested, the `attest` job records provenance for the packages, and `publish` stops at the `release` environment.
-8. **[Agent] Post the pre-approval summary to the queue:** the tag and its commit; that the commit is on `master` (`git merge-base --is-ancestor vX.Y.Z origin/master`); what changed in the pipeline since the last release (`git diff vPREV..vX.Y.Z --stat -- .github scripts packaging`); the build and attestation results; the run's URL.
-9. **[User] Approve.** Open the run, choose **Review deployments**, tick `release`, **Approve and deploy**. A pending approval lapses after 30 days.
+7. **CI builds and attests.** Both architectures are rebuilt and tested, the `attest` job records provenance for the packages, and `publish` enters the `release` environment (proceeding automatically while no required reviewer is configured, or pausing for approval if one is added).
+8. **[Agent] Post the pre-approval summary to the queue** (only while a required reviewer is configured; today `publish` does not wait for it)**:** the tag and its commit; that the commit is on `master` (`git merge-base --is-ancestor vX.Y.Z origin/master`); what changed in the pipeline since the last release (`git diff vPREV..vX.Y.Z --stat -- .github scripts packaging`); the build and attestation results; the run's URL.
+9. **[User] Approve** (only while a required reviewer is configured)**.** Open the run, choose **Review deployments**, tick `release`, **Approve and deploy**. A pending approval lapses after 30 days.
 10. **CI signs and publishes.** In `publish`, in this order:
     - writes `SHA256SUMS` and `latest.json`, and saves both as `unsigned-release-metadata`;
     - signs both with the CI minisign key;
@@ -172,8 +172,10 @@ Configured by the agent on 2026-11-10 (PST):
 - Account-level Pages domain verification TXT:
   `_github-pages-challenge-shuv1337.pkg.shuv.dev`. **Keep this record.**
 - `github-pages` permits `master` (bootstrap) and `v*` tags; administrator bypass
-  is off. The signing `release` environment still permits **only v* tags**,
-  requires shuv1337's review, and disallows administrator bypass.
+  is off. The signing `release` environment was configured on 2026-11-10 to permit
+  **only v* tags**, require shuv1337's review, and disallow administrator bypass;
+  currently it keeps only `v*` tags and no administrator bypass, with no
+  required reviewer configured.
 - Public certificate: `packaging/keys/rex-linux-archive-key.asc`, also on the site.
   Primary: **4BC4B85F4AF37FA0D834B0B52B192F3817340BAB**.
   Signing subkey: **55B8D5A1BB0A48B766F0323FB588FF9861CADE75**.
@@ -324,8 +326,8 @@ A later `mise run install` creates a source install and shadows the package agai
    ```
 
    A withdrawal requires at least one other eligible version; otherwise the
-   rebuild fails and retains the last deployed site. The required reviewer
-   approves the signing environment. Never replay an old site artifact after
+   rebuild fails and retains the last deployed site. If a required reviewer is
+   configured, they approve the signing environment. Never replay an old site artifact after
    a withdrawal; rebuild from the releases with the exclusion instead.
 5. CI's `Arch repository tests` workflow (also required by Binary release)
    uses throwaway keys and two fixture versions in an x86_64 Arch container:
@@ -526,8 +528,8 @@ All **[Agent]**, read-only, about ten minutes. Report only what is wrong.
    gh run list --repo "$repo" --workflow release.yml --status waiting
    ```
 
-   Expect: no administrator bypass; reviewer `shuv1337`; only `v*` tags; the secret names from section 9 and no others; both tag rulesets active; nothing waiting.
-4. **Recent release runs:** each tag run was approved by the owner, and none ran from a ref other than a `v*` tag.
+   Expect: no administrator bypass; no required reviewer configured (or reviewer `shuv1337` if re-added); only `v*` tags; the secret names from section 9 and no others; both tag rulesets active; nothing waiting.
+4. **Recent release runs:** each tag run was approved by the owner while a required reviewer was configured, and none ran from a ref other than a `v*` tag.
 5. **The install script** (after PR U1): section 3, steps 3 and 4.
 6. **The site** (after PR U2):
 

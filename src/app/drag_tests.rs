@@ -269,7 +269,10 @@ fn sidebar_tabs_reorder_and_transfer_but_never_to_another_hosts_matching_id() {
         down(&mut rt, from);
         motion(&mut rt, to);
         assert!(has(&rt, "session-target:0:second"));
+        assert_eq!(element_text(&rt, "session-move:0:second"), ["Move"]);
+        assert_eq!(element(&rt, "session:0:second").fill.a, 0.10);
         motion(&mut rt, other);
+        assert!(!has(&rt, "session-move:0:second"));
         assert!(!has(&rt, "session-target:0:second"));
         assert!(!has(&rt, "session-target:1:second"));
         up(&mut rt, other);
@@ -388,6 +391,12 @@ fn switcher_rows_reorder_their_hosts_sessions_with_the_sidebars_request_and_stay
             down(&mut rt, from);
             motion(&mut rt, first);
             let bar = element(&rt, "drag-insertion");
+            for button in ["rename", "close"] {
+                assert!(!has(
+                    &rt,
+                    &format!("{button}:{}", source.trim_start_matches("entry:"))
+                ));
+            }
             let list = element(&rt, "results-scroll").rect;
             assert!((bar.rect[3] - 2. * scale).abs() < 0.01, "{:?}", bar.rect);
             assert!(bar.inert);
@@ -401,6 +410,15 @@ fn switcher_rows_reorder_their_hosts_sessions_with_the_sidebars_request_and_stay
             let at = |key: &str| drawn.iter().position(|e| e.key.as_deref() == Some(key));
             assert!(at("drag-insertion") > at("menu-surface"));
             assert!((element(&rt, &source).opacity - 0.55).abs() < 0.001);
+            let button = |e: &ElementInfo| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("rename:") || key.starts_with("close:"))
+            };
+            assert!(!drawn.iter().any(|e| !e.exiting && button(e)));
+            // The previous highlight may still be exiting on the first frame.
+            settle(&mut rt);
+            assert!(!rt.elements().iter().any(button));
             // Cues only: no row moved, and the highlight stays on the row being held, so
             // no row under the pointer lights up like a drop target.
             assert_eq!(
@@ -489,6 +507,12 @@ fn a_short_press_in_the_switcher_still_switches_and_its_buttons_never_arm_a_drag
     let over = at(&rt, &row, 0.4, 0.5);
     motion(&mut rt, over);
     let index = row.trim_start_matches("entry:");
+    for button in ["rename", "close"] {
+        assert_eq!(
+            &element(&rt, &format!("{button}:{index}")).rect[2..],
+            &[26., 26.]
+        );
+    }
     let pencil = at(&rt, &format!("rename:{index}"), 0.5, 0.5);
     let above = at(&rt, &switcher_row(&rt, 0, "s"), 0.5, 0.22);
     down(&mut rt, pencil);
@@ -655,6 +679,53 @@ fn a_switcher_list_that_reorders_under_a_held_row_drops_nothing() {
         let over = at(&rt, &switcher_row(&rt, 0, "second"), 0.4, 0.5);
         motion(&mut rt, over);
         assert_eq!(lit(&rt), switcher_row(&rt, 0, "second"), "moves={moves}");
+    }
+}
+
+#[test]
+fn sidebar_switcher_drag_can_leave_the_popup_but_not_the_window() {
+    for leave_window in [false, true] {
+        let (s, rx) = workspace_for_drag(true, false);
+        let mut rt = polled_runtime_at(s, (640., 480.));
+        settle(&mut rt);
+        click(&mut rt, "session-search");
+        settle(&mut rt);
+        assert!(switcher_open(&rt));
+        let from = at(&rt, &switcher_row(&rt, 0, "second"), 0.4, 0.5);
+        let to = at(&rt, &switcher_row(&rt, 0, "s"), 0.4, 0.22);
+        let menu = element(&rt, "menu-surface").rect;
+        let outside = (menu[0] + menu[2] + 40., from.1);
+        assert!(outside.0 < 640.);
+        down(&mut rt, from);
+        motion(&mut rt, outside);
+        settle(&mut rt);
+        assert!(rt.state.rearrange.holding());
+        assert!(!has(&rt, "drag-insertion"));
+        motion(&mut rt, to);
+        settle(&mut rt);
+        assert!(has(&rt, "drag-insertion"));
+        assert!(commands(&rx).is_empty());
+        if leave_window {
+            rt.pointer_leave();
+            settle(&mut rt);
+            assert!(!rt.state.rearrange.holding());
+            assert!(!has(&rt, "drag-insertion"));
+        }
+        up(&mut rt, to);
+        if leave_window {
+            assert!(commands(&rx).is_empty());
+        } else {
+            assert_eq!(
+                commands(&rx),
+                [(
+                    EPOCH,
+                    "session.move",
+                    json!({"session_id":"second", "before_session_id":"s"})
+                )]
+            );
+        }
+        assert!(switcher_open(&rt));
+        assert_eq!(rt.state.model().sessions[1].session_id, "second");
     }
 }
 
@@ -1032,7 +1103,7 @@ fn pane_header_swaps_tiled_panes_but_buttons_and_floating_headers_do_not_arm_it(
     let ring = element(&rt, "pane-drop-target:block:c");
     assert!(ring.inert);
     assert_eq!(ring.fill.a, 0.10);
-    assert_eq!(element(&rt, "pane-header:block:b").opacity, 0.85);
+    assert_eq!(element(&rt, "pane-header:block:b").opacity, 0.55);
     let layout = rt.state.model().window().unwrap().clone();
     up(&mut rt, to);
     assert_eq!(
@@ -1150,6 +1221,111 @@ fn pane_resizes(rx: &flume::Receiver<HostCommand>) -> Vec<Value> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn a_double_click_requests_one_equal_server_split_and_waits_for_the_reply() {
+    for compact in [false, true] {
+        let (mut ws, rx) = workspace_for_drag(false, false);
+        if compact {
+            ws.settings.pane_density = rex_rune::settings::PaneDensity::Compact;
+        }
+        let split = &mut ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].layers[0];
+        split.layout.as_mut().unwrap().split.as_mut().unwrap().ratio = 0.63;
+        let mut rt = runtime(ws);
+        settle(&mut rt);
+        let key = "divider:block:b:block:c";
+        let divider = element(&rt, key);
+        assert_eq!(
+            divider.help.as_deref(),
+            Some("Drag to resize · Double-click to equalize")
+        );
+        assert_eq!(divider.rect[2], 10.);
+        let (x, y) = at(&rt, key, 0.5, 0.5);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        assert!(pane_resizes(&rx).is_empty());
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 1., y);
+        rt.pointer_up(x + 1., y);
+        settle(&mut rt);
+        assert_eq!(
+            pane_resizes(&rx),
+            [serde_json::json!({
+                "session_id":"s", "direction":"horizontal",
+                "before_block_id":"block:b", "after_block_id":"block:c", "ratio":0.5
+            })]
+        );
+        assert!(rt.state.drag.is_none());
+        assert_eq!(element(&rt, key).rect, divider.rect);
+    }
+}
+
+#[test]
+fn split_divider_bands_keep_capture_when_the_hover_line_unmounts() {
+    for band in ["trailing", "leading", "controls"] {
+        let (mut ws, rx) = workspace_for_drag(false, false);
+        ws.settings.pane_density = rex_rune::settings::PaneDensity::Compact;
+        ws.settings.pane_header = rex_rune::settings::PaneHeader::Always;
+        let window = &mut ws.hosts[0].model.views.get_mut("s").unwrap().windows[1];
+        window.focused_block_id = Some("block:c".into());
+        let split = window.layers[0]
+            .layout
+            .as_mut()
+            .unwrap()
+            .split
+            .as_mut()
+            .unwrap();
+        split.direction = rexrs::api::Direction::Vertical;
+        split.ratio = 0.4;
+        let mut rt = runtime_at(ws, (640., 480.));
+        settle(&mut rt);
+        let [left, top, width, height] = element(&rt, "divider:block:b:block:c").rect;
+        let seam = top + height / 2.;
+        let (x, y) = match band {
+            // Just inside the trailing pad, clear of the 6 pt window resize edge.
+            "trailing" => (left + width - 7., seam),
+            "leading" => (left + 20., seam),
+            _ => (visible_center(&rt, "pane-close:block:c").0, seam - 7.),
+        };
+        let resize = |ratio: f64| {
+            json!({
+                "session_id":"s", "direction":"vertical",
+                "before_block_id":"block:b", "after_block_id":"block:c", "ratio":ratio
+            })
+        };
+        motion(&mut rt, (x, y));
+        down(&mut rt, (x, y));
+        let mut ratio = 0.4;
+        for dy in [12., 24., 48.] {
+            motion(&mut rt, (x, y + dy));
+            let drag = rt
+                .state
+                .drag
+                .as_ref()
+                .unwrap_or_else(|| panic!("{band} lost capture"));
+            assert!(drag.ratio > ratio, "{band} stalled at {ratio}");
+            ratio = drag.ratio;
+            assert!(pane_resizes(&rx).is_empty());
+        }
+        up(&mut rt, (x, y + 48.));
+        assert!(rt.state.drag.is_none());
+        assert_eq!(pane_resizes(&rx), [resize(ratio)], "{band}");
+
+        settle(&mut rt);
+        down(&mut rt, (x, y));
+        motion(&mut rt, (x, y + 4.));
+        up(&mut rt, (x, y + 4.));
+        assert!(pane_resizes(&rx).is_empty(), "{band} resized inside slop");
+        settle(&mut rt);
+        for _ in 0..2 {
+            down(&mut rt, (x, y));
+            up(&mut rt, (x, y));
+        }
+        assert_eq!(pane_resizes(&rx), [resize(0.5)], "{band}");
+        assert!(rt.state.drag.is_none());
+    }
 }
 
 #[test]
@@ -1701,6 +1877,326 @@ mod canvas {
         up(&mut rt, edge);
         assert!(!rt.state.slots.in_workspace());
         assert!(quiet(&rx));
+    }
+
+    #[test]
+    fn an_overflowing_slot_without_paging_buttons_pans_under_a_finger() {
+        use crate::app::tests::workspaces_tests::view_of;
+        let (mut ws, rx) = two_hosts((640., 480.));
+        ws.hosts[0]
+            .model
+            .views
+            .insert("s0".into(), view_of(&["w", "second", "third"], 0));
+        let mut rt = runtime_at(ws, (640., 480.));
+        rt.update(|s, tx| {
+            s.split_workspace(rex_rune::slots::SplitAxis::Horizontal, tx);
+            s.slots.tree.set_ratio(1, 0.15);
+            s.place_slots();
+        });
+        settle(&mut rt);
+        let rail = element(&rt, "slot-tabs:0").rect;
+        assert!(rail[2] < 72. && !has(&rt, "slot-next-tabs:0"), "{rail:?}");
+        let from = visible_center(&rt, "slot-tab:0:w");
+        super::swipe(&mut rt, from, (from.0 - 78., from.1));
+        let start = element(&rt, "slot-names:0").rect[0];
+        assert!(start < rail[0] - 30., "content at {start}, rail {rail:?}");
+        assert!(quiet(&rx));
+        assert_eq!(rt.state.slots.focused, SlotId(1));
+    }
+
+    #[test]
+    fn the_top_of_a_minimum_height_slot_body_splits_upward() {
+        use rex_rune::slots::SplitAxis;
+        let (mut ws, rx) = two_hosts((640., 480.));
+        let mut tx = Tx::default();
+        ws.split_workspace(SplitAxis::Vertical, &mut tx);
+        ws.slots.tree.set_ratio(1, 0.85);
+        add_session(&mut ws, 0, "third");
+        let mut rt = runtime_at(ws, (640., 480.));
+        settle(&mut rt);
+        let [x, y, w, h] = element(&rt, "slot:1").rect;
+        assert!((96.0..=100.).contains(&h), "height {h}");
+        let header = element(&rt, "slot-header:1").rect;
+        let dest = (x + w * 0.5, header[1] + header[3] + 3.);
+        lift(&mut rt, "session:0:third");
+        motion(&mut rt, dest);
+        assert_eq!(
+            target(&rt),
+            Some(DropTarget::Split(SlotId(1), Direction::Up))
+        );
+        assert_eq!(element(&rt, "workspace-drop-zone").rect, [x, y, w, h / 2.]);
+        up(&mut rt, dest);
+        assert!(element(&rt, "slot:2").rect[1] < element(&rt, "slot:1").rect[1]);
+        assert!(quiet(&rx));
+    }
+
+    #[test]
+    fn pinned_toolbar_leaves_split_and_replace_in_the_short_top_slot() {
+        use rex_rune::settings::{PaneDensity, interface::ToolbarBehavior};
+        for density in [PaneDensity::Comfortable, PaneDensity::Compact] {
+            let (mut ws, rx) = two_hosts((640., 480.));
+            ws.settings.pane_density = density;
+            ws.settings.interface.toolbar = ToolbarBehavior::OnHover;
+            ws.toolbar_reveal.pinned = true;
+            ws.split_workspace(rex_rune::slots::SplitAxis::Vertical, &mut Tx::default());
+            ws.slots.tree.set_ratio(1, 0.15);
+            add_session(&mut ws, 0, "third");
+            let mut rt = runtime_at(ws, (640., 480.));
+            settle(&mut rt);
+            let [x, y, w, h] = element(&rt, "slot:0").rect;
+            assert_eq!(h, 96.);
+            let centre = x + w / 2.;
+            let start = element(&rt, "toolbar").rect[3] + 24.;
+            lift(&mut rt, "session:0:third");
+            motion(&mut rt, (centre, start - 1.));
+            assert_eq!(target(&rt), None);
+            motion(&mut rt, (centre, (start + y + h) / 2.));
+            assert_eq!(target(&rt), Some(DropTarget::Replace(SlotId(0))));
+            let dest = (centre, start + 2.);
+            motion(&mut rt, dest);
+            assert_eq!(
+                target(&rt),
+                Some(DropTarget::Split(SlotId(0), Direction::Up))
+            );
+            up(&mut rt, dest);
+            assert!(element(&rt, "slot:2").rect[1] < element(&rt, "slot:0").rect[1]);
+            assert!(quiet(&rx));
+        }
+    }
+
+    #[test]
+    fn a_switcher_drop_above_a_slot_header_reorders_the_switcher() {
+        use super::{open_switcher, switcher_row};
+        let (mut ws, rx) = two_hosts(SIZE);
+        ws.sidebar.set_open(false);
+        // Put the target far enough down for the top slot's minimum height.
+        for id in ["second", "third", "fourth", "fifth"] {
+            add_session(&mut ws, 0, id);
+        }
+        ws.split_workspace(rex_rune::slots::SplitAxis::Vertical, &mut Tx::default());
+        let mut rt = runtime_at(ws, SIZE);
+        open_switcher(&mut rt);
+        let third = switcher_row(&rt, 0, "third");
+        let fifth = switcher_row(&rt, 0, "fifth");
+        let dest = inside(&rt, &third, 0.5, 0.22);
+        let top = element(&rt, "slot:0").rect;
+        let bottom = element(&rt, "slot:1").rect;
+        let ratio = (dest.1 - top[1] - 14.) / (bottom[1] + bottom[3] - top[1]);
+        rt.update(|s, _| {
+            s.slots.tree.set_ratio(1, ratio);
+            s.place_slots();
+        });
+        settle(&mut rt);
+        let [x, y, w, h] = element(&rt, "slot-header:1").rect;
+        assert!(
+            (x..x + w).contains(&dest.0) && (y..y + h).contains(&dest.1),
+            "{dest:?} vs {y}"
+        );
+        lift(&mut rt, &fifth);
+        motion(&mut rt, dest);
+        assert!(has(&rt, "drag-insertion"));
+        up(&mut rt, dest);
+        assert!(
+            rx[0]
+                .try_iter()
+                .any(|c| matches!(c, HostCommand::LayoutDrop { .. }))
+        );
+    }
+
+    #[test]
+    fn floating_status_consumes_presses_over_a_tab() {
+        use crate::app::tests::key_mode_tests::{ctrl, with_modes};
+        use rex_rune::settings::interface::ToolbarBehavior;
+        use rune::{PhysicalKeyCode as Code, PointerButton};
+        for mode in [false, true] {
+            let (mut ws, rx) = two_hosts((640., 480.));
+            ws.settings.interface.toolbar = ToolbarBehavior::Hidden;
+            ws.sidebar.set_open(false);
+            ws.split_workspace(rex_rune::slots::SplitAxis::Horizontal, &mut Tx::default());
+            ws.slots.tree.set_ratio(1, 0.1);
+            with_modes(&mut ws, false);
+            // The new slot has the keyboard, but the chip covers the first.
+            ws.hosts[1].model.keymap = ws.hosts[0].model.keymap.clone();
+            let mut rt = runtime_at(ws, (640., 480.));
+            if mode {
+                ctrl(&mut rt, Code::KeyL, 'l');
+            } else {
+                ctrl(&mut rt, Code::KeyB, 'b');
+            }
+            settle(&mut rt);
+            let chip = if mode {
+                "mode-chip"
+            } else {
+                "pending-sequence"
+            };
+            let [x, y, w, h] = element(&rt, chip).rect;
+            let (a, b) = visible_center(&rt, "slot-tab:0:w");
+            assert!((x..x + w).contains(&a) && (y..y + h).contains(&b));
+            for button in [
+                PointerButton::Middle,
+                PointerButton::Secondary,
+                PointerButton::Primary,
+            ] {
+                rt.button_down(a, b, button);
+                rt.button_up(a, b, button);
+                settle(&mut rt);
+                assert!(rt.state.panel.is_none(), "{chip} {button:?}");
+                assert_eq!(rt.state.slots.focused, SlotId(1));
+                assert!(quiet(&rx));
+            }
+        }
+    }
+
+    #[test]
+    fn a_floating_download_chip_blocks_reorder_only_inside_its_measured_bounds() {
+        use crate::app::tests::{key_mode_tests::with_download, workspaces_tests::view_of};
+        use rex_rune::settings::interface::ToolbarBehavior;
+        let (mut ws, rx) = two_hosts((1440., 800.));
+        ws.settings.interface.toolbar = ToolbarBehavior::Hidden;
+        ws.sidebar.set_open(false);
+        ws.settings.hosts[0].label = "h".into();
+        ws.hosts[0].model.sessions[0].label = "s".into();
+        ws.hosts[0]
+            .model
+            .views
+            .insert("s0".into(), view_of(&["w", "second", "last"], 0));
+        ws.new_workspace_from_view(&mut Tx::default());
+        with_download(&mut ws);
+        ws.hosts[0].model.downloads[0].name = Some("a-long-downloading-file-name.iso".into());
+        let mut rt = runtime_at(ws, (1440., 800.));
+        settle(&mut rt);
+        let [x, y, w, h] = element(&rt, "download-chip").rect;
+        let dest = inside(&rt, "slot-tab:0:w", 0.1, 0.5);
+        assert!(
+            dest.0 >= x && dest.0 < x + w && dest.1 >= y && dest.1 < y + h,
+            "{dest:?} under chip {:?}",
+            [x, y, w, h]
+        );
+        lift(&mut rt, "slot-tab:0:last");
+        motion(&mut rt, dest);
+        assert!(rt.state.rearrange.cue.is_none());
+        up(&mut rt, dest);
+        assert!(quiet(&rx));
+        rt.update(|s, _| s.hosts[0].model.downloads.clear());
+        settle(&mut rt);
+        lift(&mut rt, "slot-tab:0:last");
+        motion(&mut rt, dest);
+        assert!(matches!(rt.state.rearrange.cue, Some(Cue::Insert { .. })));
+        press(&mut rt, Key::Escape);
+        up(&mut rt, dest);
+        assert!(quiet(&rx));
+    }
+
+    #[test]
+    fn floating_toolbar_covers_the_underlying_slot_insertion_target() {
+        use crate::app::tests::workspaces_tests::view_of;
+        use rex_rune::settings::interface::ToolbarBehavior;
+        let (mut ws, rx) = two_hosts((1440., 800.));
+        ws.settings.interface.toolbar = ToolbarBehavior::OnHover;
+        ws.hosts[0]
+            .model
+            .views
+            .insert("s0".into(), view_of(&["w", "second"], 0));
+        let mut rt = runtime_at(ws, (1440., 800.));
+        rt.update(|s, tx| s.split_workspace(rex_rune::slots::SplitAxis::Horizontal, tx));
+        settle(&mut rt);
+        let dest = inside(&rt, "slot-tab:0:second", 0.85, 0.5);
+        lift(&mut rt, "slot-tab:0:w");
+        motion(&mut rt, dest);
+        assert!(matches!(rt.state.rearrange.cue, Some(Cue::Insert { .. })));
+        rt.update(|s, _| s.toolbar_reveal.pinned = true);
+        settle(&mut rt);
+        assert!(dest.1 < element(&rt, "toolbar").rect[3]);
+        motion(&mut rt, (dest.0 + 1., dest.1));
+        assert!(rt.state.rearrange.cue.is_none());
+        up(&mut rt, dest);
+        assert!(quiet(&rx));
+    }
+
+    #[test]
+    fn slot_tabs_distinguish_reorder_transfer_headers_and_canvas() {
+        use super::commands;
+        use crate::app::tests::workspaces_tests::view_of;
+        use rex_rune::slots::SplitAxis;
+        use serde_json::json;
+
+        let (mut ws, rx) = two_hosts((1440., 800.));
+        ws.hosts[0]
+            .model
+            .views
+            .insert("s0".into(), view_of(&["w", "second"], 0));
+        for host in 0..2 {
+            add_session(&mut ws, host, "other");
+        }
+        let mut rt = runtime_at(ws, (1440., 800.));
+        rt.update(|s, tx| s.split_workspace(SplitAxis::Horizontal, tx));
+        settle(&mut rt);
+        for r in &rx {
+            r.try_iter().count();
+        }
+        // Both hosts have a "w". A release over either header is never a canvas drop.
+        for key in ["slot-tab:0:w", "slot-tab:1:w", "session:1:other"] {
+            let dest = visible_center(&rt, key);
+            lift(&mut rt, "slot-tab:0:w");
+            motion(&mut rt, dest);
+            assert!(rt.state.rearrange.cue.is_none(), "{key}");
+            up(&mut rt, dest);
+            assert!(quiet(&rx));
+            assert_eq!(rt.state.slots.focused, SlotId(1));
+        }
+        let dest = inside(&rt, "slot-tab:0:second", 0.85, 0.5);
+        lift(&mut rt, "slot-tab:0:w");
+        motion(&mut rt, dest);
+        assert!(matches!(rt.state.rearrange.cue, Some(Cue::Insert { .. })));
+        assert_eq!(element(&rt, "drag-insertion").rect[2], 2.);
+        up(&mut rt, dest);
+        assert_eq!(
+            commands(&rx[0]),
+            [(
+                7,
+                "session.move_window",
+                json!({"session_id":"s0","window_id":"w"})
+            )]
+        );
+
+        let dest = visible_center(&rt, "session:0:other");
+        lift(&mut rt, "slot-tab:0:w");
+        motion(&mut rt, dest);
+        assert!(has(&rt, "session-target:0:other"));
+        up(&mut rt, dest);
+        assert_eq!(
+            commands(&rx[0]),
+            [(
+                7,
+                "session.transfer_window",
+                json!({"session_id":"s0","window_id":"w","to_session_id":"other"})
+            )]
+        );
+        assert_eq!(rt.state.slots.focused, SlotId(1));
+
+        let dest = inside(&rt, "slot:1", 0.5, 0.5);
+        lift(&mut rt, "slot-tab:0:second");
+        motion(&mut rt, dest);
+        assert!(target(&rt).is_some());
+        press(&mut rt, Key::Escape);
+        up(&mut rt, dest);
+        assert_eq!(rt.state.active, 1);
+        assert!(quiet(&rx));
+        lift(&mut rt, "slot-tab:0:second");
+        motion(&mut rt, dest);
+        up(&mut rt, dest);
+        assert_eq!(rt.state.active, 0);
+        assert_eq!(
+            rt.state.slots.get(SlotId(1)).unwrap().window.as_deref(),
+            Some("second")
+        );
+        for slot in 0..2 {
+            for window in ["w", "second"] {
+                assert!(has(&rt, &format!("slot-tab:{slot}:{window}")));
+            }
+        }
+        assert!(quiet(&rx));
+        std::fs::remove_file(&rt.state.settings_path).ok();
     }
 
     #[test]

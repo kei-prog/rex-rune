@@ -4,20 +4,44 @@ use super::{
     panel::{Form, PanelKind},
     popups::{overlay, target_outline},
     theme::*,
-    workspace::Workspace,
+    workspace::{NoticeTone, Workspace},
 };
 use rex_rune::settings::NoticePosition;
-use rune::{Cursor, El, Tx, col, el, row, text};
+use rune::{Cursor, El, Icon, Tx, col, el, row, text};
 use rune_kit::{Switch, TextField};
 
 fn modal(s: &Workspace, viewport: [f32; 2], body: El) -> El {
     let panel = col()
-        .w(520f32.min(viewport[0] * 0.9))
+        .w(500f32.min(viewport[0] * 0.9))
         .max_h(viewport[1] * 0.85)
         .padding(22.)
         .gap(14.)
         .child(body);
-    modal_frame(s, panel)
+    modal_over_settings(s, viewport, panel)
+}
+
+/// Keep the Settings layer and its keyed scroll areas in place. The new scrim
+/// and focus trap belong to the child alone. Prompts use a separate frame.
+pub(super) fn modal_over_settings(s: &Workspace, viewport: [f32; 2], surface: El) -> El {
+    if s.panel
+        .as_ref()
+        .is_some_and(super::settings_kit::has_settings_ancestor)
+    {
+        let mut layer = super::settings_view::settings_under(s, viewport);
+        if let Some(trigger) = s.panel.as_ref().and_then(|p| p.anchor_to.as_ref()) {
+            // Reset all replaces its menu, and the dry-run opener was disabled
+            // before this dialog mounted. Both still return to their trigger.
+            layer = layer.child(
+                el().key("list-focus-return")
+                    .absolute(0., 0.)
+                    .size(0., 0.)
+                    .focus_return(trigger.clone()),
+            );
+        }
+        layer.child(modal_frame(s, surface).key("settings-modal-layer"))
+    } else {
+        modal_frame(s, surface)
+    }
 }
 
 /// A centered dialog surface over a dark scrim; `surface` sets its own size and padding.
@@ -48,24 +72,46 @@ fn modal_layer_with(s: &Workspace, surface: El, under: bool, top: f32, scrim_dis
         .as_ref()
         .map(|p| p.title.clone())
         .unwrap_or_default();
+    let nested = !under
+        && scrim_dismiss
+        && s.panel
+            .as_ref()
+            .is_some_and(super::settings_kit::has_settings_ancestor);
     let surface = surface
-        .key("dialog")
+        .key(if nested { "settings-modal" } else { "dialog" })
         .role("dialog")
-        .label(name)
+        .label(if under { "Settings".into() } else { name })
         .preserve_focus_on_press(true)
         .on_press(|_: &mut Workspace| {});
-    let mut panel = glass(surface, 16., true).transition(pop_in());
-    if under {
-        panel = panel.inert();
-    }
+    let settings = under || matches!(s.panel.as_ref().map(|p| &p.kind), Some(PanelKind::Settings));
+    let mut panel = surface
+        .fill(rgb(popover()))
+        .border(1., border_strong())
+        .radius(if settings { 16. } else { 12. })
+        .continuous_corners()
+        .box_shadow(shadow(
+            0.,
+            16.,
+            40.,
+            rune::Color::BLACK.alpha(if palette().dark { 0.50 } else { 0.18 }),
+        ))
+        .transition(pop_in());
     let mut layer = overlay().center().pt(top);
-    // The list over it has the keyboard: a focus trap here would take focus for the layer
-    // itself and keep the list's keys (handled with nothing focused) from reaching it.
-    if !under {
+    if under && s.panel.as_ref().is_some_and(|p| p.is_list()) {
+        // Some lists handle their keys with nothing focused. A parent trap
+        // would take their keys, so explicitly disable the page instead.
+        panel = panel.inert();
+    } else {
+        // A secondary dialog's own trap makes this page inert and records
+        // the focused control. An explicit inert() would drop it too early.
         layer = layer.modal(false, |s: &mut Workspace| s.cancel_panel_quiet());
     }
     let mut scrim = el()
-        .key("scrim")
+        .key(if nested {
+            "settings-modal-scrim"
+        } else {
+            "scrim"
+        })
         .pin(Some(0.), Some(0.), Some(0.), Some(0.))
         // No blur: it would hide the pane a confirmation names, and re-blur every
         // frame while terminals stream behind it.
@@ -91,27 +137,62 @@ pub(super) fn title(t: &str) -> El {
         .wrap()
 }
 
+/// The default remains visible even before the first Tab. Rune still owns
+/// traversal and activation, including the platform's Return convention.
+pub(super) fn safe_default(button: El) -> El {
+    button
+        .default_button()
+        .autofocus()
+        .focus_ring_always()
+        .fill(tint(0.09))
+        .border(1.5, border_strong())
+}
+
+pub(super) fn input_well(e: El) -> El {
+    e.w_full()
+        .h(34.)
+        .radius(8.)
+        .continuous_corners()
+        .fill(tint(0.045))
+        .border(1., border_strong())
+        .focus_within_ring(1.5, -1.5, rgb(palette().focus_border))
+}
+
+pub(super) fn field(s: &Workspace, i: usize) -> El {
+    let panel = s.panel.as_ref().expect("form panel");
+    let (label, placeholder) = &panel.fields[i];
+    let input = TextField::new(label.clone(), &panel.inputs[i])
+        .hide_label()
+        .ghost()
+        .placeholder(placeholder.clone())
+        .on_edit(move |s: &mut Workspace| s.edit_input(i))
+        .build(palette().kit());
+    col()
+        .key(format!("field:{i}"))
+        .gap(6.)
+        .w_full()
+        .child(
+            text(label)
+                .font(medium(12.))
+                .color(rgb(muted_on_popover()))
+                .a11y_hidden(),
+        )
+        .child(input_well(row().center_y()).child(input))
+}
+
 fn form(s: &Workspace, form: &Form) -> El {
     let panel = s.panel.as_ref().expect("form panel");
     let palette = palette();
     let k = palette.kit();
     let mut body = col().gap(12.).child(title(&panel.title));
-    for (i, edit) in panel.inputs.iter().enumerate() {
-        let (label, placeholder) = &panel.fields[i];
-        body = body.child(
-            TextField::new(label.clone(), edit)
-                .placeholder(placeholder.clone())
-                .on_edit(move |s: &mut Workspace| s.edit_input(i))
-                .build(k)
-                .on_key(super::input::global_key)
-                .key(format!("field:{i}")),
-        );
+    for i in 0..panel.inputs.len() {
+        body = body.child(field(s, i).on_key(super::input::global_key));
     }
     if let Some(error) = &panel.error {
         body = body.child(
             text(error.clone())
                 .font(ui(13.))
-                .color(rgb(danger()))
+                .color(rgb(danger_on_popover()))
                 .wrap()
                 .key("form-error"),
         );
@@ -122,13 +203,18 @@ fn form(s: &Workspace, form: &Form) -> El {
         } else {
             "A new endpoint connects to a different server; sessions on the old one keep running. The shell applies to new sessions, tabs and splits."
         };
-        body = body.child(text(note).font(ui(12.)).color(rgb(muted())).wrap());
+        body = body.child(
+            text(note)
+                .font(ui(12.))
+                .color(rgb(muted_on_popover()))
+                .wrap(),
+        );
     }
     if let Form::AddSsh(index) = form {
         body = body.child(
             text(s.machine_form_note(*index))
                 .font(ui(12.))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_popover()))
                 .wrap(),
         );
     }
@@ -139,7 +225,12 @@ fn form(s: &Workspace, form: &Form) -> El {
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(text(note.clone()).font(ui(12.)).color(rgb(muted())).wrap()),
+                .child(
+                    text(note.clone())
+                        .font(ui(12.))
+                        .color(rgb(muted_on_popover()))
+                        .wrap(),
+                ),
         );
     }
     if let Form::AddHost = form {
@@ -158,6 +249,7 @@ fn form(s: &Workspace, form: &Form) -> El {
                     )
                     .child(
                         Switch::new(panel.save_shared)
+                            .flat()
                             .label("Save to shared Rex host list")
                             .hide_label()
                             .on_toggle(|s: &mut Workspace| {
@@ -174,7 +266,7 @@ fn form(s: &Workspace, form: &Form) -> El {
         body = body.child(
             text("https:// reaches a Rex server over the network (a bare host name is tried on port 443, then 7297); ssh://user@host[/socket] forwards a server's socket over SSH; unix:// is a socket on this machine.")
                 .font(ui(12.))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_popover()))
                 .wrap(),
         );
     }
@@ -182,7 +274,7 @@ fn form(s: &Workspace, form: &Form) -> El {
         body = body.child(
             text("Used for new sessions, tabs and splits on this host. Running terminals are unchanged.")
                 .font(ui(12.))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_popover()))
                 .wrap(),
         );
     }
@@ -190,7 +282,7 @@ fn form(s: &Workspace, form: &Form) -> El {
         body = body.child(
             text("Where Download file… saves. Empty uses the system's Downloads folder. The folder must exist; nothing is overwritten.")
                 .font(ui(12.))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_popover()))
                 .wrap(),
         );
     }
@@ -198,7 +290,7 @@ fn form(s: &Workspace, form: &Form) -> El {
         body = body.child(
             text("Path to a Unix SSH agent socket (/… or ~/…). Saved even if the agent is not running yet; IdentityAgent in ~/.ssh/config still chooses the agent for hosts it names.")
                 .font(ui(12.))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_popover()))
                 .wrap(),
         );
     }
@@ -213,7 +305,7 @@ fn form(s: &Workspace, form: &Form) -> El {
                 "This tab follows the program's title or your preferred generated title. A name saved here replaces it."
             })
             .font(ui(12.))
-            .color(rgb(muted()))
+            .color(rgb(muted_on_popover()))
             .wrap(),
         );
     }
@@ -276,14 +368,14 @@ fn confirmation(
     let body = col().gap(12.).child(title(panel_title)).child(
         text(description.to_owned())
             .font(ui(13.))
-            .color(rgb(muted()))
+            .color(rgb(muted_on_popover()))
             .wrap(),
     );
     let body = if let Some(reason) = blocked {
         body.child(
             text(reason.to_owned())
                 .font(ui(13.))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_popover()))
                 .wrap(),
         )
     } else {
@@ -301,10 +393,9 @@ fn confirmation(
             .gap(8.)
             .justify_end()
             .child(
-                pill("cancel-close", keep, Pill::Neutral, 32., |s, tx| {
+                safe_default(pill("cancel-close", keep, Pill::Neutral, 32., |s, tx| {
                     s.cancel_panel(tx)
-                })
-                .default_button()
+                }))
                 .tab_index(1),
             )
             .child(if disabled {
@@ -392,12 +483,44 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> Option<El> {
     Some(modal(s, viewport, body))
 }
 
-fn toast(key: String, message: String, close: impl Fn(&mut Workspace) + 'static) -> El {
+pub(super) static ALERT: Icon = Icon {
+    name: "rex-alert",
+    view: 20.,
+    body: r#"<path d="M10 3 18 17H2L10 3Zm0 5v3m0 3v.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static ERROR: Icon = Icon {
+    name: "rex-error",
+    view: 20.,
+    body: r#"<path d="M17.5 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM10 6v5m0 3v.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+static UPDATE: Icon = Icon {
+    name: "rex-update",
+    view: 20.,
+    body: r#"<path d="M10 3v10m-4-4 4 4 4-4m-11 4v3h14v-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub(super) fn notice_icon(tone: NoticeTone) -> El {
+    let (icon, color, label) = match tone {
+        NoticeTone::Info => (&CHECK, accent(), "Information"),
+        NoticeTone::Warning => (&ALERT, chip_ink(warning()), "Warning"),
+        NoticeTone::Error => (&ERROR, chip_ink(danger()), "Error"),
+        NoticeTone::Update => (&UPDATE, accent(), "Update"),
+    };
+    glyph(icon, 14., rgb(color)).key(icon.name).label(label)
+}
+
+fn toast(
+    key: String,
+    message: String,
+    tone: NoticeTone,
+    width: f32,
+    close: impl Fn(&mut Workspace) + 'static,
+) -> El {
     glass(
         row()
             .key(key)
             .role("status")
-            .w_full()
+            .w(width)
             .pl(14.)
             .pr(6.)
             .py(8.)
@@ -406,20 +529,14 @@ fn toast(key: String, message: String, close: impl Fn(&mut Workspace) + 'static)
         12.,
         false,
     )
-    .fill(rgb(popover()).alpha(0.96))
     .transition(pop_in())
     .preserve_focus_on_press(true)
-    .child(
-        el().size(7., 7.)
-            .radius(3.5)
-            .fill(rgb(warning()))
-            .box_shadow(shadow(0., 0., 8., rgb(warning()).alpha(0.6))),
-    )
+    .child(notice_icon(tone))
     .child(
         text(message)
             .font(ui(12.5))
             .color(rgb(ink()))
-            .wrap()
+            .wrap_anywhere()
             .grow(1.)
             .shrink(),
     )
@@ -438,49 +555,116 @@ fn toast(key: String, message: String, close: impl Fn(&mut Workspace) + 'static)
     )
 }
 
-pub fn toasts(s: &Workspace) -> Option<El> {
-    let host = s.model().notice.clone();
+/// The pane pass supplies the very rectangles it draws. No second layout walk,
+/// no lookup by a block name that can occur on two different hosts.
+pub(super) struct Toasts {
+    region: El,
+    left: f32,
+    height: f32,
+    occupied: Vec<(f32, f32)>,
+}
+
+impl Toasts {
+    /// A floating status row starts 8 pt from the left and can shrink its
+    /// labels to fit beside a top-right notice, even at minimum width.
+    pub(super) fn status_room(&self) -> f32 {
+        (self.left - 8. - 6.).max(0.)
+    }
+
+    pub(super) fn avoid(&mut self, [x, y, w, h]: [f32; 4]) {
+        if x + w > self.left && h > 0. {
+            self.occupied.push((y - 6., y + h + 6.));
+        }
+    }
+
+    /// Take the first free interval from the preferred corner which fits the
+    /// stack. If all are shorter, scroll within the largest one.
+    pub(super) fn place(mut self, s: &Workspace, viewport: [f32; 2]) -> El {
+        let top = (super::toolbar_reveal::shown_height(s) + 4.).max(MARGIN);
+        let bottom = viewport[1] - NOTICE_MARGIN;
+        let from_top = s.settings.notice_position == NoticePosition::TopRight;
+        self.occupied.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut start = top;
+        let mut best = (top, 0.);
+        for (end, next) in self.occupied.into_iter().chain([(bottom, bottom)]) {
+            let room = end.min(bottom) - start;
+            if room > best.1 || (!from_top && room >= self.height) {
+                best = (start, room);
+            }
+            if from_top && room >= self.height {
+                break;
+            }
+            start = start.max(next);
+        }
+        let (start, room) = best;
+        let mut region = self.region;
+        if self.height > room {
+            region = region.max_h(room).scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            });
+        }
+        region.pin(
+            None,
+            from_top.then_some(start),
+            Some(NOTICE_MARGIN),
+            (!from_top).then_some(viewport[1] - start - room),
+        )
+    }
+}
+
+const NOTICE_MARGIN: f32 = MARGIN + 6.;
+
+pub(super) fn toasts(s: &Workspace, viewport: [f32; 2]) -> Option<Toasts> {
+    let host = s.model().notice.as_deref();
     let update = super::updates::toast_card(s);
     if s.notices.is_empty() && host.is_none() && update.is_none() {
         return None;
     }
-    let region = col().key("toasts").role("status").w(340.).gap(8.);
-    let mut region = match s.settings.notice_position {
-        NoticePosition::TopRight => {
-            let top = (super::toolbar_reveal::shown_height(s) + 4.).max(MARGIN);
-            // Below a workspace's slot headers, so Swap and Close slot stay reachable.
-            let top = if s.slots.in_workspace() && !s.slots.is_empty_canvas() {
-                top + super::slots::SLOT_HEADER + 6.
-            } else {
-                top
-            };
-            region.pin(None, Some(top), Some(MARGIN + 6.), None)
-        }
-        NoticePosition::BottomRight => region.pin(None, None, Some(MARGIN + 6.), Some(MARGIN + 6.)),
-    };
-    if let Some(card) = update {
+    let mut region = col().key("toasts").role("status").items_end().gap(8.);
+    let mut width = 0f32;
+    let mut height = 0.;
+    let room = 3 - usize::from(host.is_some()) - usize::from(update.is_some());
+    if let Some((card, h)) = update {
         region = region.child(card);
+        width = 340.;
+        height = h;
     }
-    if let Some(text) = host {
+    // Each message has 20 pt of padding, two gaps, a 14 pt icon and a 24 pt button.
+    let host = host.map(|message| (None, message, NoticeTone::Warning));
+    let notices = s
+        .notices
+        .iter()
+        .rev()
+        .take(room)
+        .map(|n| (Some(n.id), n.text.as_str(), n.tone));
+    for (id, message, tone) in host.into_iter().chain(notices) {
+        let (w, h) = rune::text::measure_with(
+            message,
+            &[],
+            ui(12.5),
+            Some(340. - 78.),
+            rune::text::RichLayoutOptions::default().wrap_anywhere(),
+        );
+        let card_width = (w.ceil() + 78.).clamp(220., 340.);
+        width = width.max(card_width);
+        height += h.max(24.) + 16. + if height == 0. { 0. } else { 8. };
+        let key = id.map_or_else(|| "toast-host".into(), |id| format!("toast-{id}"));
         let active = s.active;
         region = region.child(toast(
-            "toast-host".into(),
-            text,
-            move |s: &mut Workspace| s.dismiss_host_notice(active),
+            key,
+            message.to_owned(),
+            tone,
+            card_width,
+            move |s| match id {
+                Some(id) => s.dismiss_notice(id),
+                None => s.dismiss_host_notice(active),
+            },
         ));
     }
-    let room = 3usize
-        .saturating_sub(usize::from(s.model().notice.is_some()))
-        .saturating_sub(usize::from(
-            s.updates.visible_notice(s.settings.updates.check).is_some(),
-        ));
-    for notice in s.notices.iter().rev().take(room) {
-        let id = notice.id;
-        region = region.child(toast(
-            format!("toast-{id}"),
-            notice.text.clone(),
-            move |s: &mut Workspace| s.dismiss_notice(id),
-        ));
-    }
-    Some(region)
+    Some(Toasts {
+        region: region.w(width),
+        left: viewport[0] - NOTICE_MARGIN - width,
+        height,
+        occupied: Vec::new(),
+    })
 }

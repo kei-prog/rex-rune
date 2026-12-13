@@ -131,8 +131,8 @@ fn the_identity_chip_fits_its_words_and_names_the_host_only_when_it_matters() {
     assert!(!has(&rt, "identity-host"));
     assert_eq!(element_text(&rt, "identity"), ["dev"]);
     let short = rect(&rt, "identity");
-    assert_eq!(short[2], 120., "a short name keeps the floor");
-    assert_eq!(short[3], 34.);
+    assert_eq!(short[2], 112., "a short name keeps the floor");
+    assert_eq!(short[3], 28.);
 
     // A longer name widens the chip; a very long one stops at the cap and truncates.
     rt.update(|s, _| {
@@ -140,23 +140,23 @@ fn the_identity_chip_fits_its_words_and_names_the_host_only_when_it_matters() {
     });
     settle(&mut rt);
     let wider = rect(&rt, "identity")[2];
-    assert!(wider > 120. && wider < 210., "{wider}");
+    assert!(wider > 112. && wider < 264., "{wider}");
     rt.update(|s, _| {
         s.hosts[0].model.views.get_mut("s").unwrap().label =
             Some("a-session-with-a-name-far-too-long-for-any-toolbar".into())
     });
     settle(&mut rt);
-    assert_eq!(rect(&rt, "identity")[2], 210.);
+    assert_eq!(rect(&rt, "identity")[2], 264.);
     let tabs = rect(&rt, "tab-track");
     assert!(
-        (tabs[0] - (rect(&rt, "identity")[0] + 210. + 8.)).abs() < 0.5,
+        (tabs[0] - (rect(&rt, "identity")[0] + 264. + 6.)).abs() < 0.5,
         "the tab track follows the chip: {tabs:?}"
     );
 
     // A second connected host: the name could be either's, so the host is named.
     rt.update(|s, _| s.hosts[1].model.connected = true);
     settle(&mut rt);
-    assert_eq!(element_text(&rt, "identity-host"), ["test-0"]);
+    assert_eq!(element_text(&rt, "identity-host"), ["· test-0"]);
 
     // Trouble is always worth words.
     rt.update(|s, _| {
@@ -164,9 +164,62 @@ fn the_identity_chip_fits_its_words_and_names_the_host_only_when_it_matters() {
         s.hosts[0].model.connected = false;
     });
     settle(&mut rt);
+    assert_eq!(element_text(&rt, "identity-host"), ["· Reconnecting"]);
+    rt.update(|s, _| s.hosts[0].model.selected = None);
+    settle(&mut rt);
     assert_eq!(
-        element_text(&rt, "identity-host"),
-        ["test-0 · Reconnecting"]
+        element_text(&rt, "identity"),
+        ["Choose session", "· Reconnecting"]
+    );
+    let words = rune::text::measure("Choose session", &[], crate::app::theme::medium(12.5), None).0;
+    let detail = rect(&rt, "identity-host");
+    let identity = rect(&rt, "identity");
+    assert!(detail[0] - identity[0] >= 8. + 14. + 6. + words - 0.5);
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn a_busy_minimum_toolbar_keeps_the_session_name_before_the_host_suffix() {
+    let mut ws = workspace_hosts(2);
+    let _a = capture_host(&mut ws, 0);
+    let _b = capture_host(&mut ws, 1);
+    let (mut source, _rx) = tabbed_workspace("single");
+    let mut view = source.hosts[0].model.views.remove("s").unwrap();
+    view.label = Some("Orchard".into());
+    ws.hosts[0].model.connected = true;
+    ws.hosts[1].model.connected = true;
+    ws.hosts[0].model.selected = Some("s".into());
+    ws.hosts[0].model.views.insert("s".into(), view);
+    super::key_mode_tests::with_download(&mut ws);
+    let mut rt = runtime_at(ws, (640., 480.));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    assert!(has(&rt, "download-chip"));
+    assert_eq!(element_text(&rt, "identity"), ["Orchard"]);
+    let elements = rt.elements();
+    let identity = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("identity"))
+        .unwrap();
+    assert!(
+        identity
+            .label
+            .as_deref()
+            .unwrap()
+            .contains("Orchard · test-0")
+    );
+    assert!(
+        identity
+            .help
+            .as_deref()
+            .unwrap()
+            .contains("Orchard · test-0")
+    );
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Orchard") && e.rect[2] >= 48.)
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }

@@ -20,6 +20,7 @@ pub fn titles(s: &Workspace) -> El {
                 "Prefer generated titles",
                 "",
                 Switch::new(s.generated_titles())
+                    .flat()
                     .label("Prefer generated titles")
                     .hide_label()
                     .on_toggle_tx(|s: &mut Workspace, tx: &mut Tx| {

@@ -195,8 +195,16 @@ def capture(name, page=True, want=()):
     return text(read(name, page, want))
 
 
+def press_named(label, roles):
+    nodes = settled(False, [label], 5)
+    hits = [n["rect"] for n in nodes if n["name"] == label and n["role"] in roles]
+    assert len(hits) == 1, (label, hits)
+    left, top, width, height = hits[0]
+    click(left + width // 2, top + height // 2)
+
+
 def search(label):
-    click(160, 92)
+    press_named("Search Settings", ("entry", "text"))
     desk.key("ctrl+a")
     desk.type(label)
     desk.key("Return")
@@ -334,7 +342,7 @@ try:
             pair_results.append({"host": label, "dialog_decode": "not exercised: private server reports no available Tailscale HTTPS"})
             print(f"PASS {label}: searchable Pair row; no available server HTTPS report, no Pair button/code. Native decoding NOT exercised.", flush=True)
         desk.key("Escape")  # Search -> section list, not out of Settings.
-        click(180, 182)  # Interface, next group after Server.
+        press_named("Interface", ("page tab",))
         desk.key("alt+Left")
         assert "Server" in capture(f"host-{i}-back", want=["Server"]).splitlines()
         desk.key("alt+Right")
@@ -374,27 +382,28 @@ try:
     view_before_stop = api(1, "session.view", session_id=sessions[1])
 
     def press_button(word, name):
-        # Locate the danger-coloured control inside the fixed 1024x700 page/button
-        # region by its colour, as the person sees it; never guess a word.
-        # Cancellation is the neutral control immediately left of this danger button.
+        # Locate the exact button on the page or in the confirmation, and
+        # check the destructive treatment within its actual bounds.
         from PIL import Image
-        desk.capture(window, name)
+        danger = "Stop server…" if "row" in name else "Stop server"
+        nodes = read(name, page="row" in name, want=[danger, word])
+
+        def bounds(label):
+            hits = [n["rect"] for n in nodes if n["role"] == "button" and n["name"] == label]
+            assert len(hits) == 1, (label, hits)
+            return hits[0]
+
+        x, y, w, h = bounds(danger)
         im = Image.open(work / "captures" / f"{name}.png").convert("RGB")
-        box = (785, 110, 905, 670) if "row" in name else (550, 300, 770, 450)
-        pixels = []
-        for y in range(box[1], box[3]):
-            for x in range(box[0], box[2]):
-                r, g, b = im.getpixel((x, y))
-                if r > 90 and r > g * 1.3 and r > b * 1.1:
-                    pixels.append((x, y))
-        assert pixels, "no destructive control in the expected private-window region"
-        left, right = min(x for x, y in pixels), max(x for x, y in pixels)
-        top, bottom = min(y for x, y in pixels), max(y for x, y in pixels)
-        assert 70 <= right - left <= 120 and 20 <= bottom - top <= 40
-        click(left - 45 if word == "Cancel" else (left + right) // 2, (top + bottom) // 2)
+        assert 0 <= x < x + w <= im.width and 0 <= y < y + h <= im.height
+        assert 70 <= w <= 120 and 20 <= h <= 40
+        assert any(r > 90 and r > g * 1.3 and r > b * 1.1
+                   for r, g, b in im.crop((x, y, x + w, y + h)).getdata()), "missing danger ink"
+        x, y, w, h = bounds(word)
+        click(x + w // 2, y + h // 2)
 
     search("Stop server")
-    press_button("Stop", "controls-stop-row")
+    press_button("Stop server…", "controls-stop-row")
     phrases = ("Beta private", "Every program", "Other clients", "will not start it again")
     words = " ".join(capture("controls-confirm-cancel", page=False, want=phrases).split())
     for phrase in phrases:
@@ -403,12 +412,12 @@ try:
     assert servers[1].poll() is None, "Cancel stopped the server"
     assert api(1, "server.status")["session_count"] == status_before_stop["session_count"]
     assert api(1, "session.view", session_id=sessions[1]) == view_before_stop
-    press_button("Stop", "controls-stop-row-again")
+    press_button("Stop server…", "controls-stop-row-again")
     desk.key("Escape")
     assert servers[1].poll() is None, "Escape stopped the server"
     assert api(1, "session.view", session_id=sessions[1]) == view_before_stop
-    press_button("Stop", "controls-stop-row-final")
-    press_button("server", "controls-confirm-stop")  # the destructive button, right of Cancel
+    press_button("Stop server…", "controls-stop-row-final")
+    press_button("Stop server", "controls-confirm-stop")
     wait(lambda: servers[1].poll() is not None, "confirmed private server did not exit")
     # Observe beyond the maximum reconnect interval. Ordinary reconnect must not start Rex.
     time.sleep(10)
@@ -432,13 +441,16 @@ try:
     time.sleep(.5)
     desk.key("ctrl+comma")
     search("Server")
-    nodes = read("minimum-disconnected", want=["Connection"])
-    assert fact(nodes, "Connection").startswith("disconnected"), nodes
-    # The Server controls section is still there, with its Stop row, and has no running time.
+    nodes = read("minimum-disconnected", want=["Beta private", "disconnected"])
+    assert fact(nodes, "Beta private") == "disconnected", nodes
+    # Stop search still reaches the host summary. Offline it explains the
+    # missing action, and offers neither Stop nor a running time.
     search("Stop server")
-    nodes = read("controls-no-uptime", want=["Server controls", "Stop server"])
+    explanation = "Available while this host is connected over its Unix socket or SSH."
+    nodes = read("controls-no-uptime", want=["Beta private", explanation])
     names = [node["name"] for node in nodes]
-    assert "Server controls" in names and any(name.startswith("Stop server") for name in names), names
+    assert "Beta private" in names and explanation in names, names
+    assert not any(n["role"] == "button" and n["name"].startswith("Stop server") for n in nodes)
     assert "Running for" not in names, names
     search("Server")
     words = capture("minimum-disconnected-final", want=["Disconnected:", "last reported"])

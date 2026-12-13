@@ -157,12 +157,13 @@ fn the_sidebar_makes_opens_and_leaves_a_workspace() {
     let (ws, rx) = two_hosts((1024., 700.));
     let mut rt = runtime_at(ws, (1024., 700.));
     assert!(has(&rt, "workspaces-header") && has(&rt, "workspace-new-row"));
-    click(&mut rt, "workspace-new");
+    assert!(!has(&rt, "workspace-new"));
+    click(&mut rt, "workspace-new-row");
     frames(&mut rt);
     let id = rt.state.slots.workspace_id().unwrap().to_owned();
     assert_eq!(rt.state.settings.workspaces[0].name, "Workspace 1");
     assert!(has(&rt, &format!("workspace-row:{id}")));
-    assert!(!has(&rt, "workspace-new-row"));
+    assert!(!has(&rt, "workspace-new-row") && has(&rt, "workspace-new"));
     assert!(has(&rt, "workspace-empty"));
     assert_eq!(
         text_of(&rt, "workspace-empty-title").as_deref(),
@@ -667,6 +668,11 @@ fn session_and_tab_menus_open_in_splits_and_add_to_workspaces() {
         rt.state.panel.as_ref().map(|p| &p.kind),
         Some(PanelKind::AddToWorkspace(_))
     ));
+    let width = super::pane_verb_tests::rect(&rt, "menu-surface")[2];
+    assert!((200. ..=260.).contains(&width));
+    assert!(rt.elements().iter().any(|e| !e.exiting
+        && !e.text_cut
+        && e.text.as_deref() == Some("New workspace with this session")));
     assert_eq!(
         menu(&rt),
         [

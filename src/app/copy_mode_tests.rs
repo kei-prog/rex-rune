@@ -1460,7 +1460,8 @@ fn lifecycle_auto_exit_is_immediate_across_focus_tabs_sessions_hosts_layers_and_
     rt.update(|s, tx| s.perform(Intent::Tab("single".into()), tx));
     assert!(!rt.state.in_copy_mode());
 
-    // 3. Focusing another pane exits immediately.
+    // 3. Focusing another pane exits immediately. While the sidebar is moving,
+    // the divider must not intercept a click inside the neighbouring grid.
     tap_ctrl_shift(&mut rt, Code::KeyX, 'x');
     assert!(rt.state.in_copy_mode());
     let grid_c = rect_of(&rt, "grid:block:c").unwrap();
@@ -1468,6 +1469,9 @@ fn lifecycle_auto_exit_is_immediate_across_focus_tabs_sessions_hosts_layers_and_
     rt.pointer_up(grid_c[0] + 10., grid_c[1] + 10.);
     rt.frame(1. / 60.);
     assert!(!rt.state.in_copy_mode());
+    assert!(sent.try_iter().any(|cmd| matches!(cmd,
+        HostCommand::Request { method, payload }
+            if method == "session.focus_block" && payload["block_id"] == "block:c")));
 
     // 4. PromptStep exits cleanly.
     tap_ctrl_shift(&mut rt, Code::KeyX, 'x');
@@ -1561,6 +1565,45 @@ fn cursor_rendering_wide_cells_hollow_focus_narrow_bar_hidden_toolbar_and_title_
         );
     }
 
+    assert_eq!(mode_chip_text(&rt).as_deref(), Some("Copy"));
+    assert!(rect_of(&rt, "mode-chip").unwrap()[2] >= 64.);
+    assert!(rect_of(&rt, "pane-copy:block:a").is_some());
+    for (unit, short, long) in [
+        (CopyUnit::Char, "V", "visual"),
+        (CopyUnit::Line, "L", "line"),
+        (CopyUnit::Block, "B", "block"),
+    ] {
+        rt.update(|s, _| {
+            let copy = s.copy_mode.as_mut().unwrap();
+            copy.unit = Some(unit);
+            copy.count = Some(9999);
+            copy.prefix = Some(Prefix::G);
+        });
+        for _ in 0..30 {
+            rt.frame(1. / 60.);
+        }
+        let chip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mode-chip"))
+            .unwrap();
+        assert!(chip.help.unwrap().contains(long) && chip.label.unwrap().contains(long));
+        assert_eq!(mode_chip_text(&rt).unwrap(), format!("Copy {short} 9999g"));
+        assert!(
+            !rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("mode-name"))
+                .unwrap()
+                .text_cut
+        );
+        assert_eq!(rect_of(&rt, "grid:block:a").unwrap(), grid_before);
+    }
+    rt.update(|s, _| {
+        let copy = s.copy_mode.as_mut().unwrap();
+        copy.unit = None;
+        copy.count = None;
+        copy.prefix = None;
+    });
     // Hardware cursor is hidden; copy cursor is drawn.
     assert!(rect_of(&rt, "gblock:a/cursor").is_none());
     let cw = rt.state.metrics().cell.0;

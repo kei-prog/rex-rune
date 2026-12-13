@@ -163,14 +163,12 @@ impl Workspace {
                 // A tab that closed is resolved once every slot exists.
                 let window = saved.window.clone();
                 ViewportSlot {
-                    id,
-                    host: self.hosts[host].id,
                     session: known.then(|| saved.session.clone()),
                     window: if known { window } else { None },
                     seen_choice_seq: known
                         .then(|| model.active_tab_choice_seq(&saved.session).unwrap_or(0)),
-                    area: [0.; 4],
                     saved: Some(saved),
+                    ..ViewportSlot::vacant(id, self.hosts[host].id)
                 }
             })
             .collect();
@@ -240,6 +238,7 @@ impl Workspace {
         let focused = leaves[focus.min(leaves.len() - 1)].id;
         self.slots.tree = tree;
         self.slots.leaves = leaves;
+        self.slots.hovered_header = None;
         self.resolve_saved_windows();
         self.slots.focused = focused;
         self.slots.view = ViewMode::Workspace(ws.id.clone());
@@ -608,16 +607,15 @@ impl Workspace {
                 row("Split right", super::SPLIT_RIGHT, self.slots.can_split(), 0),
                 row("Split down", super::SPLIT_DOWN, self.slots.can_split(), 0),
                 row("Swap slots", super::SWAP_SLOTS, split, 1),
-                row("Equalize 50/50", super::EQUALIZE_SPLITS, split, 1),
+                row("Equalize splits", super::EQUALIZE_SPLITS, split, 1),
                 row("Rename workspace…", RENAME, true, 2),
                 row("Leave workspace", LEAVE, true, 2),
                 row(
                     "Close active slot",
                     super::CLOSE_SPLIT,
                     !self.slots.is_empty_canvas(),
-                    3,
-                )
-                .destructive(),
+                    2,
+                ),
                 row("Delete workspace…", DELETE, true, 3).destructive(),
             ]
         } else {

@@ -30,6 +30,7 @@ type Rect = [f32; 4];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Rail {
     Toolbar,
+    Slot(SlotId),
     Sidebar,
     /// The session switcher's list, under the toolbar's identity chip.
     Switcher,
@@ -37,7 +38,7 @@ pub(super) enum Rail {
 
 impl Rail {
     fn axis(self) -> usize {
-        usize::from(self != Self::Toolbar)
+        usize::from(matches!(self, Self::Sidebar | Self::Switcher))
     }
 
     /// The space between two neighbouring rows, in points.
@@ -74,6 +75,8 @@ enum Measure {
     Canvas,
     /// A workspace slot's card.
     Slot(SlotId),
+    Header(SlotId),
+    FloatingStatus,
 }
 
 /// Where a drop on the canvas puts the carried session or tab.
@@ -167,6 +170,14 @@ impl State {
         self.measure(e, Measure::Slot(id))
     }
 
+    pub(super) fn measure_status(&self, e: El) -> El {
+        self.measure(e, Measure::FloatingStatus)
+    }
+
+    pub(super) fn measure_header(&self, e: El, id: SlotId) -> El {
+        self.measure(e, Measure::Header(id))
+    }
+
     pub(super) fn finish_view(&self) {
         self.rects
             .borrow_mut()
@@ -231,6 +242,20 @@ impl State {
                 .absolute(x, y)
                 .size(w, h)
                 .fill(rgb(accent()))
+                .children(
+                    (w > h)
+                        .then(|| {
+                            [0., w - 4.].map(|left| {
+                                el().absolute(left, -1.)
+                                    .size(4., 4.)
+                                    .radius(2.)
+                                    .fill(rgb(accent()))
+                                    .inert()
+                            })
+                        })
+                        .into_iter()
+                        .flatten(),
+                )
                 .inert()
                 .motion(STILL),
         )
@@ -395,43 +420,82 @@ impl Workspace {
             && !self.settings.hosts[host].collapsed
             && self.host_visible_in_sidebar(host);
         let session_exists = |id: &str| model.sessions.iter().any(|s| s.session_id == id);
-        let valid =
-            match &g.item {
-                Item::Tab(rail, _, session, id) => {
-                    let shown = match rail {
-                        Rail::Toolbar => {
-                            host == self.active
-                                && !self.sidebar_tabs()
-                                && model.selected.as_ref() == Some(session)
-                        }
-                        Rail::Sidebar => sidebar && self.sidebar_tabs(),
-                        // The switcher lists sessions, never tabs.
-                        Rail::Switcher => false,
-                    };
-                    shown
-                        && session_exists(session)
-                        && model.views.get(session).is_some_and(|v| {
-                            v.windows.iter().any(|w| w.window_id.as_ref() == Some(id))
-                        })
-                }
-                Item::Session(_, id) => sidebar && session_exists(id),
-                Item::Switcher(_, id) => session_exists(id),
-                Item::Pane(_, window, id) => {
-                    host == self.active
-                        && model.window().is_some_and(|w| {
-                            w.window_id.as_ref() == Some(window)
-                                && tiled_split(w)
-                                && layout::placements(w, None).0.iter().any(|p| {
-                                    &p.block == id && w.layers[p.layer_index].kind == "tiled"
-                                })
-                        })
-                }
-            };
+        let valid = match &g.item {
+            Item::Tab(rail, _, session, id) => {
+                let shown = match rail {
+                    Rail::Toolbar => {
+                        !self.slots.in_workspace()
+                            && host == self.active
+                            && !self.sidebar_tabs()
+                            && model.selected.as_ref() == Some(session)
+                    }
+                    Rail::Slot(slot) => {
+                        self.slots.in_workspace()
+                            && self.slots.get(*slot).is_some_and(|slot| {
+                                slot.host == g.item.host() && slot.session.as_ref() == Some(session)
+                            })
+                    }
+                    Rail::Sidebar => sidebar && self.sidebar_tabs(),
+                    // The switcher lists sessions, never tabs.
+                    Rail::Switcher => false,
+                };
+                shown
+                    && session_exists(session)
+                    && model
+                        .views
+                        .get(session)
+                        .is_some_and(|v| v.windows.iter().any(|w| w.window_id.as_ref() == Some(id)))
+            }
+            Item::Session(_, id) => sidebar && session_exists(id),
+            Item::Switcher(_, id) => session_exists(id),
+            Item::Pane(_, window, id) => {
+                host == self.active
+                    && model.window().is_some_and(|w| {
+                        w.window_id.as_ref() == Some(window)
+                            && tiled_split(w)
+                            && layout::placements(w, None)
+                                .0
+                                .iter()
+                                .any(|p| &p.block == id && w.layers[p.layer_index].kind == "tiled")
+                    })
+            }
+        };
         valid.then_some(host)
     }
 
     /// Reordering and transfers within the lists first; past them, the canvas.
     fn destination(&self, g: &Gesture, host: usize, point: [f32; 2]) -> Option<Cue> {
+        // The switcher is above both the toolbar and the workspace.
+        if matches!(g.item, Item::Switcher(..)) {
+            return self.rail_destination(g, host, point);
+        }
+        // Neither a revealed toolbar nor floating chips may pass a drop
+        // through to the slot rail or canvas beneath them.
+        if self.slots.in_workspace()
+            && (point[1] < super::toolbar_reveal::shown_height(self) * self.ui_scale()
+                || self
+                    .rearrange
+                    .rect(Measure::FloatingStatus)
+                    .is_some_and(|r| contains(r, point)))
+        {
+            return None;
+        }
+        // Slot rails live *inside* the canvas. Even a no-op insertion or an
+        // invalid transfer must consume the drop over the header.
+        if self.slots.in_workspace()
+            && let Some(slot) = self.slots.leaves.iter().find(|slot| {
+                self.rearrange
+                    .rect(Measure::Header(slot.id))
+                    .is_some_and(|r| contains(r, point))
+            })
+        {
+            return match &g.item {
+                Item::Tab(Rail::Slot(id), ..) if *id == slot.id => {
+                    self.rail_destination(g, host, point)
+                }
+                _ => None,
+            };
+        }
         self.rail_destination(g, host, point)
             .or_else(|| self.canvas_destination(g, point))
     }
@@ -448,11 +512,13 @@ impl Workspace {
                 session: session.clone(),
                 window: None,
             },
-            Item::Tab(Rail::Sidebar | Rail::Toolbar, host, session, window) => Visit {
-                host: *host,
-                session: session.clone(),
-                window: Some(window.clone()),
-            },
+            Item::Tab(Rail::Sidebar | Rail::Toolbar | Rail::Slot(_), host, session, window) => {
+                Visit {
+                    host: *host,
+                    session: session.clone(),
+                    window: Some(window.clone()),
+                }
+            }
             _ => return None,
         };
         let state = &self.rearrange;
@@ -495,7 +561,14 @@ impl Workspace {
             } else if slot.session.is_none() {
                 (DropTarget::Fill(slot.id), rect)
             } else {
-                match drop_zone(rect, point, scale, self.slots.can_split())? {
+                // The header has its own gestures. Start the top split band
+                // immediately below it, even on a minimum-height card. Paint
+                // the cue over the whole half that the new slot will occupy.
+                let [x, y, width, height] = rect;
+                let [_, header_y, _, h] = state.rect(Measure::Header(slot.id))?;
+                let start = (header_y + h).max(top + dead);
+                let body = [x, start, width, (y + height - start).max(0.)];
+                match drop_zone(body, point, scale, self.slots.can_split())? {
                     DropZone::Edge(way) => {
                         (DropTarget::Split(slot.id, way), half_toward(rect, way))
                     }
@@ -547,7 +620,7 @@ impl Workspace {
                     });
                 }
                 let clip = match rail {
-                    Rail::Toolbar => state.rect(Measure::Rail(*rail))?,
+                    Rail::Toolbar | Rail::Slot(_) => state.rect(Measure::Rail(*rail))?,
                     Rail::Sidebar => sidebar?,
                     Rail::Switcher => return None,
                 };

@@ -8,6 +8,7 @@ use rune::Tx;
 
 #[derive(Default)]
 pub struct Setup {
+    details: super::widgets::ScrollFx,
     pub running: Option<String>,
     pub attachment: std::collections::HashMap<String, setup::Attachment>,
     /// One-shot starts headless tests would have run.
@@ -236,6 +237,64 @@ impl Workspace {
     }
 }
 
+/// Preserve the exact preview for both the clipboard and assistive technology.
+/// Keep switches and the empty JSON object together at line boundaries.
+pub(super) fn command_well(label: &str, command: &str, copy: rune::El) -> rune::El {
+    use super::theme::*;
+    use rune::{col, row, text};
+    let tokens = command
+        .match_indices(' ')
+        .map(|(i, _)| i + 1)
+        .chain(std::iter::once(0))
+        .filter_map(|start| {
+            let token = command[start..].split(' ').next()?;
+            (token.starts_with("--") || token == "{}").then_some(start..start + token.len())
+        });
+    row()
+        .w_full()
+        .px(10.)
+        .py(8.)
+        .gap(8.)
+        .center_y()
+        .radius(8.)
+        .fill(tint(0.045))
+        .border(1., border_subtle())
+        .child(
+            col()
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .gap(4.)
+                .child(
+                    text(label)
+                        .font(medium(11.5))
+                        .color(rgb(muted_on_popover())),
+                )
+                .child(
+                    text(command)
+                        .font(mono(11.5))
+                        .color(rgb(ink()))
+                        .wrap_anywhere()
+                        .no_wrap_ranges(tokens),
+                ),
+        )
+        .child(copy)
+}
+
+fn preview(key: &str, label: &str, command: &str, tab: i32) -> rune::El {
+    let value = command.to_owned();
+    let copy = super::widgets::pill(
+        key,
+        "Copy",
+        super::widgets::Pill::Neutral,
+        24.,
+        move |_, tx| tx.copy(value.clone()),
+    )
+    .label(format!("Copy command · {label}"))
+    .tab_index(tab);
+    command_well(label, command, copy)
+}
+
 pub fn dialog(s: &Workspace, endpoint: &str) -> rune::El {
     use super::{
         theme::*,
@@ -279,35 +338,71 @@ pub fn dialog(s: &Workspace, endpoint: &str) -> rune::El {
                 .child(
                     text(error.clone())
                         .font(ui(12.))
-                        .color(rgb(danger()))
+                        .color(rgb(danger_on_popover()))
                         .wrap(),
                 ),
         );
     }
+    let lead = "Starts a personal server as the SSH login user only if none is running. This is one attempt, not permission to auto-start on reconnect.";
+    let note = format!(
+        "Uses your SSH configuration and the Rex executable already installed on both machines (preview.14 or newer). SSH must already work without a password prompt. No packages, system services or sessions are created. The server may create its own user config/state files.\n\n\
+         The server keeps running after this app closes, until it is stopped or the host restarts. On Linux with systemd, logging out of {host} also ends it and every session in it unless lingering is on for that login (loginctl enable-linger). This action does not turn lingering on.{install_hint}"
+    );
+    let details = col()
+        .key("ssh-start-details")
+        .w_full()
+        .pr(8.)
+        .min_h(0.)
+        .shrink()
+        .gap(10.)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(10.)
+        .on_scroll_offset(s.ssh_setup.details.auto_thumb(0., 4.))
+        .child(text(lead).font(ui(13.)).color(rgb(ink())).wrap())
+        .child(preview("copy-ssh-start", "On this machine", &command, 4))
+        .child(preview(
+            "copy-ssh-version",
+            "On host, via your SSH",
+            "rex version --json",
+            5,
+        ))
+        .child(preview(
+            "copy-ssh-server",
+            "Then on host (chosen by Rex)",
+            "rex server start --json",
+            6,
+        ))
+        .child(
+            text(note)
+                .font(ui(12.))
+                .color(rgb(muted_on_popover()))
+                .wrap_anywhere(),
+        );
     body = body
-        .child(text(endpoint).font(ui(12.)).color(rgb(muted())).wrap())
+        .child(
+            text(endpoint)
+                .font(mono(11.5))
+                .color(rgb(muted_on_popover()))
+                .truncate_middle()
+                .help_when_truncated(endpoint.to_owned()),
+        )
         .child(
             col()
                 .min_h(0.)
                 .shrink()
-                .scroll(rune::ScrollSpec { stick_bottom: false })
-                .scroll_edge_fade(10.)
-                .child(text(format!(
-                    "Uses your SSH configuration and the Rex executable already installed on both machines (preview.14 or newer). Starts a personal server as the SSH login user only if none is running. No packages, system services or sessions are created. The server may create its own user config/state files.\n\n\
-                     The server keeps running after this app closes, until it is stopped or the host restarts. On Linux with systemd, logging out of {host} also ends it and every session in it unless lingering is on for that login (loginctl enable-linger). This action does not turn lingering on.{install_hint}\n\n\
-                     This is one attempt, not permission to auto-start on reconnect. SSH must already work without a password prompt."
-                )).font(ui(12.)).color(rgb(muted())).wrap()),
-        )
-        .child(text(format!("On this machine: {command}")).font(ui(12.).mono()).color(rgb(ink())).wrap())
-        .child(text("On host, via your SSH: rex version --json, then rex server start --json (chosen by Rex)")
-            .font(ui(12.).mono()).color(rgb(ink())).wrap());
+                .w_full()
+                .child(details)
+                .child(s.ssh_setup.details.thumb_el().key("ssh-start-thumb")),
+        );
     if let Some(running) = &s.ssh_setup.running {
         body = body.child(
             text(format!(
                 "Starting {running}… Closing this dialog does not cancel the requested start."
             ))
             .font(ui(12.))
-            .color(rgb(muted()))
+            .color(rgb(muted_on_popover()))
             .wrap(),
         );
     }
@@ -358,14 +453,13 @@ pub fn dialog(s: &Workspace, endpoint: &str) -> rune::El {
         .gap(8.)
         .justify_end()
         .child(
-            pill(
+            super::dialogs::safe_default(pill(
                 "cancel-ssh-start",
                 if busy { "Close" } else { "Not now" },
                 Pill::Neutral,
                 32.,
                 |s, tx| s.cancel_panel(tx),
-            )
-            .default_button()
+            ))
             .tab_index(1),
         )
         .child(start);

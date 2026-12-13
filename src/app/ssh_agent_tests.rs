@@ -369,3 +369,61 @@ fn about_debug_info_redacts_ssh_auth_failure_and_never_leaks_socket_path() {
         "hostname leaked: {debug}"
     );
 }
+
+#[test]
+fn custom_socket_form_and_its_picker_stay_over_remote_hosts() {
+    let mut ws = workspace_hosts(2);
+    ws.settings.chrome_theme = rex_rune::settings::ChromeTheme::GruvboxDark;
+    ws.sync_chrome(&mut rune::Tx::default());
+    ws.ssh_agent.available = true;
+    ws.perform(Intent::Settings, &mut rune::Tx::default());
+    ws.open_section(SettingsSection::Hosts);
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_center("ssh-agent"));
+    settle(&mut rt);
+    let before = rect(&rt, "ssh-agent");
+    click(&mut rt, "ssh-agent");
+    settle(&mut rt);
+    assert_settings_under(&rt);
+    rt.update(|s, tx| s.perform(Intent::SshAgentCustom, tx));
+    settle(&mut rt);
+    assert_settings_under(&rt);
+    assert!(has(&rt, "settings-modal"));
+    rt.update(|s, tx| s.submit(tx));
+    settle(&mut rt);
+    let palette = crate::app::theme::palette();
+    let elements = rt.elements();
+    let note = elements
+        .iter()
+        .find(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Path to a Unix SSH"))
+        })
+        .unwrap();
+    let error = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("form-error"))
+        .unwrap();
+    assert_eq!(
+        note.text_color,
+        Some(crate::app::theme::rgb(palette.muted_on_popover))
+    );
+    assert_eq!(
+        error.text_color,
+        Some(crate::app::theme::rgb(palette.match_danger))
+    );
+    assert_eq!(rect(&rt, "ssh-agent"), before);
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert_settings_under(&rt);
+    assert!(matches!(
+        rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::SshAgents
+    ));
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert_eq!(rect(&rt, "ssh-agent"), before);
+    assert!(focused(&rt).is_some_and(|path| path.contains("ssh-agent")));
+}

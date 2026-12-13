@@ -85,17 +85,18 @@ try:
         if not fading:
             # Actual-label Settings search, then toggle the centered row's existing-kit switch.
             desk.key("ctrl+comma")
-            desk.x("mousemove", "--window", window, 200, 92)
+            desk.x("mousemove", "--window", window, 200, accept.TOOLBAR_HEIGHT + 34)
             desk.x("click", 1)
             desk.type("Fade headers in inactive windows")
             desk.key("Return")
             time.sleep(2.8)
             desk.capture(window, "settings-native")
-            desk.x("mousemove", "--window", window, 864, 406)
+            desk.x("mousemove", "--window", window, 864, 398)
             desk.x("click", 1)
             wait(lambda: not json.loads(config.read_text())["interface"]["fade_pane_headers_in_inactive_window"],
                  "Settings switch did not save")
             desk.key("Escape", "Escape")
+            time.sleep(.5)
         prefix = "on" if fading else "off"
         desk.capture(window, prefix + "-focused")
         desk.x("windowfocus", other_window)
@@ -106,14 +107,25 @@ try:
         desk.capture(window, prefix + "-refocused")
         pictures = [Image.open(work / "captures" / f"{prefix}-{state}.png").convert("RGB")
                     for state in ("focused", "unfocused", "refocused")]
-        # Card body excludes the pre-existing active edge and shadow. Cursor hidden by PTY.
-        body = (20, 95, 1000, 680)
-        header = (24, 55, 1000, 80)
+        # Always keeps a card with a 6 pt margin. Stay clear of the curved
+        # focus perimeter, which changes even with fading off.
+        margin = 6
+        top = accept.TOOLBAR_HEIGHT + margin
+        first_row = top + 28
+        body = (20, first_row + 8, 1000, 680)
+        # Focus loss quiets the action icons in both modes. Only the opt-in
+        # setting fades the program glyph and name. Check them independently.
+        end = pictures[0].width - margin - 8
+        actions_start = end - 4 * 24 - 3 * 2
+        title = (margin + 12, top + 4, actions_start, first_row - 2)
+        actions = (actions_start, title[1], end, title[3])
         for picture in pictures[1:]:
             assert ImageChops.difference(pictures[0].crop(body), picture.crop(body)).getbbox() is None
-        changed = ImageChops.difference(pictures[0].crop(header), pictures[1].crop(header)).getbbox()
-        assert bool(changed) == fading, (prefix, changed)
-        assert ImageChops.difference(pictures[0].crop(header), pictures[2].crop(header)).getbbox() is None
+        for region, expected in [(title, fading), (actions, True)]:
+            focused = pictures[0].crop(region)
+            changed = ImageChops.difference(focused, pictures[1].crop(region)).getbbox()
+            assert bool(changed) == expected, (prefix, region, changed)
+            assert ImageChops.difference(focused, pictures[2].crop(region)).getbbox() is None
         now = size()
         for key in ("columns", "rows", "owner"):
             assert now[key] == initial[key], (key, initial, now)

@@ -104,6 +104,7 @@ fn inventory_states_priority_words_and_host_session_identity() {
     let (mut ws, _rx) = fixture();
     assert_eq!(label(&ws).as_deref(), Some("2 need you"));
     assert_eq!(ws.activity_chip().unwrap().tone(), warning());
+    assert_eq!(ws.activity_chip().unwrap().icon().name, "rex-waiting");
     // Same tab and session ids on the other host remain distinct.
     state(&mut ws, 0, "front", ProgramState::Blocked);
     assert_eq!(
@@ -152,6 +153,8 @@ fn inventory_states_priority_words_and_host_session_identity() {
     });
     assert_eq!(label(&ws).as_deref(), Some("1 error"));
     assert_eq!(ws.activity_chip().unwrap().tone(), danger());
+    assert_eq!(ws.activity_chip().unwrap().icon().name, "rex-error");
+    assert_eq!(ws.activity_chip().unwrap().breakdown(), "1 error");
     state(&mut ws, 0, "build", ProgramState::Error);
     assert_eq!(label(&ws).as_deref(), Some("2 errors"));
     ws.settings.notifications.show_in_tabs = false;
@@ -331,9 +334,10 @@ fn the_chip_has_one_label_and_waits_for_briefer_chips_in_a_narrow_window() {
                 .unwrap();
             assert_eq!(
                 chip.help.as_deref(),
-                Some("2 need you · Show activity · Ctrl Alt A")
+                Some("2 need you, 2 errors · Show activity · Ctrl Alt A")
             );
             assert_eq!(element_text(&rt, "activity-chip"), ["2 need you"]);
+            assert_eq!(rect(&rt, "activity-chip-icon")[2..], [12., 12.]);
             room(&rt, width, sidebar, &format!("{what}, chip alone"));
 
             // A key sequence in progress: in a narrow window the chip waits for it.
