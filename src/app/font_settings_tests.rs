@@ -981,6 +981,7 @@ fn font_fallback_on_the_command_line_still_overrides_the_saved_list() {
     let scratch = crate::app::scratch::Folder::new("font-override");
     let path = scratch.join("workspace.json");
     let mut ws = Workspace::new(options, settings, path, handle, None);
+    ws.window_focused = true;
     ws.test_folder = Some(scratch);
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     ws.open_advanced_fonts(&mut rune::Tx::default());

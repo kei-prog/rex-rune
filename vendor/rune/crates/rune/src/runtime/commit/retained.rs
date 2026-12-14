@@ -10,10 +10,16 @@ use super::*;
 mod eligibility;
 mod expand;
 mod plan;
+mod solve;
+mod virtuals;
+pub(in crate::runtime) use virtuals::VirtualSpliceCheckpoint;
 use eligibility::{
-    UntouchedScan, arr_close, el_splice_blocker, has_definite_size,
-    is_independent_subtree_container, mark_plans_dirty_to_root, move_slice_preserving_inputs,
-    node_has_external_layout_dep, rect_close, repair_child_keys,
+    arr_close, el_splice_blocker, has_interior_scrollport, move_slice_preserving_inputs,
+    node_has_external_layout_dep, node_subtree_spliceable, path_eq_or_under, rect_close,
+    repair_child_keys,
+};
+use solve::{
+    UntouchedScan, has_definite_size, is_independent_subtree_container, mark_plans_dirty_to_root,
 };
 
 /// Maximum direct children of spine ancestors whose rects are checked individually after a splice.
@@ -41,6 +47,9 @@ pub(super) struct SplicePlan {
     provided: Option<Rc<cx::provided::ScopeNode>>,
     builder: RetainedBuilderFn,
     child: Option<El>,
+    region_reads: crate::memo::RetainedRegionReads,
+    pub(super) expected_focused_input: Option<String>,
+    pub(super) windowed_virtuals: Vec<String>,
     #[cfg(debug_assertions)]
     snapshot: Vec<String>,
 }
@@ -53,7 +62,7 @@ impl Measurement<'_> {
     pub(in crate::runtime) fn splice_retained(
         mut self,
         text: &mut TextSystem,
-        _tx: &Tx,
+        tx: &Tx,
     ) -> SpliceOutcome {
         let ingress_order = self.retained.drain_live_order();
         if ingress_order.is_empty() {
@@ -113,11 +122,9 @@ impl Measurement<'_> {
         let mut fallback: Option<RetainedFallbackReason> = None;
         let mut extra_a11y_read = false;
         let mut extra_caret_read = false;
-        let mut extra_window_size_read = false;
         let mut extra_edr_read = false;
         let mut extra_shader_reads = Vec::new();
         let mut extra_network_read = false;
-        let mut extra_wall_wake: Option<i128> = None;
         let mut extra_layout_reads = layout_read::LayoutReads::new();
         #[cfg(test)]
         let mut built_order = Vec::with_capacity(plans.len());
@@ -138,13 +145,14 @@ impl Measurement<'_> {
                     sub_cx.titlebar = base_titlebar;
                     sub_cx.provided = plan.provided.clone();
 
-                    let (mut child, child_cx) = crate::memo::in_retained_region(plan.id, || {
-                        crate::runtime::with_provided(plan.provided.as_ref(), || {
-                            input::focus::access_keys::with_keyboard_cues(cues, || {
-                                (plan.builder)(state, sub_cx)
+                    let ((mut child, child_cx), region_replayed) =
+                        crate::memo::in_retained_region_reads(plan.id, || {
+                            crate::runtime::with_provided(plan.provided.as_ref(), || {
+                                input::focus::access_keys::with_keyboard_cues(cues, || {
+                                    (plan.builder)(state, sub_cx)
+                                })
                             })
-                        })
-                    });
+                        });
                     #[cfg(test)]
                     built_order.push(plan.id);
                     repair_child_keys(&mut child, &plan.path, key_diagnostics);
@@ -161,24 +169,25 @@ impl Measurement<'_> {
                         fallback = Some(RetainedFallbackReason::WindowSettingsChanged);
                         break;
                     }
-                    if let Some(reason) = el_splice_blocker(&child) {
+                    if let Some(reason) =
+                        el_splice_blocker(&child, &plan.path, plan.expected_focused_input.as_deref())
+                    {
                         fallback = Some(reason);
                         break;
                     }
                     extra_a11y_read |= child_cx.a11y_read.get();
                     extra_caret_read |= child_cx.caret_read.get();
-                    extra_window_size_read |= child_cx.window_size_read.get();
+                    plan.region_reads = crate::memo::RetainedRegionReads {
+                        window_size: child_cx.window_size_read.get(),
+                        clock_generation: child_cx.clock_generation_read.get(),
+                        wall_wake: child_cx.wall_wake.get(),
+                    }
+                    .merge(region_replayed);
                     extra_edr_read |= child_cx.edr_headroom_read.get();
                     for hash in child_cx.shader_status_reads.into_inner() {
                         cx::shader_status::note_shader_read(&mut extra_shader_reads, hash);
                     }
                     extra_network_read |= child_cx.network_status_read.get();
-                    if let Some(child_wake) = child_cx.wall_wake.get() {
-                        extra_wall_wake = Some(match extra_wall_wake {
-                            Some(cur) => cur.min(child_wake),
-                            None => child_wake,
-                        });
-                    }
                     for read in child_cx.layout_reads.into_inner() {
                         layout_read::note_read_at(
                             &mut extra_layout_reads,
@@ -197,14 +206,15 @@ impl Measurement<'_> {
             });
         };
 
-        if let Some(emptied) = emptied {
+        let mut emptied = emptied;
+        if self.panic.enabled() {
             let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
             if let Err(payload) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_builders))
             {
                 drop((memo_guard, view_time));
                 let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path.as_str().to_owned());
-                self.note_remount_panic(emptied, el_ctx.as_deref(), payload);
+                self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), el_ctx.as_deref(), payload);
                 self.retained
                     .note_fallback(RetainedFallbackReason::BuilderPanicked);
                 return SpliceOutcome::Fallback;
@@ -212,38 +222,82 @@ impl Measurement<'_> {
         } else {
             run_builders();
         }
-        let (memo, replayed) = memo_guard.finish();
-        drop(view_time);
-        *self.memo = memo;
         if let Some(reason) = fallback {
+            let (memo, _) = memo_guard.finish();
+            drop(view_time);
+            *self.memo = memo;
             self.retained.note_fallback(reason);
             return SpliceOutcome::Fallback;
         }
+
+        // Builders ran in deterministic ingress order above; now sort plans by tree pre-order for
+        // virtual windowing and linear emission into the dense `Vec<Node>` buffer.
+        plans.sort_unstable_by_key(|p| p.old_idx);
+        let any_plan_has_virtual = plans.iter().any(|p| {
+            p.child
+                .as_ref()
+                .is_some_and(|c| c.flags.has(crate::el::ElFlags::HAS_VIRTUAL))
+        });
+        let any_dirty_virtual = any_plan_has_virtual
+            || self.virtuals.keys().any(|p| plans.iter().any(|plan| path_eq_or_under(p, &plan.path)))
+            || self.virtual_items.keys().any(|p| plans.iter().any(|plan| path_eq_or_under(p, &plan.path)));
+        self.splice_undo = (any_dirty_virtual || !self.virtual_culled.is_empty())
+            .then(|| VirtualSpliceCheckpoint::capture(&self, &plans));
+
+        // Anchor only virtual lists under dirty plans while `self.nodes` still holds live scroll
+        // viewports, leaving exterior untouched lists completely unmutated.
+        if any_dirty_virtual && !self.virtuals.is_empty() {
+            self.anchor_virtuals_matching(|p| plans.iter().any(|plan| path_eq_or_under(p, &plan.path)));
+        }
+        // Clear stale culled virtual row paths from prior commits before windowing/splicing
+        // (saved in `splice_undo` for atomic rollback on fallback or discard).
+        self.virtual_culled.clear();
+
+        if any_plan_has_virtual {
+            let win_res = if self.panic.enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::text::lend(&mut *text, || self.window_retained_plans(&mut plans, tx))
+                })) {
+                    Ok(res) => res,
+                    Err(payload) => {
+                        drop((memo_guard, view_time));
+                        if let Some(cp) = self.splice_undo.take() {
+                            cp.rollback_measurement(&mut self);
+                        }
+                        self.note_remount_panic(emptied.take().expect("panic recovery emptied cache"), None, payload);
+                        self.retained
+                            .note_fallback(RetainedFallbackReason::BuilderPanicked);
+                        return SpliceOutcome::Fallback;
+                    }
+                }
+            } else {
+                crate::text::lend(&mut *text, || self.window_retained_plans(&mut plans, tx))
+            };
+            if let Err(reason) = win_res {
+                let (memo, _) = memo_guard.finish();
+                drop(view_time);
+                *self.memo = memo;
+                if let Some(cp) = self.splice_undo.take() {
+                    cp.rollback_measurement(&mut self);
+                }
+                self.retained.note_fallback(reason);
+                return SpliceOutcome::Fallback;
+            }
+        }
+
+        let (memo, replayed) = memo_guard.finish();
+        drop(view_time);
+        *self.memo = memo;
         self.caret_read |= extra_caret_read || replayed.caret;
-        self.window_size_read |= extra_window_size_read || replayed.window_size;
         self.edr_headroom_read |= extra_edr_read || replayed.edr_headroom;
         for hash in extra_shader_reads.into_iter().chain(replayed.shader_statuses) {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= extra_network_read || replayed.network_status;
-        for wake in [extra_wall_wake, replayed.wall_wake].into_iter().flatten() {
-            self.view_wall_wake = Some(match self.view_wall_wake {
-                Some(cur) => cur.min(wake),
-                None => wake,
-            });
-        }
         for read in extra_layout_reads.into_iter().chain(replayed.layout) {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
-
-        // Anchor scrolled virtual lists while `self.nodes` still holds live scroll viewports,
-        // so `measure_virtuals` does not re-apply a stale `anchor_delta()` on sibling transcripts.
-        if !self.virtuals.is_empty() {
-            self.anchor_virtuals();
-        }
-        // Builders ran in deterministic ingress order above; now sort plans by tree pre-order for
-        // linear emission into the dense `Vec<Node>` buffer.
-        plans.sort_unstable_by_key(|p| p.old_idx);
 
         let mut on_spine = std::mem::take(&mut self.memo.remount_spine);
         on_spine.clear();
@@ -286,6 +340,7 @@ impl Measurement<'_> {
         let mut spine_nodes: Vec<(usize, usize)> = Vec::new();
         let mut spine_siblings: Vec<(usize, usize)> = Vec::new();
         let mut too_many_siblings = false;
+        let mut post_flatten_blocker: Option<RetainedFallbackReason> = None;
 
         let mut plan_cursor = 0usize;
         let mut old_idx = 0usize;
@@ -330,7 +385,7 @@ impl Measurement<'_> {
                 path_buf.push_str(&nodes[new_container_idx].path);
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
-                    old_present_len: 0,
+                    old_present_len: self.memo.present_len,
                     old_node_index: self.node_index,
                     old_cursor: 0,
                     committing: self.committing,
@@ -389,14 +444,40 @@ impl Measurement<'_> {
                 debug_assert_eq!(synced_slot, container_taffy);
                 plan.dirty = dirty;
                 plan.new_subtree_end = nodes.len();
-                if can_subtree {
-                    for n in &nodes[(new_container_idx + 1)..plan.new_subtree_end] {
-                        if node_has_external_layout_dep(n)
-                            || n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some())
-                        {
-                            can_subtree = false;
-                            break;
-                        }
+                // Re-check newly flattened descendants because `bind_path` callbacks run during
+                // flatten and can inject children (such as virtual lists, inputs, or portals)
+                // that were not visible to `el_splice_blocker` or `window_retained_plans`.
+                for i in (new_container_idx + 1)..plan.new_subtree_end {
+                    let n = &nodes[i];
+                    let unwindowed_virtual = (n.virtual_list() || n.virtual_items())
+                        && !plan.windowed_virtuals.iter().any(|p| p == n.path.as_str());
+                    let missing_scrollport = n.virtual_list()
+                        && !has_interior_scrollport(&nodes, new_container_idx, i);
+                    if !node_subtree_spliceable(n, plan.expected_focused_input.as_deref())
+                        || unwindowed_virtual
+                        || missing_scrollport
+                        || n.text().is_some_and(|t| t.redacted)
+                        || self.retained.path_to_id.contains_key(n.path.as_str())
+                    {
+                        post_flatten_blocker.get_or_insert_with(|| {
+                            if n.input.is_some() || n.ime_cursor() {
+                                RetainedFallbackReason::FocusOrIme
+                            } else if self.retained.path_to_id.contains_key(n.path.as_str()) {
+                                RetainedFallbackReason::NestedRetained
+                            } else {
+                                RetainedFallbackReason::UnsupportedSubtree
+                            }
+                        });
+                        break;
+                    }
+                    if can_subtree
+                        && (node_has_external_layout_dep(n)
+                            || n.text_spec().is_some_and(|t| {
+                                t.cold.trailing_last_line.is_some()
+                                    || inline::has_auto_line_widgets(t)
+                            }))
+                    {
+                        can_subtree = false;
                     }
                 }
                 old_idx = plan.subtree_end;
@@ -447,6 +528,26 @@ impl Measurement<'_> {
         self.memo.path_scratch = path_buf;
 
         taffy.finish_flatten();
+        if let Some(reason) = post_flatten_blocker {
+            mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, true);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            self.node_index.rebuild(self.nodes.len());
+            for (i, n) in self.nodes.iter().enumerate() {
+                self.node_index.insert(n.id, i);
+            }
+            nodes.clear();
+            *self.spare_nodes = nodes;
+            pending.clear();
+            reused.clear();
+            self.memo.pending_scratch = pending;
+            self.memo.reused_scratch = reused;
+            *self.layout = taffy;
+            if let Some(cp) = self.splice_undo.take() {
+                cp.rollback_measurement(&mut self);
+            }
+            self.retained.note_fallback(reason);
+            return SpliceOutcome::Fallback;
+        }
         let root_id = nodes[0].taffy;
         let can_subtree = can_subtree
             && !scan.has_external_dep
@@ -502,11 +603,10 @@ impl Measurement<'_> {
             });
         }
         if bounds_ok && (!self.virtuals.is_empty() || !self.virtual_items.is_empty()) {
-            let saved_scrolls = self.scrolls.clone();
-            let saved_touch = *self.touch_scroll;
-            if self.measure_virtuals(&nodes, false, None) || self.windows_move(&nodes) {
-                *self.scrolls = saved_scrolls;
-                *self.touch_scroll = saved_touch;
+            let in_dirty = |p: &str| plans.iter().any(|plan| path_eq_or_under(p, &plan.path));
+            let dirty_retry = any_dirty_virtual
+                && self.measure_virtuals_matching(&nodes, tx.commit.pins_bottom(), Some(tx), in_dirty);
+            if dirty_retry || self.windows_move_excluding(&nodes, in_dirty) {
                 bounds_ok = false;
             }
         }
@@ -528,6 +628,9 @@ impl Measurement<'_> {
             self.memo.pending_scratch = pending;
             self.memo.reused_scratch = reused;
             *self.layout = layout;
+            if let Some(cp) = self.splice_undo.take() {
+                cp.rollback_measurement(&mut self);
+            }
             self.retained
                 .note_fallback(RetainedFallbackReason::LayoutBoundsChanged);
             return SpliceOutcome::Fallback;
@@ -543,6 +646,10 @@ impl Measurement<'_> {
             self.retained.last_splice_order = built_order;
         }
         let retained_rebuilt = plans.len() as u64;
+        let retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)> = plans
+            .iter()
+            .map(|p| (p.id, p.region_reads))
+            .collect();
         #[cfg(debug_assertions)]
         let retained_snapshots: Vec<(u64, Vec<String>)> = plans
             .into_iter()
@@ -560,13 +667,14 @@ impl Measurement<'_> {
             defaults: self.defaults.clone(),
             titlebar: self.titlebar,
             caret_read: self.caret_read,
-            window_size_read: Some(self.window_size_read),
+            window_size_read: None,
             wm_state_read: None,
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
-            view_wall_wake: Some(self.view_wall_wake),
+            clock_generation_read: None,
+            view_wall_wake: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),
@@ -575,6 +683,8 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: None,
             retained_rebuilt,
+            retained_region_reads,
+            virtual_splice_rollback: self.splice_undo.take().map(Box::new),
             #[cfg(debug_assertions)]
             retained_snapshots,
         })
@@ -582,4 +692,8 @@ impl Measurement<'_> {
 }
 
 #[cfg(test)]
+mod scroll_splice_tests;
+#[cfg(test)]
 mod subtree_layout_tests;
+#[cfg(test)]
+mod virtual_splice_tests;

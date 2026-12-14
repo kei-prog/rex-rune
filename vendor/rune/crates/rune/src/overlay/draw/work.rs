@@ -209,7 +209,9 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
     {
         let rt = overlay.app.rt_mut();
         prepare_gpu_resources(renderer, gpu, rt, size, true);
-        renderer.next_instances_with_prefix(rt.paint_count(), overlay.looped.clone(), rt.upload_prefix_proof(overlay.looped.is_some()), &rt.instances);
+        let proof = rt.upload_prefix_proof(overlay.looped.is_some());
+        rt.note_upload_prefix_submitted(rt.paint_count(), proof, rt.instances.len());
+        renderer.next_instances_with_prefix(rt.paint_count(), overlay.looped.clone(), proof, &rt.instances);
     }
     let encoder = create_frame_encoder(gpu);
     // On a loop-only frame, redraw only where the loop drew into the renderer's kept frame and
@@ -531,7 +533,11 @@ pub(in crate::overlay) fn settle(overlay: &mut OverlayFrame<'_>, submitted: Inst
     }
     #[cfg(target_os = "macos")]
     let next_tick = live.pacing.as_ref().filter(|p| !overlay.prewarm && p.paced()).map(|p| submitted + Duration::from_secs_f64(1.0 / p.refresh_hz()));
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let next_tick = (!overlay.prewarm)
+        .then(|| live.compositor_pace.next_tick(submitted))
+        .flatten();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let next_tick = None;
     overlay.core.idle = idle_after(overlay.app.rt(), info.animating, next_tick);
     overlay.core.runtime_idle = !overlay.prewarm && idle_after(overlay.app.rt(), info.runtime_animating, next_tick);
@@ -565,7 +571,25 @@ pub(in crate::overlay) fn settle(overlay: &mut OverlayFrame<'_>, submitted: Inst
         if !overlay.prewarm { overlay.core.meter.set_pacing(crate::platform::display_link::pacing(live.pacing.as_ref(), !idle)); }
         overlay.more = false;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        live.compositor_pace.note_presented(submitted);
+        let compositor_owns_next = if overlay.prewarm || overlay.core.idle {
+            live.compositor_pace.coast_immediate();
+            false
+        } else {
+            live.compositor_pace.ensure_subscribed()
+        };
+        if !overlay.prewarm {
+            overlay.core.meter.set_pacing(overlay.core.pacing_state(!overlay.core.idle));
+        }
+        overlay.more = if overlay.prewarm || compositor_owns_next {
+            false
+        } else {
+            frame::wants_more(overlay.core.idle, overlay.core.awaiting_layer_frame())
+        };
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = submitted;
         if !overlay.prewarm { overlay.core.meter.set_pacing(overlay.core.pacing_state(!overlay.core.idle)); }

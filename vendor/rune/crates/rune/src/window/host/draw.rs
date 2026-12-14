@@ -24,9 +24,11 @@ use crate::window::surface::acquire;
 use crate::window::surface::{
     Backoff, BackoffEffect, BackoffEvent, Missed, Presented, SurfaceRetries, Win, reblend_core,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::window::surface::RedrawEvent;
 #[cfg(target_os = "macos")]
 use crate::window::surface::{
-    RedrawEvent, TIMEOUT_RETRY, TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
+    TIMEOUT_RETRY, TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
     frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
 };
 #[cfg(target_os = "windows")]
@@ -44,6 +46,8 @@ pub(in crate::window) mod settle_pace;
     allow(unused_imports)
 )]
 pub(in crate::window) use quiet::loop_step;
+#[cfg(test)]
+pub(in crate::window) use frame::macos_live_resize_transaction;
 #[cfg(test)]
 use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
 #[cfg(test)]
@@ -242,6 +246,7 @@ impl Host {
             self.clipboard.flush_core(self.app.rt_mut());
             crate::haptics::flush_live(self.app.rt_mut(), false);
         }
+        self.frame_reports.skipped(crate::FrameSkip::Timeout);
         self.meter.set_pacing(l.pacing_state(true));
     }
 
@@ -274,6 +279,7 @@ impl Host {
             self.frame_reports.skipped(crate::FrameSkip::Covered);
         }
         crate::haptics::flush_live(self.app.rt_mut(), false);
+        self.apply_post_frame_cold_trim();
     }
 
     pub(in crate::window) fn redraw(&mut self) {
@@ -293,10 +299,11 @@ impl Host {
     }
 
     fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
+        let Some(guard) = frame::DrawGuard::enter(self) else { return };
         #[cfg(target_os = "macos")]
-        objc2::rc::autoreleasepool(|_| self.draw_inner(resizing, from_display_tick));
+        objc2::rc::autoreleasepool(|_| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]
-        self.draw_inner(resizing, from_display_tick);
+        guard.host.draw_inner(resizing, from_display_tick);
     }
 
     fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {
@@ -375,6 +382,8 @@ struct FrameState {
     transactional: bool,
     #[cfg(target_os = "macos")]
     used_copy_src: bool,
+    #[cfg(target_os = "macos")]
+    used_metal_alpha: bool,
     #[cfg(target_os = "macos")]
     timeout_cause: Option<TimeoutCause>,
     frame_decision: crate::window::surface::FrameDecision,
@@ -593,7 +602,7 @@ impl WindowFrame<'_> {
         let has_compositor = self.host.app.has_compositor();
         let size = (l.config.width, l.config.height);
         let has_alpha = l.alpha.is_some();
-        match sync_metal_copy_src_before_acquire(
+        let ok = match sync_metal_copy_src_before_acquire(
             surface,
             gpu,
             &mut l.config,
@@ -634,7 +643,8 @@ impl WindowFrame<'_> {
                     ));
                 false
             }
-        }
+        };
+        ok && self.sync_metal_alpha_pre_acquire()
     }
 
     #[cfg(target_os = "macos")]
@@ -689,15 +699,6 @@ impl WindowFrame<'_> {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn record_copy_src_usage(&mut self) {
-        self.state.used_copy_src = self
-            .host
-            .win
-            .as_ref()
-            .is_some_and(|l| l.native.copy_src.tracks_presented())
-            && self.frame_needs_copy_src();
-    }
 
     #[cfg(target_os = "macos")]
     fn settle_launch_drawables(&mut self, now: Instant) {

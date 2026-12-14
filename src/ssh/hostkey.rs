@@ -347,6 +347,13 @@ if [ -f deny_after_append ] && grep -qs 'ssh-ed25519 cGlu' known; then
   echo 'fixture: Permission denied (publickey).' >&2; exit 255
 fi
 if [ -f recognized ] && grep -qs 'ssh-ed25519 cGlu' .ssh/known_hosts known; then
+  if [ -f gateway ]; then
+    for last in "$@"; do :; done
+    if [ "$last" = "rex server status --json --autostart=false" ]; then
+      echo '{"endpoint":"unix:///run/rex/server.sock"}'; exit 0
+    fi
+    echo "exec request failed on channel 0" >&2; exit 255
+  fi
   echo 'none tester'; exit 0
 fi
 echo 'No ED25519 host key is known for fixture and you have requested strict checking.' >&2
@@ -399,6 +406,22 @@ esac"#,
         async fn trust(&self, offer: &Offer) -> Result<()> {
             trust_with(offer, &self.tools(), self.dir.path(), None).await
         }
+    }
+
+    #[tokio::test]
+    async fn first_trust_rechecks_a_gateway_without_a_shell() {
+        let f = Fixture::new();
+        let known = f.dir.path().join("known");
+        f.config(known.to_str().unwrap(), "");
+        for flag in ["recognized", "gateway"] {
+            fs::write(f.dir.path().join(flag), "").unwrap();
+        }
+        let offer = f.offer().await.unwrap();
+        f.trust(&offer).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(known).unwrap(),
+            "[parsed.example]:2201 ssh-ed25519 cGlu\n"
+        );
     }
 
     #[tokio::test]

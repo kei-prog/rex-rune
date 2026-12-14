@@ -21,6 +21,9 @@ impl Measurement<'_> {
         cx_out: &mut cx::CxCore,
         before_window: bool,
     ) {
+        if before_window {
+            self.retained.begin_staging();
+        }
         if !root.flags.has(ElFlags::HAS_RETAINED) {
             return;
         }
@@ -100,13 +103,23 @@ impl Measurement<'_> {
 
             let state = self.app.states_ref();
             let cues = self.keyboard_cues;
-            let (mut child, child_cx) = crate::memo::in_retained_region(spec.id, || {
-                crate::runtime::with_provided(spec.provided.as_ref(), || {
-                    input::focus::access_keys::with_keyboard_cues(cues, || {
-                        (spec.builder)(state, sub_cx)
+            let ((mut child, child_cx), region_replayed) =
+                crate::memo::in_retained_region_reads(spec.id, || {
+                    crate::runtime::with_provided(spec.provided.as_ref(), || {
+                        input::focus::access_keys::with_keyboard_cues(cues, || {
+                            (spec.builder)(state, sub_cx)
+                        })
                     })
-                })
-            });
+                });
+            let region_reads = crate::memo::RetainedRegionReads {
+                window_size: child_cx.window_size_read.get(),
+                clock_generation: child_cx.clock_generation_read.get(),
+                wall_wake: child_cx.wall_wake.get(),
+            }
+            .merge(region_replayed);
+            child_cx.window_size_read.set(cx::WindowSizeRead::NONE);
+            child_cx.clock_generation_read.set(false);
+            child_cx.wall_wake.set(None);
             let child_path = node_path(&path, child.key.as_deref(), el.children.len());
             repair_child_keys(&mut child, &child_path, self.key_diagnostics);
             #[cfg(debug_assertions)]
@@ -140,6 +153,7 @@ impl Measurement<'_> {
                 duplicate_in_pass: false,
                 had_static_children,
                 had_on_path,
+                region_reads,
                 #[cfg(debug_assertions)]
                 snapshot,
             });

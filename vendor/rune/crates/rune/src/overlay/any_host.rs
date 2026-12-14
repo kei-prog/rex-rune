@@ -52,6 +52,16 @@ impl AnyHost for OverlayHost {
         self.core.wake_deadline(self.app.rt())
     }
 
+    fn wants_clock_watch(&self) -> bool {
+        !self.core.closed && !self.core.shared.is_closed() && self.app.rt().wants_clock_watch()
+    }
+
+    fn invalidate_dormant_clock_memos(&mut self) {
+        if !self.core.closed && !self.core.shared.is_closed() {
+            self.app.rt_mut().invalidate_dormant_clock_memos();
+        }
+    }
+
     fn clock_change(&mut self, _event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) {
         if self.core.shared.is_closed() || self.core.poll_terminal_gpu_loss(&mut *self.app) {
             return;
@@ -116,10 +126,15 @@ impl AnyHost for OverlayHost {
         self.core.close_after_presented(&mut *self.app);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn stop_pacing(&mut self) {
+        #[cfg(target_os = "macos")]
         if let Some(pacing) = self.core.surface.live_mut().and_then(|l| l.pacing.as_mut()) {
             pacing.stop();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(live) = self.core.surface.live_mut() {
+            live.compositor_pace.stop();
         }
     }
 
@@ -193,6 +208,23 @@ impl AnyHost for OverlayHost {
                 pacing.stop_expired();
             }
         }
+        #[cfg(target_os = "windows")]
+        if matches!(event, WakeEvent::DisplayTick(_)) {
+            let fallback_draw = self
+                .core
+                .surface
+                .live_mut()
+                .is_some_and(|live| live.compositor_pace.poll_clock_health());
+            if fallback_draw
+                || self
+                    .core
+                    .surface
+                    .live()
+                    .is_some_and(|l| l.compositor_pace.paced())
+            {
+                self.core.draw(&mut *self.app, Some(event_loop));
+            }
+        }
         if let WakeEvent::App(_) = event {
             self.core.sync_with_requests(&mut *self.app, event_loop, staged);
         }
@@ -253,11 +285,22 @@ impl AnyHost for OverlayHost {
             if core.panel.as_ref().is_some_and(|p| p.is_key() != *focused) { return; }
             app.window_focus(*focused);
             if !*focused {
+                core.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
+                    | winit::keyboard::ModifiersState::NUM_LOCK
+                    | winit::keyboard::ModifiersState::SCROLL_LOCK;
                 core.control_click = false;
+                let rt = app.rt_mut();
+                let next_ext = rt
+                    .key_modifier_state()
+                    .with_alt_graph(false)
+                    .with_hyper(false)
+                    .with_xkb_meta(false);
+                rt.set_key_modifier_state(next_ext);
                 if core.options.keys.takes_keys()
                     && let Some(window) = core.live_window().cloned()
                 {
                     crate::platform::ime::cancel(&window);
+                    crate::platform::ime::sync_cursor_area(&window, None);
                     window.set_ime_allowed(false);
                     core.ime.clear();
                 }
@@ -442,7 +485,7 @@ impl AnyHost for OverlayHost {
                 if size != core.at.size {
                     core.resized(app, _event_loop);
                 } else if let Some(panel) = &core.panel {
-                    panel.place_sized(core.at, &core.options, core.sizing.mode);
+                    panel.place_sized(core.at, &core.options, core.sizing.mode, core.pointer_edge);
                 }
                 core.sync_live_origin(app.rt_mut());
             } else if core.position_owner.is_managed()
@@ -452,7 +495,7 @@ impl AnyHost for OverlayHost {
                 if !origin_moved
                     && let Some(panel) = &core.panel
                 {
-                    panel.place_follow(core.at, &core.options, core.sizing.mode);
+                    panel.place_follow(core.at, &core.options, core.sizing.mode, core.pointer_edge);
                 }
                 core.sync_live_origin(app.rt_mut());
             } else if origin_moved {

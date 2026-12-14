@@ -709,3 +709,204 @@ fn report_android_backend_fallback_emits_degraded_gpu_adapter_fallback_diagnosti
     assert!(list[0].3.contains("Backends(GL)"), "{}", list[0].3);
     assert!(list[0].3.contains("the GPU device was lost"), "{}", list[0].3);
 }
+
+#[test]
+fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_opt_out() {
+    use crate::platform::android::prewarm::resolve_android_prewarm_effects;
+    use crate::PrewarmEffects;
+    use wgpu::{Backend, DeviceType};
+
+    // Unconfigured app defaults to ALL | SECONDARY on Android hardware Vulkan.
+    let expected_android = PrewarmEffects::ALL.with(PrewarmEffects::SECONDARY);
+    for dt in [
+        DeviceType::IntegratedGpu,
+        DeviceType::DiscreteGpu,
+        DeviceType::Other,
+        DeviceType::VirtualGpu,
+    ] {
+        assert_eq!(
+            resolve_android_prewarm_effects(PrewarmEffects::NONE, false, Backend::Vulkan, dt),
+            expected_android,
+            "unconfigured Android Vulkan ({dt:?}) must default to ALL | SECONDARY",
+        );
+    }
+
+    // Explicit opt-out (`prewarm_effects(false)` / `PrewarmEffects::NONE`) is honored.
+    assert_eq!(
+        resolve_android_prewarm_effects(
+            PrewarmEffects::NONE,
+            true,
+            Backend::Vulkan,
+            DeviceType::IntegratedGpu,
+        ),
+        PrewarmEffects::NONE,
+    );
+
+    // Explicit subset is preserved on both Vulkan and GLES hardware.
+    let subset = PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR;
+    assert_eq!(
+        resolve_android_prewarm_effects(subset, true, Backend::Vulkan, DeviceType::IntegratedGpu),
+        subset,
+    );
+    assert_eq!(
+        resolve_android_prewarm_effects(subset, true, Backend::Gl, DeviceType::IntegratedGpu),
+        subset,
+    );
+
+    // GLES fallback keeps default NONE when unconfigured to avoid single-context EGL contention.
+    assert_eq!(
+        resolve_android_prewarm_effects(
+            PrewarmEffects::NONE,
+            false,
+            Backend::Gl,
+            DeviceType::IntegratedGpu,
+        ),
+        PrewarmEffects::NONE,
+    );
+
+    // Software CPU adapters (e.g. SwiftShader) always skip speculative effect prewarm.
+    for (req, explicit) in [
+        (PrewarmEffects::NONE, false),
+        (PrewarmEffects::ALL, true),
+        (subset, true),
+    ] {
+        assert_eq!(
+            resolve_android_prewarm_effects(req, explicit, Backend::Vulkan, DeviceType::Cpu),
+            PrewarmEffects::NONE,
+        );
+    }
+}
+
+#[test]
+fn android_page_entry_preserves_prewarm_effects_and_prewarm_shaders() {
+    use crate::platform::android::page::PageEntry;
+    use crate::runtime::{SharedState, SharedWindowDefaults};
+    use crate::window::WindowHandle;
+    use crate::{App, AppSpec, PrewarmEffects, ShaderSpec, SharedWindowSpec, WindowSpec, el};
+
+    let shader_a = ShaderSpec::new(
+        "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv); }",
+    );
+    let shader_b = ShaderSpec::new(
+        "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv) * 0.5; }",
+    );
+    let mk_spec = || AppSpec::new("Test", (360.0, 800.0), || (), |_, _| el());
+
+    // 1. Default WindowSpec: unconfigured prewarm_effects (explicit == false) and empty shaders.
+    let default_entry = PageEntry::from_spec(WindowSpec::new("root", mk_spec()), None, false);
+    assert_eq!(default_entry.0.prewarm_effects(), (PrewarmEffects::NONE, false));
+    assert!(default_entry.0.prewarm_shaders().is_empty());
+
+    // 2. Explicit opt-out (`prewarm_effects(false)`) preserves explicit == true.
+    let opt_out = WindowSpec::new("opt-out", mk_spec()).prewarm_effects(false);
+    let opt_out_entry = PageEntry::from_spec(opt_out, None, false);
+    assert_eq!(opt_out_entry.0.prewarm_effects(), (PrewarmEffects::NONE, true));
+
+    // 3. Explicit subset + custom prewarm_shaders survive PageEntry::from_spec (deduped).
+    let subset = PrewarmEffects::ISOLATION | PrewarmEffects::LAYER_BLUR;
+    let configured = WindowSpec::new("configured", mk_spec())
+        .prewarm_effects(subset)
+        .prewarm_shaders([shader_a.clone(), shader_a.clone(), shader_b.clone()]);
+    let configured_entry = PageEntry::from_spec(configured, None, false);
+    assert_eq!(configured_entry.0.prewarm_effects(), (subset, true));
+    assert_eq!(
+        configured_entry.0.prewarm_shaders(),
+        &[shader_a.clone(), shader_b.clone()],
+    );
+
+    // 4. Shared secondary page inherits App defaults and honors per-window shader overrides.
+    let app = App::new(mk_spec())
+        .prewarm_effects(PrewarmEffects::BACKDROP_BLUR)
+        .prewarm_shaders([shader_a.clone()]);
+    let shared_state = SharedState::new(());
+    shared_state.set_defaults(SharedWindowDefaults::from_app(&app));
+
+    let inherited_spec =
+        SharedWindowSpec::new("sec-inherit", "Sec", (360.0, 800.0), |_: &(), _| el());
+    let inherited = PageEntry::from_shared_spec(
+        inherited_spec,
+        std::rc::Rc::clone(&shared_state),
+        WindowHandle::new("sec-inherit"),
+    );
+    assert_eq!(inherited.0.prewarm_effects(), (PrewarmEffects::BACKDROP_BLUR, true));
+    assert_eq!(inherited.0.prewarm_shaders(), &[shader_a]);
+
+    let override_spec =
+        SharedWindowSpec::new("sec-override", "Sec", (360.0, 800.0), |_: &(), _| el())
+            .prewarm_shaders([shader_b.clone()]);
+    let overridden = PageEntry::from_shared_spec(
+        override_spec,
+        shared_state,
+        WindowHandle::new("sec-override"),
+    );
+    assert_eq!(overridden.0.prewarm_effects(), (PrewarmEffects::BACKDROP_BLUR, true));
+    assert_eq!(overridden.0.prewarm_shaders(), &[shader_b]);
+}
+
+#[test]
+fn can_skip_unchanged_before_acquire_requires_presented_non_compositor_healthy_surface() {
+    use super::can_skip_unchanged_before_acquire;
+
+    assert!(!can_skip_unchanged_before_acquire(false, false, false), "first frame before presented must draw");
+    assert!(can_skip_unchanged_before_acquire(true, false, false), "steady-state UI surface may skip unchanged frames");
+    assert!(!can_skip_unchanged_before_acquire(true, true, false), "custom compositor always draws");
+    assert!(!can_skip_unchanged_before_acquire(true, false, true), "lost GPU must not skip");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn android_present_mode_forwards_builder_and_ignores_env_and_no_vsync() {
+    use super::ANDROID_FRAME_CALLBACK_PACED;
+    use crate::platform::android::page::PageEntry;
+    use crate::runtime::{SharedState, SharedWindowDefaults};
+    use crate::window::{WindowHandle, resolve_present_mode};
+    use crate::{App, AppSpec, SharedWindowSpec, WindowSpec, el};
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    let mk_spec = || AppSpec::new("Test", (360.0, 800.0), || (), |_, _| el());
+
+    // 1. PageEntry preserves App/WindowSpec present_mode and SharedWindowSpec inheritance/clearing.
+    let default_entry = PageEntry::from_spec(WindowSpec::new("root", mk_spec()), None, false);
+    assert_eq!(default_entry.0.present_mode(), None);
+
+    let fifo_entry = PageEntry::from_spec(WindowSpec::new("fifo", mk_spec()).present_mode(Fifo), None, false);
+    assert_eq!(fifo_entry.0.present_mode(), Some(Fifo));
+
+    let app = App::new(mk_spec()).present_mode(Fifo);
+    let shared_state = SharedState::new(());
+    shared_state.set_defaults(SharedWindowDefaults::from_app(&app));
+
+    let inherited = PageEntry::from_shared_spec(
+        SharedWindowSpec::new("s1", "S1", (360.0, 800.0), |_: &(), _| el()),
+        std::rc::Rc::clone(&shared_state),
+        WindowHandle::new("s1"),
+    );
+    assert_eq!(inherited.0.present_mode(), Some(Fifo));
+
+    let cleared = PageEntry::from_shared_spec(
+        SharedWindowSpec::new("s2", "S2", (360.0, 800.0), |_: &(), _| el()).vsync(true),
+        std::rc::Rc::clone(&shared_state),
+        WindowHandle::new("s2"),
+    );
+    assert_eq!(cleared.0.present_mode(), None);
+
+    let overridden = PageEntry::from_shared_spec(
+        SharedWindowSpec::new("s3", "S3", (360.0, 800.0), |_: &(), _| el()).present_mode(Mailbox),
+        shared_state,
+        WindowHandle::new("s3"),
+    );
+    assert_eq!(overridden.0.present_mode(), Some(Mailbox));
+
+    // 2. Android surface policy (`ANDROID_FRAME_CALLBACK_PACED = true`, `allow_no_vsync = false`):
+    //    honors supported Fifo/Mailbox/AutoVsync builder requests, ignores env overrides and
+    //    Immediate/AutoNoVsync, and keeps default Mailbox when unset.
+    let modes = &[Mailbox, Fifo, Immediate][..];
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, None, None, None, false, 2), Mailbox);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(Fifo), None, None, false, 2), Fifo);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(Mailbox), None, None, false, 2), Mailbox);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(AutoVsync), None, None, false, 2), AutoVsync);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(FifoRelaxed), None, None, false, 2), AutoVsync);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(Fifo), Some(Immediate), Some(false), false, 2), Fifo);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, false, Some(Immediate), Some(Fifo), Some(false), false, 2), Mailbox);
+    assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, false, Some(AutoNoVsync), None, None, false, 2), Mailbox);
+}

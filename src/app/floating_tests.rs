@@ -846,6 +846,29 @@ fn the_pane_menu_offers_one_layer_row_and_that_row_lists_every_verb() {
     assert_eq!(row.detail, layers::Blocked::NoAnchor.hint());
 }
 
+/// #371: the second list closes outright when the window stops being the front one, and
+/// does not go back to the pane menu it came from.
+#[test]
+fn the_layer_list_closes_with_the_window_focus_and_sends_nothing() {
+    let (mut ws, rx) = tiled_and_floating("block:a");
+    ws.pane_menu("block:f".into(), None);
+    let row = ws
+        .entries()
+        .into_iter()
+        .find(|e| e.label == "Floating layer…")
+        .expect("the layer row");
+    ws.perform(row.action, &mut tx());
+    assert!(matches!(
+        ws.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::Layer)
+    ));
+    ws.window_focus(false);
+    assert!(ws.panel.is_none());
+    ws.window_focus(true);
+    assert!(ws.panel.is_none());
+    assert!(requests(&rx).is_empty());
+}
+
 #[test]
 fn the_confirmation_opens_on_keep_running_and_return_keeps_the_layer() {
     let (mut ws, rx) = floating_workspace(

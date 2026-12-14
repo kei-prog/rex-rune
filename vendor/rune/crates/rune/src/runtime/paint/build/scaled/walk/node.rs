@@ -87,6 +87,12 @@ impl RuntimeCore {
             * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |pose| pose.scale);
         let (screen_units, screen_fit, own_sc, sc, scale_motion) =
             mode.resolve_node_scale(n, pcold.screen_units, is_flight, &pinh, own_sc_rest * static_k);
+        // A matched flight replaces the inherited target scale with its live screen pose.
+        // Map both the frame and its natural-size content into the capture's coordinates.
+        let crop_ratio = if flight_dest.is_some() && n.vis.flight_fit == crate::el::motion::FlightFit::CropCentered {
+            mode.ratio().unwrap_or(1.0)
+        } else { 1.0 };
+        let sc = sc * crop_ratio;
         if press_off != [0.0; 2] {
             pinh.dx += press_off[0];
             pinh.dy += press_off[1];
@@ -109,7 +115,25 @@ impl RuntimeCore {
         };
         let blur = pcold.blur + p.blur * sc;
         let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
-        let filter_margin = blur * s * 3.0 + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
+        let shadow_margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, sc * s);
+        let mb_margin = if self.reduced_motion {
+            0.0
+        } else {
+            let base = n.vis.cold.get().and_then(|c| c.motion_blur.as_deref()).map_or(0.0, |m| m.max_radius());
+            let live_cap = if base == 0.0
+                && n.cold.get().is_some_and(|c| {
+                    c.live.iter().any(|b| {
+                        matches!(b.property, crate::live::Property::MotionBlur | crate::live::Property::MotionBlurAffine)
+                    })
+                })
+            {
+                crate::el::motion::MotionBlur::NONE.max_radius()
+            } else {
+                base
+            };
+            (live_cap * sc * s).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5
+        };
+        let filter_margin = blur * s * 3.0 + shadow_margin + mb_margin + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
 
         let mut raw_edges = p.rect.edges();
         raw_edges[0] += pinh.dx;
@@ -121,7 +145,7 @@ impl RuntimeCore {
         }
         raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
         let mut rect_pt = if let Some(dest) = flight_dest {
-            pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, None)
+            pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, None).map(|edge| edge * crop_ratio)
         } else if (sc - 1.0).abs() > 1e-5 || anchor != anchor_to {
             [
                 anchor_to[0] + (raw_edges[0] - anchor[0]) * sc,
@@ -216,7 +240,31 @@ impl RuntimeCore {
         } else {
             None
         };
-        let m = filter_margin + 2.0;
+        let scale_ratio = mode.ratio().unwrap_or(1.0);
+        let target_s = s * scale_ratio;
+        let stroke_user_sc = if screen_units.non_scaling_strokes && sc > 1e-6 * scale_ratio {
+            1.0
+        } else if scale_ratio == 1.0 {
+            sc
+        } else {
+            sc / scale_ratio
+        };
+        let outline_margin = self
+            .node_focus_ring(i, pass.default_ring)
+            .or(n.vis.outline)
+            .filter(|ol| ol.width > 0.0)
+            .map_or(0.0, |ol| {
+                let ow = pixel_snap::line_width(ol.width * target_s) * stroke_user_sc;
+                let g = (pixel_snap::line_width(ol.offset * target_s) * stroke_user_sc + ow).max(0.0);
+                let slant = n.vis.slant;
+                if slant != 0.0 && h > 0.0 {
+                    let t = slant.clamp(-(w / h), w / h);
+                    (g * ((1.0 + t * t).sqrt() + t.abs())).max(g)
+                } else {
+                    g
+                }
+            });
+        let m = filter_margin + outline_margin + 2.0;
         let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s) };
         let visible = match node_turn {
             None => clip[2] > clip[0] && clip[3] > clip[1] && target.visible(vis_r, clip, m),
@@ -244,7 +292,7 @@ impl RuntimeCore {
             i, s, now: pass.now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact, radii, w, h, sc,
             scale_target: None,
             m, base_own: 1.0, base_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark, visible, dissolve,
-            additive_parent, is_flight, allow_cache: false, own_turn, turned_layer_idx,
+            additive_parent, is_flight, allow_cache: false, own_turn, gpu_presence_k: None, turned_layer_idx,
             node_turn: node_turn.as_ref(),
             next, scale_motion, vp, paint_state_hash: 0, glyph_count: pass.glyph_count,
             clip: &mut clip,
@@ -276,7 +324,7 @@ impl RuntimeCore {
                 o: o * hairline_alpha,
                 base_own: 1.0, hairline_alpha, effective_opacity, base_opacity,
                 draw: p.draw,
-                m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
+                m, clip, hit_clip, fade, fade_origin, rounded, vp, pressed, press_to, loop_value, blur_hole,
                 effect_emitted, cover, scale_motion, scale_lands_at_one: false,
                 snap_rest: None,
                 next, default_ring: pass.default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer: true,
@@ -396,6 +444,7 @@ impl RuntimeCore {
             }
             inherit_fade(&mut fade, &mut fade_origin, clip, r, fea);
         }
+        paint_content::clip::trim_round_mask(&mut clip, &mut rounded, false);
 
         let n = &self.tree.nodes[i];
         let mut dy = pinh.dy;

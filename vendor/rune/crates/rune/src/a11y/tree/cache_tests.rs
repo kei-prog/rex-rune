@@ -563,5 +563,336 @@ fn property_mutations_invalidate_with_exact_parity() {
     assert_eq!(mirror.by_key("live").unwrap().1.live(), Some(Live::Off));
 }
 
+#[test]
+fn hidden_subtrees_skip_geom_hashing_and_preserve_unhide_parity() {
+    struct S {
+        hide_a11y: bool,
+        hide_node: bool,
+        zero_opacity: bool,
+        pad: f32,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let make_block = |prefix: &'static str, count: usize| {
+            let mut c = col().w_full().padding(s.pad);
+            for i in 0..count {
+                c = c.child(
+                    el().key(format!("{prefix}-{i}"))
+                        .role("button")
+                        .label(format!("{prefix} {i}"))
+                        .size(120.0, 20.0),
+                );
+            }
+            c
+        };
+        let mut a = make_block("ah", 30).key("sec-a11y");
+        if s.hide_a11y {
+            a = a.a11y_hidden();
+        }
+        let mut b = make_block("hd", 30).key("sec-hidden");
+        if s.hide_node {
+            b = b.hidden(true);
+        }
+        let mut c = make_block("op", 30).key("sec-opacity");
+        if s.zero_opacity {
+            c = c.opacity(0.0);
+        }
+        col().size(320.0, 900.0)
+            .child(el().key("vis").role("button").label("Visible").size(100.0, 24.0))
+            .child(a)
+            .child(b)
+            .child(c)
+    }
+
+    let mut rt = Runtime::new(
+        S { hide_a11y: true, hide_node: true, zero_opacity: true, pad: 0.0 },
+        view,
+        (320.0, 900.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    let hidden_stats = rt.core().a11y_last_walk_stats();
+    assert!(
+        hidden_stats.geom_hashed <= 4,
+        "hidden subtrees (90+ descendants) must skip node_geom_hash, hashed={}",
+        hidden_stats.geom_hashed
+    );
+    assert!(mirror.by_key("ah-0").is_none());
+    assert!(mirror.by_key("hd-0").is_none());
+    assert!(mirror.by_key("op-0").is_none());
+
+    // Mutate layout padding while hidden: still skips geom hashing on hidden subtrees.
+    rt.update(|s, _| s.pad = 12.0);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "hidden layout shift");
+    assert!(rt.core().a11y_last_walk_stats().geom_hashed <= 4);
+
+    // Un-hide all three subtrees: full parity checked by `check_sent` + mirror contains all items.
+    rt.update(|s, _| {
+        s.hide_a11y = false;
+        s.hide_node = false;
+        s.zero_opacity = false;
+    });
+    step_and_assert(&mut rt, &mut link, &mut mirror, "unhide all");
+    let visible_stats = rt.core().a11y_last_walk_stats();
+    assert!(
+        visible_stats.geom_hashed >= 90,
+        "unhidden subtrees must resume geometry hashing, got {}",
+        visible_stats.geom_hashed
+    );
+    assert!(mirror.by_key("ah-29").is_some());
+    assert!(mirror.by_key("hd-29").is_some());
+    assert!(mirror.by_key("op-29").is_some());
+}
+
+#[test]
+fn oversized_a11y_tree_auto_shrinks_after_large_to_small_transition() {
+    struct S {
+        count: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut c = col().size(320.0, 800.0);
+        for i in 0..s.count {
+            c = c.child(
+                el().key(format!("item-{i}"))
+                    .role("button")
+                    .label(format!("Item {i}"))
+                    .size(160.0, 20.0),
+            );
+        }
+        c
+    }
+
+    let mut rt = Runtime::new(S { count: 600 }, view, (320.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    let (peak_sent_cap, peak_cache_cap) = crate::a11y::tree::sent_and_cache_capacity(rt.core().semantic_view());
+    assert!(peak_sent_cap >= 600, "peak sent capacity={peak_sent_cap}");
+    assert!(peak_cache_cap >= 600, "peak cache capacity={peak_cache_cap}");
+
+    // Drop to 4 items (> 4x hysteresis threshold): update_with_revision shrinks buffers automatically.
+    rt.update(|s, _| s.count = 4);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "shrink to 4");
+    let (shrunk_sent_cap, shrunk_cache_cap) =
+        crate::a11y::tree::sent_and_cache_capacity(rt.core().semantic_view());
+    assert!(
+        shrunk_sent_cap < peak_sent_cap / 2,
+        "sent capacity should shrink promptly: {peak_sent_cap} -> {shrunk_sent_cap}"
+    );
+    assert!(
+        shrunk_cache_cap < peak_cache_cap / 2,
+        "cache capacity should shrink promptly: {peak_cache_cap} -> {shrunk_cache_cap}"
+    );
+    assert!(mirror.by_key("item-0").is_some());
+    assert!(mirror.by_key("item-3").is_some());
+    assert!(mirror.by_key("item-4").is_none());
+}
+
+#[test]
+fn oversized_a11y_tree_shrinks_4096_buffers_on_return_to_1050_nodes() {
+    struct S {
+        count: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut c = col().size(320.0, 800.0);
+        for i in 0..s.count {
+            c = c.child(
+                el().key(format!("item-{i}"))
+                    .role("button")
+                    .label(format!("Item {i}"))
+                    .size(160.0, 20.0),
+            );
+        }
+        c
+    }
+
+    let mut rt = Runtime::new(S { count: 600 }, view, (320.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    // Grow geometrically (600 -> 1,200 -> 2,200) so backing buffers reach >= 4,096 slots.
+    for next_count in [1_200, 2_200] {
+        rt.update(|s, _| s.count = next_count);
+        step_and_assert(&mut rt, &mut link, &mut mirror, "grow to peak");
+    }
+    let (peak_sent_cap, peak_cache_cap) =
+        crate::a11y::tree::sent_and_cache_capacity(rt.core().semantic_view());
+    let peak_cache_bytes = rt
+        .core()
+        .semantic_view()
+        .a11y()
+        .expect("active tree")
+        .cache
+        .heap_bytes();
+    assert!(peak_cache_cap >= 2_200, "peak cache capacity={peak_cache_cap}");
+    assert!(peak_sent_cap >= 2_200, "peak sent capacity={peak_sent_cap}");
+
+    // Drop from ~2,200 nodes (4,096-slot backing tables) to 1,050 nodes (between 2x and 4x):
+    // 2x hysteresis shrinks live buffers to ~1.25x and releases transient post-swap scratch.
+    rt.update(|s, _| s.count = 1_050);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "shrink 2200 -> 1050");
+    let (shrunk_sent_cap, shrunk_cache_cap) =
+        crate::a11y::tree::sent_and_cache_capacity(rt.core().semantic_view());
+    let shrunk_cache_bytes = rt
+        .core()
+        .semantic_view()
+        .a11y()
+        .expect("active tree")
+        .cache
+        .heap_bytes();
+    assert!(
+        shrunk_cache_cap < peak_cache_cap && shrunk_cache_cap <= 1_600,
+        "cache capacity must shrink cleanly on 2100 -> 1050 transition: {peak_cache_cap} -> {shrunk_cache_cap}",
+    );
+    assert!(
+        shrunk_sent_cap < peak_sent_cap,
+        "sent capacity must shrink cleanly on 2100 -> 1050 transition: {peak_sent_cap} -> {shrunk_sent_cap}",
+    );
+    assert!(
+        shrunk_cache_bytes < peak_cache_bytes,
+        "WalkCache retained heap bytes must shrink cleanly: {peak_cache_bytes} -> {shrunk_cache_bytes}",
+    );
+    assert!(mirror.by_key("item-0").is_some());
+    assert!(mirror.by_key("item-1049").is_some());
+    assert!(mirror.by_key("item-1050").is_none());
+}
+
+#[test]
+fn expanded_transform_containers_and_line_cache_preserve_full_parity() {
+    struct S {
+        pad: f32,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut list = col()
+            .key("list")
+            .role("list")
+            .size(360.0, 320.0)
+            .padding(s.pad);
+        for i in 0..8 {
+            list = list.child(
+                row()
+                    .key(format!("li-{i}"))
+                    .role("listitem")
+                    .size(280.0, 24.0)
+                    .child(
+                        text(format!("Selectable item {i}"))
+                            .key(format!("li-txt-{i}"))
+                            .selectable(true)
+                            .size(240.0, 20.0),
+                    ),
+            );
+        }
+        col().size(380.0, 360.0).child(list)
+    }
+
+    let mut rt = Runtime::new(S { pad: 0.0 }, view, (380.0, 360.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // Role::ListItem with child establishes a transform container, and LineCache holds
+    // bounded local Arc<[Line]> entries for the selectable texts.
+    let li2 = mirror.by_key("li-2").expect("li-2").1;
+    assert_eq!(li2.role(), Role::ListItem);
+    assert!(
+        li2.transform().is_some(),
+        "non-origin ListItem container emits Affine::translate"
+    );
+    {
+        let tree = rt.core().semantic_view().a11y().expect("active tree");
+        let lc = tree.line_cache.borrow();
+        assert!(lc.len() >= 8 && lc.len() <= 256, "line_cache len={}", lc.len());
+        assert!(
+            lc.entry_bytes() <= 256 * 1024,
+            "line_cache bytes={}",
+            lc.entry_bytes()
+        );
+    }
+
+    // Shift list items rigidly: each ListItem's descendant subtree stays skipped with
+    // CHECK_SENT + mirror parity.
+    rt.update(|s, _| s.pad = 16.0);
+    let shift_upd = step_and_assert(&mut rt, &mut link, &mut mirror, "rigid listitem shift");
+    let stats = rt.core().a11y_last_walk_stats();
+    assert!(
+        stats.subtrees_skipped >= 8,
+        "expected clean ListItem descendants skipped: {stats:?}"
+    );
+    assert!(
+        !shift_upd.nodes.iter().any(|(_, n)| n.role() == Role::TextRun),
+        "rigid ListItem shift must not re-emit descendant TextRun nodes"
+    );
+
+    // rest() clears and shrinks LineCache.
+    rt.core_mut()
+        .semantic_host()
+        .a11y_mut()
+        .expect("active tree")
+        .rest();
+    assert_eq!(
+        rt.core()
+            .semantic_view()
+            .a11y()
+            .expect("active tree")
+            .line_cache
+            .borrow()
+            .len(),
+        0,
+        "rest() must clear LineCache"
+    );
+}
+
+#[test]
+fn same_topology_and_zero_delta_copy_subtree_preserve_full_parity() {
+    struct S {
+        off: LiveValue<[f32; 2]>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().key("root").size(320.0, 500.0);
+        for i in 0..16 {
+            let mut card = make_card(i, &format!("Body {i}"));
+            if i == 15 {
+                card = card.live_offset(&s.off);
+            }
+            root = root.child(card);
+        }
+        root
+    }
+
+    let off = LiveValue::new([0.0f32, 0.0]);
+    let mut rt = Runtime::new(
+        S { off: off.clone() },
+        view,
+        (320.0, 500.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // Non-committing live offset + announcement: same commits + same nodes_gen exercises
+    // same_topology, skipped Step 3, and zero-delta bulk copy_subtree for all 15 sibling cards.
+    let commits_before = rt.core().semantic_view().commits();
+    off.set([10.0, 4.0]);
+    rt.frame(0.0);
+    assert_eq!(rt.core().semantic_view().commits(), commits_before);
+    rt.update_if(|_, tx| {
+        tx.announce("moved", LiveRegion::Polite);
+        false
+    });
+    let _ = step_and_assert(
+        &mut rt,
+        &mut link,
+        &mut mirror,
+        "same_topology + zero-delta copy",
+    );
+    let stats = rt.core().a11y_last_walk_stats();
+    assert_eq!(
+        stats.content_hashed, 0,
+        "same_topology must skip Step 3 content hashing: {stats:?}"
+    );
+    assert!(
+        stats.subtrees_skipped >= 15,
+        "zero-delta copy_subtree must reuse all 15 clean sibling cards: {stats:?}"
+    );
+}
+
 #[path = "cache_context_tests.rs"]
 mod context_tests;

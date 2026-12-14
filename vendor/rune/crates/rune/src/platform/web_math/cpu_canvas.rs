@@ -13,14 +13,22 @@ use super::draw_mode::{CpuReason, WebDrawMode};
 pub(crate) const CPU_IMAGE_STRIP_MAX_ROWS: u32 = 256;
 
 /// Maximum device-pixel ratio used for a temporary `CpuReason::PendingGpu` boot canvas backing
-/// buffer. High-DPR displays (such as `3x` phones or `5K` Retina screens) keep CSS dimensions at
-/// `100% x 100%` while painting temporary boot frames at `<= 2.0x`, cutting permanent non-shrinking
-/// Wasm linear-memory growth and Frame-0 CPU raster work by ~55% at `3x` DPR.
-pub(crate) const CPU_BOOT_MAX_DPR: f32 = 2.0;
+/// buffer. High-DPR displays (such as `2x`/`3x` phones, tablets, or Retina screens) keep CSS
+/// dimensions at `100% x 100%` while painting temporary ~50 ms boot frames at `<= 1.25x` DPR
+/// (and within [`CPU_BOOT_MAX_PIXELS`]), cutting permanent non-shrinking Wasm linear-memory
+/// growth before WebGPU hands over.
+pub(crate) const CPU_BOOT_MAX_DPR: f32 = 1.25;
 
-/// Whether `reason` permits capping `CpuCanvas`'s physical backing buffer at [`CPU_BOOT_MAX_DPR`].
-/// Only the temporary initial boot state (`CpuReason::PendingGpu`) caps DPR; `CpuOnly` and
-/// permanent fallback or recovery modes render at full native DPR.
+/// Maximum physical pixel area for a temporary `CpuReason::PendingGpu` boot canvas backing
+/// buffer (`2,000,000` px => `<= 7.63 MiB` BGRA framebuffer in Wasm linear memory), preventing
+/// permanent `22–59 MiB` Safari Wasm memory spikes on iPad Pro, 4K, and 5K displays until WebGPU
+/// hands over or permanent CPU fallback upgrades to full native DPR.
+pub(crate) const CPU_BOOT_MAX_PIXELS: u64 = 2_000_000;
+
+/// Whether `reason` permits capping `CpuCanvas`'s physical backing buffer at [`CPU_BOOT_MAX_DPR`]
+/// and [`CPU_BOOT_MAX_PIXELS`]. Only the temporary initial boot state (`CpuReason::PendingGpu`)
+/// caps backing resolution; `CpuOnly` and permanent fallback or recovery modes render at full
+/// native DPR.
 pub(crate) const fn cpu_reason_caps_boot_dpr(reason: CpuReason) -> bool {
     reason.awaits_initial_gpu()
 }
@@ -33,6 +41,70 @@ pub(crate) fn cpu_backing_scale(native_scale: f32, cap_boot_dpr: bool) -> f32 {
     } else {
         native_scale
     }
+}
+
+/// Effective device-pixel ratio for `CpuCanvas` given physical `native_size`, `native_scale`, and
+/// whether the temporary `CpuReason::PendingGpu` boot cap is active.
+///
+/// While `cap_boot_dpr` is true, enforces both [`CPU_BOOT_MAX_DPR`] (`<= 1.25x`) and
+/// [`CPU_BOOT_MAX_PIXELS`] (`<= 2.0M` physical pixels) so Frame 0 never permanently inflates
+/// `WebAssembly.Memory` on iPad Pro, 4K, or 5K screens. When `cap_boot_dpr` is false (permanent
+/// CPU fallback or `CpuOnly`), returns `native_scale` unchanged so the canvas upgrades cleanly
+/// to full target DPR.
+pub(crate) fn cpu_backing_scale_for_size(
+    native_size: (u32, u32),
+    native_scale: f32,
+    cap_boot_dpr: bool,
+) -> f32 {
+    let dpr_scale = cpu_backing_scale(native_scale, cap_boot_dpr);
+    if !cap_boot_dpr || !native_scale.is_finite() || native_scale <= 0.0 {
+        return dpr_scale;
+    }
+    let nw_u32 = native_size.0.max(1);
+    let nh_u32 = native_size.1.max(1);
+    let view_w = nw_u32 as f32 / native_scale;
+    let view_h = nh_u32 as f32 / native_scale;
+    // Check both `cpu_backing_size` and `RuntimeCore::paint_at_scale`'s `(viewport * scale).round()`
+    // so rounding never pushes either computed target above `CPU_BOOT_MAX_PIXELS`.
+    let fits = |s: f32| {
+        let (rw, rh) = cpu_backing_size(native_size, native_scale, s);
+        if u64::from(rw) * u64::from(rh) > CPU_BOOT_MAX_PIXELS {
+            return false;
+        }
+        let pw = (view_w * s).round().max(1.0) as u32;
+        let ph = (view_h * s).round().max(1.0) as u32;
+        u64::from(pw) * u64::from(ph) <= CPU_BOOT_MAX_PIXELS
+    };
+    if fits(dpr_scale) {
+        return dpr_scale;
+    }
+    let est = (f64::from(native_scale)
+        * (CPU_BOOT_MAX_PIXELS as f64 / (f64::from(nw_u32) * f64::from(nh_u32))).sqrt()) as f32;
+    let mut hi = (est * 1.01).min(dpr_scale);
+    if !hi.is_finite() || hi <= 0.0 || fits(hi) {
+        hi = dpr_scale;
+    }
+    let mut lo = (est * 0.99).min(hi);
+    if !lo.is_finite() || lo <= 0.0 {
+        lo = dpr_scale * 0.5;
+    }
+    while lo > f32::MIN_POSITIVE && !fits(lo) {
+        lo *= 0.5;
+    }
+    let mut best = if lo > 0.0 && fits(lo) { lo } else { f32::MIN_POSITIVE };
+    for _ in 0..28 {
+        let mid = lo + (hi - lo) * 0.5;
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if fits(mid) {
+            best = mid;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    best
 }
 
 /// Physical pixel backing dimensions for `CpuCanvas` when scaling `native_size` from
@@ -94,6 +166,60 @@ pub(crate) enum CpuBackingPrep {
     ReallocStripAndForget,
 }
 
+/// Resolves how a web canvas or island starts from its configured [`crate::CpuFirst`],
+/// optional `globalThis.RUNE_CPU_FIRST` override, layout flags, [`crate::GpuLossPolicy`], and
+/// whether an explicit `App::with_gpu` device was supplied.
+///
+/// `GpuLossPolicy::Terminal` and an explicit caller GPU always start on the GPU
+/// (`WebStart::GpuFirst`). Otherwise follows
+/// `configured.resolve(env_override).web_start(document, embedded)`.
+pub(crate) fn resolve_web_start(
+    configured: crate::CpuFirst,
+    env_override: Option<&str>,
+    document: bool,
+    embedded: bool,
+    gpu_loss_policy: crate::GpuLossPolicy,
+    has_explicit_gpu: bool,
+) -> WebStart {
+    if gpu_loss_policy == crate::GpuLossPolicy::Terminal || has_explicit_gpu {
+        WebStart::GpuFirst
+    } else {
+        configured.resolve(env_override).web_start(document, embedded)
+    }
+}
+
+/// Resolves the configured [`crate::CpuFirst`] for a shared-state `WebIsland`, preferring an
+/// explicit per-island override over the owning app's inherited default.
+pub(crate) const fn resolve_island_cpu_first(
+    island_override: Option<crate::CpuFirst>,
+    parent_default: crate::CpuFirst,
+) -> crate::CpuFirst {
+    match island_override {
+        Some(mode) => mode,
+        None => parent_default,
+    }
+}
+
+/// Whether a web CPU canvas paints directly onto the host's own `<canvas>` (`CpuCanvas::on`)
+/// instead of inserting a sibling underlay `<canvas>` (`CpuCanvas::under`).
+///
+/// Inline embedded canvases and islands sit in normal document flow (`display: block`), where an
+/// underlay sibling would occupy its own flow box above the island. Under `WebStart::CpuOnly`,
+/// they never request WebGPU or WebGL2 and instead take the 2D context directly on their own
+/// `<canvas>`.
+pub(crate) const fn cpu_canvas_in_place(start: WebStart, embedded: bool) -> bool {
+    embedded && matches!(start, WebStart::CpuOnly)
+}
+
+/// Whether the host `<canvas>` must start at `opacity: 0` so a sibling underlay `CpuCanvas`
+/// shows through until GPU hand-over completes.
+///
+/// False for `WebStart::GpuFirst` and for in-place inline `WebStart::CpuOnly` canvases (where
+/// the host canvas itself is the visible 2D surface).
+pub(crate) const fn hide_host_canvas_for_underlay(start: WebStart, embedded: bool) -> bool {
+    !matches!(start, WebStart::GpuFirst) && !cpu_canvas_in_place(start, embedded)
+}
+
 /// Selects the backing-store preparation action for `CpuCanvas::paint`.
 pub(crate) const fn plan_cpu_backing_prep(
     current_size: (u32, u32),
@@ -107,6 +233,85 @@ pub(crate) const fn plan_cpu_backing_prep(
     } else {
         CpuBackingPrep::Keep
     }
+}
+
+/// Like [`plan_cpu_backing_prep`], also checking the DOM `<canvas>`'s current backing
+/// dimensions (`dom_size`).
+///
+/// For an in-place inline CPU canvas (`CpuCanvas::on`), winit or the host DOM may mutate
+/// `canvas.width`/`canvas.height` on resize (which clears the 2D backing store and resets 2D
+/// context defaults per the HTML Canvas spec). Whenever `dom_size != target_size`, forces
+/// [`CpuBackingPrep::ResizeAndReset`] so context state and 100% of tiles are restored cleanly.
+pub(crate) const fn plan_cpu_backing_prep_with_dom(
+    current_size: (u32, u32),
+    dom_size: (u32, u32),
+    target_size: (u32, u32),
+    has_strip: bool,
+) -> CpuBackingPrep {
+    if dom_size.0 != target_size.0 || dom_size.1 != target_size.1 {
+        CpuBackingPrep::ResizeAndReset
+    } else {
+        plan_cpu_backing_prep(current_size, target_size, has_strip)
+    }
+}
+
+/// Result of releasing `CpuCanvas` caches and (when `all == true`) its 2D backing store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CpuGiveBackOutcome {
+    /// True when an active cached layer entry was evicted from `resident_caches`, requiring
+    /// `RuntimeCore::invalidate()`.
+    pub(crate) evicted_caches: bool,
+    /// True when `all == true` cleared the 2D backing store to `0x0`, so revealing the canvas
+    /// must trigger a full repaint even when no cached layer was evicted.
+    pub(crate) cleared_backing: bool,
+}
+
+/// Computes the [`CpuGiveBackOutcome`] for a `CpuCanvas::give_back` call.
+pub(crate) const fn plan_cpu_give_back(all: bool, evicted_caches: bool) -> CpuGiveBackOutcome {
+    CpuGiveBackOutcome {
+        evicted_caches,
+        cleared_backing: all,
+    }
+}
+
+/// Whether revealing a `CpuCanvas` after `WindowEvent::Occluded(false)` needs a catch-up redraw
+/// in addition to `step_web_occluded`'s `reveal_redraw`.
+///
+/// `CpuCanvas::give_back(true)` releases its BGRA buffer, JS `ImageData` strip, and zeroes the
+/// DOM `<canvas>` (`size == (0, 0)`), so revealing a cleared CPU canvas must always trigger a
+/// full repaint even if `Rest` was already `Unseen` or no cached layers were evicted.
+pub(crate) const fn cpu_reveal_needs_redraw(
+    base_reveal_redraw: bool,
+    cpu_backing_size: (u32, u32),
+    hidden: bool,
+    suspended: bool,
+) -> bool {
+    base_reveal_redraw || (!hidden && !suspended && (cpu_backing_size.0 == 0 || cpu_backing_size.1 == 0))
+}
+
+/// Validates an in-place 2D canvas context acquired for an inline `CpuFirst::Only` canvas against
+/// the requested `transparent` (`alpha`) mode, returning an actionable diagnostic when the
+/// `<canvas>` is already permanently locked to an incompatible context type or alpha mode.
+pub(crate) fn check_in_place_2d_context(
+    has_2d_context: bool,
+    actual_alpha: Option<bool>,
+    requested_transparent: bool,
+) -> Result<(), &'static str> {
+    if !has_2d_context {
+        return Err(
+            "This canvas could not acquire a 2D context for CpuFirst::Only (it may already be locked to WebGPU or WebGL2); remount on a fresh <canvas> element.",
+        );
+    }
+    if let Some(actual) = actual_alpha
+        && actual != requested_transparent
+    {
+        return Err(if requested_transparent {
+            "This canvas is already locked to an opaque 2D context (alpha: false) and cannot remount transparently; use a fresh <canvas> element."
+        } else {
+            "This canvas is already locked to a transparent 2D context (alpha: true) and cannot remount opaquely; use a fresh <canvas> element."
+        });
+    }
+    Ok(())
 }
 
 /// Clamped dirty rectangle (or horizontal strip of one) and its tight row-aligned byte slice inside
@@ -301,3 +506,6 @@ pub(crate) const fn can_take_pending_gpu(
 #[cfg(test)]
 #[path = "cpu_canvas_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "cpu_canvas_inline_tests.rs"]
+mod inline_tests;

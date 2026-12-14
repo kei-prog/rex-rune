@@ -70,7 +70,6 @@ impl Host {
                 if let Some(w) = &self.win { sync_chrome_core(self.app.rt_mut(), w, self.chrome, self.titlebar); }
                 if self.app.rt().stale() {
                     self.draw(true);
-                    if let Some(l) = self.win.as_mut() && !crate::platform::macos::in_live_resize(&l.window) { l.set_live_resize(false); }
                 }
             }
             self.ime_waits = false;
@@ -197,12 +196,13 @@ impl Host {
     /// first drawable has reached the display and no persistent consumer still needs it.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn maybe_detach_macos_launch_hook(&mut self) {
-        let has_persistent_log = self.present_log.is_some() || self.vsync;
         let has_pending_after = self.after_presented.has_pending_drawable()
             || self.app.rt().has_pending_after_presented()
             || self.app.rt().wants_present_feedback()
             || self.app.rt().has_pending_present_confirmations();
         let Some(w) = self.win.as_mut() else { return };
+        let has_persistent_log = self.present_log.is_some()
+            || crate::window::surface::present_mode_implies_vsync(w.config.present_mode);
         if w.native.present.is_none() {
             return;
         }

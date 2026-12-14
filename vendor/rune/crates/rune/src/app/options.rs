@@ -60,15 +60,17 @@ impl<S: 'static> App<S> {
         /// WebGPU/WebGL2)—and stays gracefully on `CpuPainter` if no GPU device can be created at
         /// all. [`crate::CpuFirst::Only`] keeps opaque windows on `CpuPainter` without starting
         /// background GPU handover on idle (on Windows and Linux, a frame that hits a GPU-only
-        /// feature still triggers GPU handover so it can render; on web, stays on the 2D canvas
-        /// without requesting WebGPU/WebGL2). [`crate::CpuFirst::Off`] skips CPU-first startup and
-        /// opens directly on the GPU without falling back to the CPU renderer. Transparent windows
-        /// always open on the GPU on Windows and whenever a GPU surface can be made on Linux; on
-        /// Linux under `Auto`, `Gpu`, or `Only` (with automatic adapter selection), a visible
-        /// transparent window whose pre-swapchain GPU startup fails falls back to `CpuPainter` with
-        /// alpha buffers (or 24-bit opaque if X11 gives no 32-bit visual). On macOS, opens on
-        /// `CpuPainter` when no Metal device exists (under `Auto` or `Gpu`) or under
-        /// `CpuFirst::Only`. Ignored on iOS, headless runs, and inline/document web pages.
+        /// feature still triggers GPU handover so it can render; on web full-window pages, inline
+        /// `App::canvas_id` canvases, and web islands, stays on the 2D canvas without requesting
+        /// WebGPU/WebGL2). [`crate::CpuFirst::Off`] skips CPU-first startup and opens directly on
+        /// the GPU without falling back to the CPU renderer. Transparent windows always open on the
+        /// GPU on Windows and whenever a GPU surface can be made on Linux; on Linux under `Auto`,
+        /// `Gpu`, or `Only` (with automatic adapter selection), a visible transparent window whose
+        /// pre-swapchain GPU startup fails falls back to `CpuPainter` with alpha buffers (or 24-bit
+        /// opaque if X11 gives no 32-bit visual). On macOS, opens on `CpuPainter` when no Metal
+        /// device exists (under `Auto` or `Gpu`) or under `CpuFirst::Only`. Inline web canvases
+        /// and islands under `Auto`/`Gpu`/`Off`, `App::web_document` pages, iOS, and headless runs
+        /// start on the GPU.
         ///
         /// `RUNE_CPU_FIRST` (or `globalThis.RUNE_CPU_FIRST` on web) overrides this setting without a
         /// rebuild (`0`/`off`, `only`, `auto`, `gpu`/`prefer-gpu`), matching `RUNE_GPU_BACKEND`.
@@ -236,19 +238,27 @@ impl<S: 'static> App<S> {
         /// App::new(spec).reveal_fps(30.0).run();
         /// ```
         reveal_fps(fps: f32) => runtime.reveal_fps = RuntimeConfig::<S>::normalize_reveal_fps(fps);
-        /// Cap the swap chain's frame latency on desktop platforms — macOS, Windows, and desktop
-        /// Unix/Linux (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady
-        /// default `2` across all refresh rates, with explicit `.frame_latency(1)` opt-in for
-        /// auxiliary or rarely-presenting surfaces). On Wayland frame-callback-paced surfaces with
-        /// vsync enabled, explicit `.frame_latency(1)` also pairs with `PresentMode::Fifo` instead
-        /// of `Mailbox` so Vulkan drivers keep the minimum swapchain image count. Ignored on
-        /// mobile and the web.
+        /// Cap the swap chain's frame latency on macOS, iOS, Windows, and desktop Unix/Linux
+        /// (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady default `2`
+        /// across all refresh rates, with explicit `.frame_latency(1)` opt-in for auxiliary or
+        /// rarely-presenting surfaces). On Apple platforms (`CAMetalLayer` on macOS and iOS),
+        /// `.frame_latency(1)` sets `maximumDrawableCount = 2` instead of `3`, saving one
+        /// full-resolution drawable (~12 MB at 3× on iOS) and persisting across resize, scale or
+        /// orientation changes, foreground resume, and surface reattach. On Wayland
+        /// frame-callback-paced surfaces with vsync enabled, explicit `.frame_latency(1)` also
+        /// pairs with `PresentMode::Fifo` instead of `Mailbox` so Vulkan drivers keep the minimum
+        /// swapchain image count. Ignored on Android and the web.
         ///
-        /// With two drawables a frame that runs late waits instead of overlapping the next; at
-        /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
-        /// animating window it is the right trade. Applied when the surface is created (and on
-        /// GPU surface reattach) rather than changed live (changing `CAMetalLayer.maximumDrawableCount`
-        /// while visible forces a synchronous reconfigure and can reallocate drawables or drop a frame).
+        /// On Apple `CAMetalLayer` (iOS and macOS), `.frame_latency(1)` configures double-buffering
+        /// (`maximumDrawableCount = 2`). Under sustained drawable contention during continuous
+        /// animation or scrolling, Core Animation holds the front drawable across display scanout
+        /// past the next vsync boundary, which can halve presentation rate (for example, 60 Hz on a
+        /// 120 Hz ProMotion display or 30 Hz on 60 Hz). Keep `.frame_latency(2)` (the default, 3
+        /// drawables) for smooth continuous animation or scrolling, and reserve `.frame_latency(1)`
+        /// for static or rarely-animating surfaces.
+        /// Applied when the surface is created (and on GPU surface reattach) rather than changed
+        /// live (changing `CAMetalLayer.maximumDrawableCount` while visible forces a synchronous
+        /// reconfigure and can reallocate drawables or drop a frame).
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};
@@ -401,6 +411,7 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn prewarm_effects(mut self, effects: impl Into<crate::PrewarmEffects>) -> Self {
         self.prewarm_effects = effects.into();
+        self.prewarm_effects_explicit = true;
         #[cfg(not(target_arch = "wasm32"))]
         for overlay in &mut self.overlays {
             overlay.set_prewarm_effects(self.prewarm_effects);

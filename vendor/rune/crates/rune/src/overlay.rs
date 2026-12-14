@@ -329,6 +329,9 @@ struct Live {
     /// Hosted `El::native_view` child `HWND` containers above the overlay's surface.
     #[cfg(target_os = "windows")]
     native_views: crate::native_view::windows::NativeViews,
+    /// Opt-in Win11 `DCompositionWaitForCompositorClock` pacer; drops before `surface`.
+    #[cfg(target_os = "windows")]
+    compositor_pace: crate::window::CompositorPace,
     /// Whether the swap chain can take the next frame, and the wait when it can't
     /// (`window::slot`). Before the surface so an outstanding wait goes first.
     #[cfg(target_os = "windows")]
@@ -366,6 +369,7 @@ pub(in crate::overlay) struct OverlayCore {
     presence: Presence,
     animate_reveal: bool, // `OverlaySpec::animate_reveal`
     options: OverlayOptions,
+    pub(in crate::overlay) pointer_edge: crate::PointerEdgePolicy,
     canvas_size: (f32, f32),
     name: &'static str,
     at: Placement,
@@ -452,7 +456,7 @@ pub(in crate::overlay) struct OverlayCore {
     hidden_pace: crate::window::HiddenPace,
     /// Coalescing gate for this overlay's `WakeEvent::App` lane when connected to the event loop.
     app_woken: Option<crate::window::WakeGate>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).
     #[cfg(target_os = "windows")]
@@ -460,6 +464,11 @@ pub(in crate::overlay) struct OverlayCore {
     meter: crate::frame::surface_stats::SurfaceMeter,
     /// The display `refollow_pointer` last found the pointer on, away from the overlay's.
     refollow_away: Option<winit::monitor::MonitorHandle>,
+    /// Originally resolved monitor pinned while shown under `follow_pointer == false` so
+    /// `AllowOverflow` extending >50% onto an adjacent monitor cannot cause
+    /// `window.current_monitor()` to drift onto that monitor.
+    #[cfg(not(target_os = "macos"))]
+    pinned_monitor: Option<winit::monitor::MonitorHandle>,
     /// Most recent physical desktop pointer sample observed during continuous pointer tracking,
     /// reused by live `ContentSizing::Fit*` resizes to re-clamp without waiting for another move.
     #[cfg_attr(not(any(target_os = "windows", x11, test)), allow(dead_code))]
@@ -485,6 +494,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) wide_color_depth: crate::WideColorDepth,
     /// `OverlaySpec::vsync`, read when the surface is made.
     pub(in crate::overlay) vsync: bool,
+    /// `OverlaySpec::present_mode`, read when the surface is made.
+    pub(in crate::overlay) present_mode: Option<wgpu::PresentMode>,
     /// `OverlaySpec::keyboard_dispatch`.
     pub(in crate::overlay) keyboard_dispatch: crate::KeyboardDispatch,
     /// `OverlaySpec::pointer_dispatch`.

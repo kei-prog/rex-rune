@@ -350,9 +350,94 @@ fn append_tabs(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32, f32) 
         if s.tab_targeted(cx.host, id) {
             e = e.child(target_ring(id, radius).key(key("tab-target")));
         }
+        if active {
+            e = follow_selected(e, slot, key("tab"));
+        }
         names = names.child(handle(s, cx, session, id, e));
     }
     (names, floors, reserved)
+}
+
+/// Where [`follow_selected`] last saw the selected tab of a strip.
+#[derive(Clone, Debug)]
+pub struct Followed {
+    key: String,
+    /// Its edges in the strip's content, and how far the strip was scrolled then.
+    edges: [f32; 2],
+    offset: f32,
+}
+
+/// Keep a visible selection in view when a title or status changes the layout: reveal it
+/// when it moved in the strip's content, was in view where it stood and is clipped now.
+/// Both places are judged at the current scroll offset, so paging away still works. Where
+/// it stood is judged in the viewport as wide as it was before this change, which can both
+/// move the tab and resize the strip (a status word that also changes the Activity chip).
+/// The widths are the scroller's own (`TabStrip::told`): the one `on_layout` stores can be
+/// out of date once Rune stops answering layout feedback. A strip that only changes width
+/// over a tab that keeps its place is not answered here: `poll` and `reveal_slot_tabs`
+/// reveal after a resize or a bar change.
+/// The place is remembered with the element it belongs to: two elements that both read as
+/// selected in one strip (a pin and its tab, over a stale cached view) would otherwise take
+/// each other's edges for their own and scroll the strip back and forth without end.
+pub(super) fn follow_selected(tab: El, slot: Option<SlotId>, key: String) -> El {
+    tab.on_layout_tx(move |s: &mut Workspace, [x, _, width, _], tx| {
+        let Some(rail) = rail_mut(s, slot) else {
+            return;
+        };
+        // The scroller told this frame's width after the one before it; with no word from it
+        // since the last report here, the width has not changed.
+        let (offset, [before, room]) = (rail.pos.get()[0], rail.told.get());
+        rail.told.set([room; 2]);
+        let left = x - rail.viewport[0] + offset;
+        let edges = [left, left + width];
+        // A narrow strip can show only part of a wide tab.
+        let visible = |[start, end]: [f32; 2], room: f32| {
+            end.min(offset + room) - start.max(offset) >= (end - start).min(room) - 0.5
+        };
+        let was = match &mut rail.followed {
+            Some(last) if last.key == key => {
+                let moved = (0..2).any(|edge| (last.edges[edge] - edges[edge]).abs() > 0.5);
+                let was = moved && visible(last.edges, before);
+                (last.edges, last.offset) = (edges, offset);
+                was
+            }
+            other => {
+                let key = key.clone();
+                *other = Some(Followed { key, edges, offset });
+                false
+            }
+        };
+        if was && !visible(edges, room) {
+            tx.scroll_into_view(key.clone());
+        } else {
+            tx.live_only();
+        }
+    })
+}
+
+fn rail_mut(s: &mut Workspace, slot: Option<SlotId>) -> Option<&mut TabStrip> {
+    match slot {
+        Some(id) => s.slots.get_mut(id).map(|slot| &mut slot.rail),
+        None => Some(&mut s.tab_strip),
+    }
+}
+
+/// The row of tabs took a new width. A title that shrinks can pull the strip's scroll end in
+/// under the selected tab: the tab stays where it is in the window, so its own layout report
+/// never runs, yet it is somewhere else in the content, by as much as the scroll moved. When
+/// the tab moved as well, its own report follows this one and decides.
+pub(super) fn content_resized(s: &mut Workspace, slot: Option<SlotId>, width: f32) {
+    let Some(rail) = rail_mut(s, slot) else {
+        return;
+    };
+    if std::mem::replace(&mut rail.content, width) == width {
+        return;
+    }
+    let offset = rail.pos.get()[0];
+    if let Some(last) = &mut rail.followed {
+        let pulled = offset - std::mem::replace(&mut last.offset, offset);
+        last.edges = last.edges.map(|edge| edge + pulled);
+    }
 }
 
 impl TabStrip {
@@ -361,12 +446,13 @@ impl TabStrip {
     }
 
     pub fn scroller(&self, strip: El, overflow: bool) -> El {
-        let (fade, pos) = (self.fade.clone(), self.pos.clone());
+        let (fade, pos, told) = (self.fade.clone(), self.pos.clone(), self.told.clone());
         strip
             .scroll_x()
             .scroll_edge_fade(if overflow { 12. } else { 0. })
             .on_scroll_offset(move |p: ScrollPos| {
                 pos.set([p.offset[0], p.max[0]]);
+                told.set([told.get()[1], p.viewport[0]]);
                 fade[0].set(if p.offset[0] > 0.5 { 1. } else { 0.35 });
                 fade[1].set(if p.offset[0] < p.max[0] - 0.5 {
                     1.
@@ -377,7 +463,8 @@ impl TabStrip {
     }
 
     pub fn step(&self, key: &str, direction: i32, tx: &mut Tx) {
-        let step = (self.viewport * 0.6).max(80.).min(self.viewport);
+        let width = self.viewport[2];
+        let step = (width * 0.6).max(80.).min(width);
         let [offset, max] = self.pos.get();
         tx.scroll_to_x(key, (offset + step * direction as f32).clamp(0., max));
     }
@@ -425,7 +512,7 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> (El, f32)
         )
         .on_layout(move |s: &mut Workspace, r| {
             if let Some(slot) = s.slots.get_mut(id) {
-                slot.rail.viewport = r[2];
+                slot.rail.viewport = r;
             }
         });
     let mut minimum = if cx.area[2] < super::slots::FLOOR {
@@ -441,11 +528,7 @@ pub(super) fn slot_tabs(s: &Workspace, cx: SlotCtx<'_>, id: SlotId) -> (El, f32)
                 .key(format!("slot-names:{}", id.0))
                 .gap(2.)
                 .h_full()
-                .on_layout(move |s: &mut Workspace, r| {
-                    if let Some(slot) = s.slots.get_mut(id) {
-                        slot.rail.content = r[2];
-                    }
-                }),
+                .on_layout(move |s: &mut Workspace, r| content_resized(s, Some(id), r[2])),
         );
         if cx.area[2] >= 136. && reserved > 0. {
             // Leave the picker 38 pt on tight rows and 46 pt otherwise,

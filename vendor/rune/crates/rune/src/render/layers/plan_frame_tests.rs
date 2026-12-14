@@ -188,6 +188,7 @@ fn a_frame_never_holds_more_layer_textures_than_dev() {
 fn a_growing_layer_parks_bounded_targets_and_reuses_on_oscillation() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.layers.spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let width = 400.0;
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
@@ -451,6 +452,7 @@ fn in_place_rejects_active_element_shader_layers() {
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
+        isolated: false,
         blur: 0.0,
         blur_atlas: false,
         shader,

@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "media", "metal-backend", "pdf-preview", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "bmp", "dbus", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "jspi", "macos-media", "media", "metal-backend", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-video", "webp", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -101,13 +101,36 @@ woff2 = ["rune-text/woff2"]
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
 # backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
 web-video = ["media", "rune-media?/web-video"]
-# Web (`wasm32`): decode PNG, APNG and ICNS bytes and convert embedded ICC profiles in Rust
-# (`image/png`, `png`, `moxcms`). Off (for example with `default-features = false`), `wasm32`
-# decodes PNG and ICNS through the browser's `createImageBitmap` (with native ICC conversion),
-# encodes `ClipboardImage::from_rgba` / `DragImage::from_rgba` with a tiny stored-block PNG
-# writer, and omits `image`, `png`, `fdeflate`/`flate2`/`miniz_oxide` and `moxcms`. No effect
-# on native targets, which always link the Rust raster codecs.
+# PNG, APNG, and ICNS PNG decoding/encoding (`image/png`, `png`), plus PNG-backed desktop
+# helpers (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`, `rune-text` bitmap strikes,
+# and desktop `arboard/image-data` / `ClipboardImage::to_rgba`). Off (for example with
+# `default-features = false`), `ClipboardImage::from_rgba`, `DragImage::from_rgba`, and 8-bit
+# `write_png` keep working via the dependency-free stored-block PNG writer, browser `wasm32`
+# decodes PNG/ICNS through `createImageBitmap`, and native PNG decode paths return unsupported.
 png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:image", "dep:png"]
+# Native JPEG decoding (`image/jpeg`, `jpeg-decoder`). Off on native targets, JPEG bytes resolve
+# to `Image::error` naming `jpeg`. No effect on web, where the browser decodes JPEG.
+jpeg = ["rune-image/jpeg"]
+# Native GIF (still and animated) decoding (`image/gif`). Off on native targets, GIF bytes
+# resolve to `Image::error` naming `gif`. No effect on web, where the browser decodes GIF.
+gif = ["rune-image/gif"]
+# WebP (still and animated) decoding and lossless encoding (`encode_webp_lossless`, `image/webp`).
+# Off on native targets, WebP decoding resolves to `Image::error` naming `webp`; off on any
+# target, `encode_webp_lossless` returns an `ImageError` naming `webp`. On web, the browser
+# decodes WebP regardless of this feature.
+webp = ["rune-image/webp"]
+# Native BMP decoding (`image/bmp`). Off on native targets, BMP bytes resolve to `Image::error`
+# naming `bmp`. No effect on web, where the browser decodes BMP.
+bmp = ["rune-image/bmp"]
+# Native ICO/CUR decoding (`image/ico`). Off on native targets, ICO/CUR bytes resolve to
+# `Image::error` naming `ico`. No effect on web, where the browser decodes ICO/CUR.
+ico = ["rune-image/ico"]
+# Embedded RGB ICC colour-profile classification and conversion to sRGB via `moxcms`. Pure-Rust
+# PNG3 `cICP` and HEIF `nclx` gamut tagging stay enabled even when `icc` is off; disabling `icc`
+# skips `rune-image`'s own ICC transforms and drops its direct `moxcms` dependency (`moxcms`/`pxfm`
+# leave the dependency graph completely when `image`-backed raster codecs and `jxl` are also off;
+# `image 0.25` itself depends on `moxcms` unconditionally when enabled).
+icc = ["rune-image/icc"]
 # macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
 # (`CGPDFDocument` / `CGBitmapContext`). Off or on non-macOS targets, `PdfPreview` returns
 # `PdfPreviewError::Unsupported`.
@@ -115,6 +138,8 @@ pdf-preview = ["rune-image/pdf-preview"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by resvg. Off, those images resolve to `Image::error`.
 svg = ["rune-image/svg", "rune-text/svg"]
+# Include embedded bitmap images when rasterizing SVGs. Plain `svg` stays vector-only.
+svg-raster = ["svg", "rune-image/svg-raster"]
 # AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively by rav1d, a pure-Rust port of
 # dav1d; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to `Image::error`.
 # No effect on web, where the browser decodes AVIF.
@@ -133,6 +158,11 @@ exr = ["rune-image/exr"]
 # system `libheif` (`libheif.so.1` / `libheif.1.dylib` / `heif.dll`) with no compile-time C
 # headers required. Off, HEIF/HEIC bytes resolve to `Image::error`. No effect on web.
 heif = ["rune-image/heif"]
+# Platform text-to-speech synthesis (`rune::speech`): AVSpeechSynthesizer on macOS/iOS,
+# SAPI 5 on Windows, pure-Rust SSIP (`speech-dispatcher`) on Linux, Web Speech API on
+# browser `wasm32`, and deterministic `FakeSpeech` everywhere. Off by default so apps
+# that do not synthesize speech pay zero compile and link overhead.
+speech = ["dep:rune-speech"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
@@ -197,29 +227,30 @@ test-gpu-counters = ["wgpu/counters", "rune-render/test-gpu-counters"]
 test-gpu-noop = ["wgpu/noop", "rune-render/test-gpu-noop"]
 # The CoreText pixel comparison harness (`text::pixel_compare`) and its
 # `--example coretext_compare`: a development tool, off in every app build.
-text-compare = []
+text-compare = ["png"]
 
 [dependencies]
 # The accessibility tree's types; the platform adapters below come with `accessibility`.
 accesskit = "0.25.2"
-procwatch = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
+procwatch = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556" }
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
-rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", default-features = false }
-rune-edit = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
-rune-gpu = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", default-features = false }
-rune-image = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", default-features = false }
-rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", default-features = false, optional = true }
-rune-motion = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
-rune-paint = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
-rune-present = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
-rune-preview = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
-rune-render = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", default-features = false }
-rune-spell = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", default-features = false }
-rune-staging = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
-rune-taffy = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7" }
-rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", default-features = false }
-rune-transfer = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", default-features = false }
+rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", default-features = false }
+rune-edit = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556" }
+rune-gpu = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", default-features = false }
+rune-image = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", default-features = false }
+rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", default-features = false, optional = true }
+rune-motion = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556" }
+rune-paint = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556" }
+rune-present = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556" }
+rune-preview = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556" }
+rune-render = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", default-features = false }
+rune-speech = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", optional = true }
+rune-spell = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", default-features = false }
+rune-staging = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556" }
+rune-taffy = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556" }
+rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", default-features = false }
+rune-transfer = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", default-features = false }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 # Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
@@ -233,6 +264,8 @@ serde_json = "1"
 blake3 = "1"
 rustc-hash = "2"
 zeroize = "1.8"
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+png = { version = "0.18", optional = true }
 unicode-segmentation = "1.13"
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
@@ -240,13 +273,9 @@ unicode-segmentation = "1.13"
 libc = "0.2.190"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
-png = "0.18"
 pollster = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
-png = { version = "0.18", optional = true }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
@@ -282,12 +311,12 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # for a merged cell. Renamed to `rune-accesskit-macos` and depended on by path, as
 # `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
 # AccessKit. Re-made by `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped.
-accesskit_macos = { package = "rune-accesskit-macos", git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", optional = true }
+accesskit_macos = { package = "rune-accesskit-macos", git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", optional = true }
 rfd = { version = "0.17", optional = true, default-features = false }
 # Names for the interaction watchdog's stack samples (`tooling::interaction::stack`).
 rustc-demangle = "0.1"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSCoder", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSKeyedArchiver", "NSNotification", "NSOperation", "block2", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-foundation", "block2", "NSAccessibility", "NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAnimationContext", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSCursor", "NSDockTile", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSImageView", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPopUpButton", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScroller", "NSSharingService", "NSStackView", "NSText", "NSTextField", "NSTextStorage", "NSTextView", "NSUserInterfaceLayout", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWindowRestoration", "NSWorkspace", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-foundation", "objc2-core-graphics", "block2", "NSAccessibility", "NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAnimationContext", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSCursor", "NSDockTile", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSImageView", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPopUpButton", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScroller", "NSSharingService", "NSStackView", "NSText", "NSTextField", "NSTextStorage", "NSTextView", "NSUserInterfaceLayout", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSVisualEffectView", "NSWindow", "NSWindowRestoration", "NSWorkspace", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVDisplayLink", "CVHostTime", "CVReturn", "objc2-core-graphics"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColor", "CGColorSpace", "CGDataProvider", "CGImage", "objc2"] }
 objc2-metal = { version = "0.3", default-features = false, features = ["MTLDevice"] }
@@ -327,7 +356,7 @@ wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
 # and depended on by path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune
 # patches nothing of AccessKit. Re-made by `scripts/vendor-accesskit-windows.sh <version>` when
 # AccessKit is bumped.
-accesskit_windows = { package = "rune-accesskit-windows", git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", optional = true }
+accesskit_windows = { package = "rune-accesskit-windows", git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", optional = true }
 # `AppHandle::register_url_scheme` writes the per-user `Software\Classes\<scheme>` entry.
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
@@ -354,7 +383,7 @@ winit = { version = "0.30.13", default-features = false, features = ["android-na
 # (`rune-accesskit-atspi-common`, renamed the same way), whose patch lists the TableCell interface
 # this one serves (without it, Linux readers are told of an interface nobody answers).
 # Re-made by `scripts/vendor-accesskit-unix.sh <version>` when AccessKit is bumped.
-accesskit_unix = { package = "rune-accesskit-unix", git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", optional = true }
+accesskit_unix = { package = "rune-accesskit-unix", git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", optional = true }
 async-channel = { version = "2", optional = true }
 async-executor = { version = "1", optional = true }
 async-io = { version = "2", optional = true }
@@ -376,10 +405,15 @@ half = "2"
 log = "0.4"
 # WGSL validation in mask/motion-blur/transform unit tests.
 naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
-rune-render = { git = "https://github.com/anomalyco/rune.git", rev = "b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7", default-features = false, features = ["test-hooks"] }
+rune-render = { git = "https://github.com/anomalyco/rune.git", rev = "8de8c1c31b394a2c3b8b6ffd0a31381d52175556", default-features = false, features = ["test-hooks"] }
 # Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
-skrifa = "0.44"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 zeno = "0.3.3"
+
+# Test fixtures and snapshot assertions when running `--no-default-features --tests`.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+png = "0.18"
 
 # A UI Automation client for `tests/gui_harness/accessibility_windows.rs`.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
@@ -437,6 +471,9 @@ name = "pixel_stability"
 
 [[test]]
 name = "nested_fold_stability"
+
+[[test]]
+name = "stationary_fold_paint_stability"
 
 [[test]]
 name = "motion_gate_ci"

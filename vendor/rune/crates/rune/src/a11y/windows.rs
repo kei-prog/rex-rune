@@ -12,8 +12,8 @@ use accesskit_windows::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_GETOBJECT, WM_KILLFOCUS,
-    WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+    GetForegroundWindow, IsIconic, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_GETOBJECT,
+    WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -22,13 +22,21 @@ use crate::machine::Effects;
 use super::{Actions, Activation, Inbox};
 
 const SUBCLASS_ID: usize = 0x5255_4e41; // "RUNA"
-/// Grace period after activation / most recent `WM_GETOBJECT` before checking whether a one-off
-/// UIA probe (`TextInputHost.exe`, Snap Assist, PowerToys, screen capture) left no live client.
+/// Grace period after activation / most recent `WM_GETOBJECT` before checking whether a traversed
+/// UIA client left no live listeners or COM references.
 const IDLE_DEACTIVATE_GRACE: Duration = Duration::from_secs(10);
+/// Shortened grace period for bare root-only `WM_GETOBJECT` probes (Windows Shell, Taskbar, Snap
+/// Assist, PowerToys) that never traversed children, hit-tested, inspected non-root nodes, or
+/// invoked actions/patterns.
+const PROBE_DEACTIVATE_GRACE: Duration = Duration::from_secs(2);
 /// Minimum spacing between lazy active-turn checks after the initial one-shot wake saw a live UIA
 /// client or external COM reference, so `UiaClientsAreListening` never runs per frame and an idle
 /// window with a real screen reader arms zero background timer wakes.
 const IDLE_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Minimum spacing between root `OBJID_CLIENT` WinEvent broadcasts (`EVENT_OBJECT_REORDER` /
+/// `EVENT_OBJECT_LOCATIONCHANGE`) at rest while AccessKit's own targeted UIA events continue
+/// immediately.
+const ROOT_WINEVENT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Mode of the Windows UIA idle-deactivation probe.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,7 +65,7 @@ impl IdleProbe {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdleProbeEvent {
-    GetObject { now: crate::time::Instant },
+    GetObject { now: crate::time::Instant, traversed: bool },
     Turn { now: crate::time::Instant },
     Deactivated,
     StillActive { now: crate::time::Instant },
@@ -70,8 +78,9 @@ enum IdleProbeEffect {
 
 fn step_idle_probe(state: &mut IdleProbe, event: IdleProbeEvent) -> Effects<IdleProbeEffect> {
     match event {
-        IdleProbeEvent::GetObject { now } => {
-            *state = IdleProbe::Armed { due: now + IDLE_DEACTIVATE_GRACE };
+        IdleProbeEvent::GetObject { now, traversed } => {
+            let grace = if traversed { IDLE_DEACTIVATE_GRACE } else { PROBE_DEACTIVATE_GRACE };
+            *state = IdleProbe::Armed { due: now + grace };
             Effects::none()
         }
         IdleProbeEvent::Deactivated => {
@@ -372,9 +381,91 @@ where
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RootWinEventState {
+    pending_reorder: bool,
+    pending_moved: bool,
+    last_reorder: Option<crate::time::Instant>,
+    last_moved: Option<crate::time::Instant>,
+    /// Wake deadline for a root WinEvent debounced at rest (never set during active motion).
+    flush_due: Option<crate::time::Instant>,
+}
+
+fn notify_events(
+    changes: super::tree::Changes,
+    motion: bool,
+    now: crate::time::Instant,
+    state: &Cell<RootWinEventState>,
+    mut emit: impl FnMut(u32),
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
+    };
+    let mut s = state.get();
+    s.pending_reorder |= changes.structure;
+    s.pending_moved |= changes.moved;
+    if motion {
+        s.flush_due = None;
+        state.set(s);
+        return;
+    }
+    let mut next_due: Option<crate::time::Instant> = None;
+    let mut record_due = |due: crate::time::Instant| {
+        next_due = Some(next_due.map_or(due, |prev| prev.min(due)));
+    };
+    if s.pending_reorder {
+        match s.last_reorder {
+            Some(last) if now < last + ROOT_WINEVENT_INTERVAL => {
+                record_due(last + ROOT_WINEVENT_INTERVAL);
+            }
+            _ => {
+                s.pending_reorder = false;
+                s.last_reorder = Some(now);
+                emit(EVENT_OBJECT_REORDER);
+            }
+        }
+    }
+    if s.pending_moved {
+        match s.last_moved {
+            Some(last) if now < last + ROOT_WINEVENT_INTERVAL => {
+                record_due(last + ROOT_WINEVENT_INTERVAL);
+            }
+            _ => {
+                s.pending_moved = false;
+                s.last_moved = Some(now);
+                emit(EVENT_OBJECT_LOCATIONCHANGE);
+            }
+        }
+    }
+    s.flush_due = next_due;
+    state.set(s);
+}
+
 pub(super) struct Adapter {
     hwnd: isize,
     shared: Rc<SharedState>,
+    win_events: Cell<RootWinEventState>,
+}
+
+fn handle_wm_getobject_with<F: FnOnce() -> bool>(
+    shared: &SharedState,
+    wparam: usize,
+    lparam: isize,
+    is_iconic: F,
+    now: crate::time::Instant,
+) -> Option<impl Into<LRESULT> + use<F>> {
+    shared.state.try_borrow_mut().ok().and_then(|mut s| {
+        let s = &mut *s;
+        if !s.adapter.is_active() && is_iconic() {
+            return None;
+        }
+        let res = s.adapter.handle_wm_getobject(WPARAM(wparam), LPARAM(lparam), &mut s.activation);
+        if res.is_some() {
+            let traversed = s.adapter.has_tree_traversed();
+            let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now, traversed });
+        }
+        res
+    })
 }
 
 unsafe extern "system" fn subclass(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize, _: usize, data: usize) -> isize {
@@ -400,14 +491,18 @@ unsafe extern "system" fn subclass(hwnd: windows_sys::Win32::Foundation::HWND, m
             flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
             // The answer calls into UIA (`UiaReturnRawElementProvider`), which may send a nested
             // `WM_GETOBJECT` or focus message: drop the `RefCell` borrow before converting it.
-            let result = shared.state.try_borrow_mut().ok().and_then(|mut s| {
-                let s = &mut *s;
-                let res = s.adapter.handle_wm_getobject(WPARAM(wparam), LPARAM(lparam), &mut s.activation);
-                if res.is_some() {
-                    let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: crate::time::now() });
-                }
-                res
-            });
+            // Ignore `WM_GETOBJECT` probes while the window is minimized and inactive so taskbar /
+            // shell probes cannot wake `Placeholder` or build an `A11yTree`.
+            let result = handle_wm_getobject_with(
+                &shared,
+                wparam,
+                lparam,
+                move || {
+                    // SAFETY: `IsIconic` is a read-only Win32 query on this thread's live `HWND`.
+                    unsafe { IsIconic(hwnd) != 0 }
+                },
+                crate::time::now(),
+            );
             flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
             if let Some(result) = result {
                 let result: LRESULT = result.into();
@@ -444,20 +539,51 @@ impl Adapter {
             unsafe { drop(Rc::from_raw(data)); }
             return None;
         }
-        Some(Adapter { hwnd, shared })
+        Some(Adapter { hwnd, shared, win_events: Cell::new(RootWinEventState::default()) })
     }
 
     /// Announces what UIA events from AccessKit don't: children added, removed or reordered
-    /// (`EVENT_OBJECT_REORDER`) and boxes moved by a scroll (`EVENT_OBJECT_LOCATIONCHANGE`), on
-    /// the window's client object, as Win32 controls do.
-    pub(super) fn notify(&self, changes: super::tree::Changes) {
+    /// (`EVENT_OBJECT_REORDER`) and boxes moved by a scroll/animation
+    /// (`EVENT_OBJECT_LOCATIONCHANGE`), on the window's client object, as Win32 controls do.
+    /// While `motion` is true, both structure and location changes latch and flush once on settle;
+    /// at rest, root `OBJID_CLIENT` broadcasts are debounced to [`ROOT_WINEVENT_INTERVAL`] while
+    /// AccessKit's targeted UIA focus/property events continue immediately.
+    pub(super) fn notify(&self, changes: super::tree::Changes, motion: bool, now: crate::time::Instant) {
         use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, OBJID_CLIENT};
-        // SAFETY: plain notifications about a live window this thread owns.
-        unsafe {
-            if changes.structure { NotifyWinEvent(EVENT_OBJECT_REORDER, self.hwnd as _, OBJID_CLIENT, CHILDID_SELF as i32); }
-            if changes.moved { NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, self.hwnd as _, OBJID_CLIENT, CHILDID_SELF as i32); }
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CHILDID_SELF, OBJID_CLIENT};
+        notify_events(changes, motion, now, &self.win_events, |event| {
+            // SAFETY: plain notifications about a live window this thread owns.
+            unsafe {
+                NotifyWinEvent(event, self.hwnd as _, OBJID_CLIENT, CHILDID_SELF as i32);
+            }
+        });
+    }
+
+    pub(super) fn flush_pending_events(&self, now: crate::time::Instant) {
+        let s = self.win_events.get();
+        if !s.pending_reorder && !s.pending_moved {
+            return;
         }
+        self.notify(super::tree::Changes::default(), false, now);
+    }
+
+    /// Clears any rest-debounce timer while motion is active without dropping latched
+    /// `pending_reorder` / `pending_moved` flags, so `Host::wake_deadline` never spins on an
+    /// overdue root WinEvent deadline mid-motion.
+    pub(super) fn defer_pending_events_for_motion(&self) {
+        let mut s = self.win_events.get();
+        if s.flush_due.is_some() {
+            s.flush_due = None;
+            self.win_events.set(s);
+        }
+    }
+
+    pub(super) fn pending_win_event_deadline(&self) -> Option<crate::time::Instant> {
+        self.win_events.get().flush_due
+    }
+
+    pub(super) fn clear_pending_events(&self) {
+        self.win_events.set(RootWinEventState::default());
     }
 
     pub(super) fn update(&mut self, update: accesskit::TreeUpdate) {
@@ -495,3 +621,6 @@ impl Drop for Adapter {
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "windows_pacing_tests.rs"]
+mod pacing_tests;

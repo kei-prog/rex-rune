@@ -22,9 +22,10 @@ mod rekey;
 mod row_key;
 mod sections;
 mod sticky;
+mod undo;
 mod window;
 pub use anchor::ScrollAnchor;
-pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
+pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_styles, child_bounds_x, child_bounds_x_styles, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
 pub(crate) use sections::{GridFullRow, GridRowMap};
 pub(crate) use extent_index::RowExtentIndex;
 pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
@@ -33,6 +34,7 @@ use opt_extent::OptExtent;
 use places::Places;
 pub(crate) use reconcile::{ExactNeed, SyncContext};
 pub(crate) use row_key::RowKey;
+pub(crate) use undo::VirtualListUndo;
 
 /// Logical offset / spacer threshold (points, `2^17`) beyond which non-nested vertical
 /// growth-row virtual lists rebase Taffy padding to window-local coordinates and cancel wide
@@ -47,7 +49,7 @@ pub(crate) const VIRTUAL_REBASE_THRESHOLD: f64 = 131_072.0;
 /// overscan above the viewport.
 pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct VirtualList {
     /// Row keys in order; replace them with [`VirtualList::set_keys_deduping`].
     pub keys: Vec<RowKey>,
@@ -138,6 +140,10 @@ pub(crate) struct VirtualList {
     pub reveal_selected: Option<String>,
     pub scroll_path: String,
     pub viewport: f32,
+    /// Last committed non-zero scroll viewport main-axis extent (points), preserved across
+    /// [`VirtualList::prepare_for_park`] alongside `heights_cache.measured_env` so returning to
+    /// a parked tab seeds the scrollport extent before layout instead of the full window extent.
+    pub(crate) last_measured_viewport: f32,
     pub top: f32,
     /// The list lies in a row of another virtual list with the same scroll viewport (an open
     /// section of a long list, itself long): it windows against that viewport where the row
@@ -166,6 +172,8 @@ pub(crate) struct VirtualList {
     pub(crate) anchor_offset: Option<f64>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
+    /// The `El::virtual_rows_prefix_version` that `keys` came with.
+    pub keys_prefix_version: Option<u64>,
     /// Explicit `(start, end)` occlusion inset in points (`El::visible_rows_inset`).
     pub(crate) visible_inset: (f32, f32),
     /// The visible row range last sent to `El::on_visible_rows`.
@@ -238,13 +246,13 @@ const INDEXED_EDGE: f32 = 1.75;
 /// An eager `El::virtualize` list moves its window once the viewport comes this close to its edge.
 const EAGER_EDGE: f32 = 0.5;
 /// How much of an index-built list's overscan, in viewports per side, may be new in one commit
-/// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or during pinned fill.
-/// Rows past it mount over the next frames, so a jump or a prepended page doesn't shape it all
-/// in one frame.
+/// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or while a deferred
+/// overscan fill (pinned or unpinned) is still completing. Rows past it mount over the next
+/// frames, so a jump or a prepended page doesn't shape it all in one frame.
 const INDEXED_BUDGET: f32 = 0.5;
-/// Paced overscan budget, in viewports per side, for [`SelectBudget::Scroll`] when every visible
-/// row is already covered (`!viewport_uncovered`): spreads proactive offscreen overscan refill
-/// across frames (~1–2 rows/frame) while plenty of overscan buffer remains ahead of the reader.
+/// Paced overscan budget, in viewports per side, for [`SelectBudget::Scroll`] when an already
+/// settled list has every visible row covered (`!viewport_uncovered`) and ample buffer ahead:
+/// spreads steady-state proactive lookahead refill across frames (~1–2 rows/frame).
 const INDEXED_PACED_BUDGET: f32 = 0.15;
 /// Initial offscreen overscan guard above the viewport (in viewports) on a freshly mounted or
 /// restored bottom-pinned indexed list; remaining overscan fills on subsequent frames.

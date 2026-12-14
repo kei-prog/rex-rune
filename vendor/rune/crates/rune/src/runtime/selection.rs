@@ -1,6 +1,7 @@
 //! Text selection, links, text marks, field click/caret handling and select-all.
 use super::*;
 
+pub(super) mod additive;
 pub(super) mod blink;
 pub(super) mod caret;
 pub(super) mod click;
@@ -14,6 +15,7 @@ mod link_decos;
 pub(crate) mod link_menu;
 pub(super) mod links;
 pub(crate) mod lookup;
+pub(crate) mod menu;
 pub(crate) mod positioned;
 pub(super) mod select_all;
 pub(crate) mod selectable;

@@ -264,6 +264,39 @@ fn never_opens_over_local_panels_demotion_preserves_draft_and_settings_returns_v
     );
 }
 
+/// #371 closes menus when the window stops being the front one. A script's question is not
+/// a menu: it stays, unanswered, and a waiting one does not open over the menu that closed.
+#[test]
+fn a_script_prompt_outlives_window_focus_loss_and_a_closed_menu_opens_none() {
+    let (mut ws, rxs) = connected_ws(1);
+    let rx = &rxs[0];
+    push_prompt_event(
+        &mut ws,
+        0,
+        PromptEventKind::Requested(input_prompt("open", "Script question")),
+    );
+    assert!(ws.is_prompt_open());
+    ws.window_focus(false);
+    ws.window_focus(true);
+    assert!(ws.is_prompt_open());
+    assert!(prompt_replies(rx).is_empty());
+    ws.cancel_panel_quiet();
+    assert!(!ws.is_prompt_open());
+    prompt_replies(rx);
+
+    ws.host_menu(0, (20., 20.));
+    push_prompt_event(
+        &mut ws,
+        0,
+        PromptEventKind::Requested(input_prompt("waiting", "Second question")),
+    );
+    assert!(ws.has_waiting_prompt() && !ws.is_prompt_open());
+    ws.window_focus(false);
+    assert!(ws.panel.is_none(), "the menu closed");
+    assert!(ws.has_waiting_prompt() && !ws.is_prompt_open());
+    assert!(prompt_replies(rx).is_empty());
+}
+
 #[test]
 fn idle_rule_own_action_exception_submit_guards_and_cancel_cooldown() {
     let (mut ws, rxs) = connected_ws(1);

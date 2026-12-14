@@ -337,6 +337,8 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get_mut(&t.id) else {
                 continue;
             };
+            st.coast_elastic[1] = false;
+            st.fling_snap[1] = false;
             let end = snap_end.unwrap_or(st.max);
             let needs_glide = if snap_end.is_some() {
                 (end - t.start).abs() > 0.5
@@ -513,6 +515,30 @@ impl RuntimeCore {
         }
         self.motion.stacks.iter().any(|(id, st)| {
             st.growing
+                && self
+                    .tree
+                    .node_index
+                    .get(id)
+                    .copied()
+                    .is_some_and(|c| self.viewport_of(c) == Some(s))
+        })
+    }
+
+    /// Whether any growth stack inside vertical scroll viewport `s` (without crossing a nested
+    /// vertical scroll viewport) currently has active row growth, climbs, or slides.
+    pub(in crate::runtime) fn viewport_growth_moving(&self, s: usize) -> bool {
+        if !self.motion.has_active_growth {
+            return false;
+        }
+        if self
+            .scroll_stack(s)
+            .and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id))
+            .is_some_and(|st| st.moving || st.growing || st.slides.shifts().next().is_some())
+        {
+            return true;
+        }
+        self.motion.stacks.iter().any(|(id, st)| {
+            (st.moving || st.growing || st.slides.shifts().next().is_some())
                 && self
                     .tree
                     .node_index

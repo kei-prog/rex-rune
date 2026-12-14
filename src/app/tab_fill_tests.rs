@@ -573,3 +573,417 @@ fn tab_numbers_show_only_when_enabled_and_precede_the_name() {
     assert!(has(&rt, "tab-number:extra-0"));
     assert!(element(&rt, "tab-number:extra-0").rect[0] < element(&rt, "tab-name:extra-0").rect[0]);
 }
+
+#[test]
+fn selected_tab_follows_title_changes_until_scrolled_away() {
+    for (width, pinned) in [(1024., false), (640., false), (1024., true)] {
+        let (mut ws, _host) = tabbed_workspace("single");
+        extra_tabs(&mut ws);
+        let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+        for (i, tab) in view.windows.iter_mut().enumerate() {
+            tab.label = Some(format!("T{i}"));
+        }
+        view.active_window_id = Some("extra-7".into());
+        let key = if pinned {
+            ws.settings.experimental.multi_server_workspaces = true;
+            for id in [
+                "single", "split", "extra-0", "extra-1", "extra-2", "extra-3", "extra-7",
+            ] {
+                ws.toggle_pin(&ws.tab_target(0, "s", id).unwrap());
+            }
+            "pinned-tab:6"
+        } else {
+            "tab:extra-7"
+        };
+        if width == 640. {
+            download(&mut ws);
+        }
+        let (sender, _sent) = flume::unbounded();
+        framed_terminal(&mut ws, "block:a", &sender, b"example");
+        let mut rt = polled_runtime_at(ws, (width, 480.));
+        let settle = |rt: &mut Runtime<Workspace>| {
+            for _ in 0..60 {
+                rt.frame(1. / 60.);
+            }
+        };
+        let in_view = |rt: &Runtime<Workspace>| {
+            let tab = element(rt, key);
+            let room = rect(rt, "tabs")[2];
+            assert!(
+                (tab.visible[2] - tab.rect[2].min(room)).abs() < 1.,
+                "{key} at {width}: {:?}, visible {:?}, room {room}",
+                tab.rect,
+                tab.visible
+            );
+        };
+        settle(&mut rt);
+        in_view(&rt);
+        ctrl_shift(&mut rt, 'f');
+        let focus = focused(&rt).unwrap();
+        assert!(focus.contains("search-field:block:a"));
+        let rename = |rt: &mut Runtime<Workspace>, index: usize, title: &str| {
+            rt.update(|s, _| {
+                let view = s.hosts[0].model.views.get_mut("s").unwrap();
+                view.windows[index].label = Some(title.into());
+            });
+            settle(rt);
+        };
+        rename(&mut rt, 0, "Building example project 0");
+        in_view(&rt);
+        rename(&mut rt, 9, "Running integration tests");
+        in_view(&rt);
+        assert_eq!(focused(&rt).as_ref(), Some(&focus));
+
+        click(&mut rt, "previous-tabs");
+        settle(&mut rt);
+        let offset = rt.state.tab_strip.pos.get()[0];
+        assert!(element(&rt, key).visible[2] < rect(&rt, key)[2]);
+        rename(&mut rt, 1, "Another long project title");
+        assert_eq!(rt.state.tab_strip.pos.get()[0], offset);
+    }
+}
+
+fn numbered(ws: &mut Workspace, active: &str) {
+    extra_tabs(ws);
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    for (i, tab) in view.windows.iter_mut().enumerate() {
+        tab.label = Some(format!("T{i}"));
+    }
+    view.active_window_id = Some(active.into());
+}
+
+fn frames(rt: &mut Runtime<Workspace>, count: usize) {
+    for _ in 0..count {
+        rt.frame(1. / 60.);
+    }
+}
+
+fn rename(rt: &mut Runtime<Workspace>, index: usize, title: &str) {
+    rt.update(|s, _| {
+        let view = s.hosts[0].model.views.get_mut("s").unwrap();
+        view.windows[index].label = Some(title.into());
+    });
+    frames(rt, 60);
+}
+
+fn in_view(rt: &Runtime<Workspace>, key: &str) -> bool {
+    let tab = element(rt, key);
+    (tab.visible[2] - tab.rect[2].min(rect(rt, "tabs")[2])).abs() < 1.
+}
+
+/// A pin whose saved session still lists its tab in a stale cached view reads as selected
+/// beside the tab itself. The two cannot both fit, and neither may chase the other.
+#[test]
+fn a_pin_and_its_tab_both_selected_leave_the_strip_at_rest() {
+    let (mut ws, _host) = tabbed_workspace("single");
+    numbered(&mut ws, "extra-7");
+    ws.settings.experimental.multi_server_workspaces = true;
+    let model = &mut ws.hosts[0].model;
+    model.sessions.push(session("old"));
+    let mut stale = model.views["s"].clone();
+    stale
+        .windows
+        .retain(|w| w.window_id.as_deref() == Some("extra-7"));
+    model.views.insert("old".into(), stale);
+    ws.settings.pinned_tabs.push(rex_rune::settings::PinnedTab {
+        endpoint: ws.settings.hosts[0].endpoint.clone(),
+        session: "old".into(),
+        window: "extra-7".into(),
+        label: "T9".into(),
+    });
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    rt.check_live_only(false);
+    frames(&mut rt, 60);
+    let pin = rt.state.settings.pinned_tabs[0].clone();
+    assert!(
+        rt.state.pin_presentation(&pin).2,
+        "the pin reads as selected"
+    );
+    assert!(has(&rt, "pinned-tab:0") && has(&rt, "tab:extra-7"));
+    assert!(rect(&rt, "tabs")[2] < rect(&rt, "tab-names")[2] / 2.);
+    rename(&mut rt, 0, "Building example project 0");
+    let (offset, commits) = (rt.state.tab_strip.pos.get(), rt.stats.commits);
+    for frame in 0..120 {
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.tab_strip.pos.get(), offset, "frame {frame}");
+    }
+    assert_eq!(rt.stats.commits, commits, "a strip at rest draws nothing");
+}
+
+#[test]
+fn a_hand_scroll_outlasts_title_and_mute_changes_and_paging_back_follows_again() {
+    let (mut ws, _host) = tabbed_workspace("single");
+    numbered(&mut ws, "extra-7");
+    let mut rt = polled_runtime_at(ws, (1024., 480.));
+    rt.check_live_only(false);
+    frames(&mut rt, 60);
+    let key = "tab:extra-7";
+    assert!(in_view(&rt, key));
+
+    // Scrolling by hand redraws nothing: the selected tab only notes where it is.
+    click(&mut rt, "previous-tabs");
+    rt.frame(1. / 60.);
+    let commits = rt.stats.commits;
+    frames(&mut rt, 60);
+    assert_eq!(rt.stats.commits, commits, "a scroll runs no view");
+    let away = rt.state.tab_strip.pos.get()[0];
+    assert!(!in_view(&rt, key));
+    rename(&mut rt, 1, "Another long project title");
+    rt.update(|s, _| {
+        let target = s.tab_target(0, "s", "single").expect("a tab");
+        s.set_tab_muted(&target, true);
+    });
+    frames(&mut rt, 60);
+    assert!(has(&rt, "tab-muted:single"));
+    assert_eq!(
+        rt.state.tab_strip.pos.get()[0],
+        away,
+        "the hand's scroll stays"
+    );
+
+    // Back in sight by hand, it follows again: a title before it, its own, a closed tab
+    // before it and a move to the front.
+    for _ in 0..3 {
+        click(&mut rt, "next-tabs");
+        frames(&mut rt, 60);
+    }
+    assert!(in_view(&rt, key));
+    rename(&mut rt, 2, "Yet another quite long project title");
+    assert!(in_view(&rt, key), "a longer title before it");
+    rename(
+        &mut rt,
+        9,
+        "The selected tab's own title, far longer than a tab is wide",
+    );
+    assert!(in_view(&rt, key), "its own longer title");
+    rt.update(|s, _| {
+        let view = s.hosts[0].model.views.get_mut("s").unwrap();
+        view.windows.remove(0);
+    });
+    frames(&mut rt, 60);
+    assert!(in_view(&rt, key), "a tab before it closed");
+    rt.update(|s, _| {
+        let tabs = &mut s.hosts[0].model.views.get_mut("s").unwrap().windows;
+        tabs.rotate_right(1);
+    });
+    frames(&mut rt, 60);
+    assert_eq!(
+        rect(&rt, key)[0],
+        rect(&rt, "tabs")[0],
+        "moved to the front"
+    );
+    assert!(in_view(&rt, key));
+}
+
+/// The first title that makes the strip overflow brings the paging arrows, which narrow it.
+#[test]
+fn the_selected_tab_stays_in_view_when_titles_first_overflow_the_strip() {
+    for (width, fill, numbers) in [
+        (1000., false, false),
+        (1000., false, true),
+        (1000., true, false),
+        (900., false, false),
+        (1000., true, true),
+        (640., true, true),
+    ] {
+        let (mut ws, _host) = tabbed_workspace("single");
+        let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+        let template = view.windows[0].clone();
+        for i in 0..3 {
+            let mut tab = template.clone();
+            tab.window_id = Some(format!("extra-{i}"));
+            view.windows.push(tab);
+        }
+        for (i, tab) in view.windows.iter_mut().enumerate() {
+            tab.label = Some(format!("T{i}"));
+        }
+        view.active_window_id = Some("extra-2".into());
+        ws.settings.interface.tabs_fill_available_space = fill;
+        ws.settings.interface.tab_numbers = numbers;
+        let mut rt = polled_runtime_at(ws, (width, 480.));
+        rt.check_live_only(false);
+        frames(&mut rt, 60);
+        let note = format!("{width} fill {fill} numbers {numbers}");
+        assert!(in_view(&rt, "tab:extra-2"), "{note}");
+        // At 900 pt the arrows come and go until Rune stops answering (#374): it must stop.
+        let commits = rt.stats.commits;
+        frames(&mut rt, 60);
+        assert_eq!(rt.stats.commits, commits, "{note}: the strip comes to rest");
+        let arrows = has(&rt, "previous-tabs");
+        for index in 0..3 {
+            rename(&mut rt, index, &format!("Building example project {index}"));
+            assert!(in_view(&rt, "tab:extra-2"), "{note} after title {index}");
+        }
+        // Filling tabs share the width instead, until their floors no longer fit.
+        if !fill {
+            assert!(has(&rt, "previous-tabs"), "{note}");
+            assert!(!arrows, "{note}: the strip overflows only now");
+        }
+    }
+}
+
+#[test]
+fn a_selected_tab_wider_than_a_narrow_strip_comes_to_rest() {
+    let (mut ws, _host) = tabbed_workspace("single");
+    numbered(&mut ws, "extra-7");
+    download(&mut ws);
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    rt.check_live_only(false);
+    frames(&mut rt, 60);
+    rename(
+        &mut rt,
+        9,
+        "The selected tab's own title, far longer than a tab is wide",
+    );
+    assert!(rect(&rt, "tab:extra-7")[2] > rect(&rt, "tabs")[2]);
+    assert!(in_view(&rt, "tab:extra-7"));
+    let (offset, commits) = (rt.state.tab_strip.pos.get(), rt.stats.commits);
+    frames(&mut rt, 120);
+    assert_eq!(rt.state.tab_strip.pos.get(), offset);
+    assert_eq!(rt.stats.commits, commits, "a strip at rest draws nothing");
+}
+
+fn status(
+    rt: &mut Runtime<Workspace>,
+    block: &str,
+    state: rex_rune::connection::activity::ProgramState,
+    kind: Option<rex_rune::connection::activity::BlockedKind>,
+) {
+    use rex_rune::connection::activity::StatusRecord;
+    let record = StatusRecord {
+        state,
+        kind,
+        live: true,
+        ..Default::default()
+    };
+    rt.update(|s, _| {
+        s.hosts[0]
+            .model
+            .activity
+            .insert(block.into(), [(String::new(), record)].into());
+    });
+    frames(rt, 60);
+}
+
+/// A title that shrinks lets the strip's scroll end move in under the selected tab, which
+/// stays where it is on screen. Where it now is in the strip must still be known when the
+/// title grows again.
+#[test]
+fn the_selected_tab_follows_a_title_that_grows_shrinks_and_grows_again() {
+    let (mut ws, _host) = tabbed_workspace("single");
+    numbered(&mut ws, "extra-7");
+    let mut rt = polled_runtime_at(ws, (1024., 480.));
+    frames(&mut rt, 60);
+    let key = "tab:extra-7";
+    assert!(in_view(&rt, key));
+    for (step, title) in [
+        "Building example project 0",
+        "T1",
+        "Building example project 0",
+        "T1",
+        "A far longer title than the one before it",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rename(&mut rt, 1, title);
+        assert!(in_view(&rt, key), "step {step}, after {title:?}");
+    }
+}
+
+/// A program's status is one change that both widens its tab (a longer word) and narrows
+/// the strip (the Activity chip's label grows): the selected tab was in view in the strip
+/// as it was, and is brought back into the strip as it now is.
+#[test]
+fn the_selected_tab_follows_a_status_that_widens_a_tab_and_narrows_the_strip() {
+    use rex_rune::connection::activity::{BlockedKind, ProgramState};
+    let (mut ws, _host) = tabbed_workspace("single");
+    numbered(&mut ws, "extra-7");
+    let mut rt = polled_runtime_at(ws, (1024., 480.));
+    frames(&mut rt, 60);
+    let key = "tab:extra-7";
+    status(&mut rt, "block:b", ProgramState::Error, None);
+    assert_eq!(
+        rt.state.activity_chip().map(|s| s.label()).as_deref(),
+        Some("1 error")
+    );
+    assert!(in_view(&rt, key));
+    let (word, strip) = (rect(&rt, "tab-word:split")[2], rect(&rt, "tabs")[2]);
+    status(
+        &mut rt,
+        "block:b",
+        ProgramState::Blocked,
+        Some(BlockedKind::Permission),
+    );
+    assert_eq!(
+        rt.state.activity_chip().map(|s| s.label()).as_deref(),
+        Some("1 needs you")
+    );
+    assert!(rect(&rt, "tab-word:split")[2] > word, "the word grew");
+    assert!(rect(&rt, "tabs")[2] < strip, "the strip narrowed");
+    assert!(in_view(&rt, key));
+}
+
+/// Tab `index` with a pane of its own, so its program's status is its alone.
+fn own_block(ws: &mut Workspace, index: usize, block: &str) {
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    let tab = serde_json::to_string(&view.windows[index]).unwrap();
+    view.windows[index] = serde_json::from_str(&tab.replace("block:a", block)).unwrap();
+}
+
+/// A hand scroll left the selected tab cut off at the strip's edge. A status that then moves
+/// it and widens the strip a little must not read the old place as in view in the new strip.
+#[test]
+fn a_status_moves_nothing_when_a_hand_scroll_left_the_selected_tab_clipped() {
+    use rex_rune::connection::activity::{BlockedKind::Permission, ProgramState::Blocked};
+    let (mut ws, _host) = tabbed_workspace("single");
+    numbered(&mut ws, "extra-7");
+    own_block(&mut ws, 2, "block:x");
+    let mut rt = polled_runtime_at(ws, (1035., 480.));
+    frames(&mut rt, 60);
+    status(&mut rt, "block:b", Blocked, Some(Permission));
+    rt.update(|s, _| {
+        let view = s.hosts[0].model.views.get_mut("s").unwrap();
+        view.active_window_id = Some("extra-4".into());
+    });
+    frames(&mut rt, 60);
+    click(&mut rt, "previous-tabs");
+    frames(&mut rt, 60);
+    let chip = |rt: &Runtime<Workspace>| rt.state.activity_chip().map(|s| s.label());
+    let (tab, strip) = (element(&rt, "tab:extra-4"), rect(&rt, "tabs")[2]);
+    assert_eq!(chip(&rt).as_deref(), Some("1 needs you"));
+    assert!(
+        tab.visible[2] > 0. && tab.visible[2] < tab.rect[2] - 1.,
+        "cut off before"
+    );
+    let offset = rt.state.tab_strip.pos.get()[0];
+    status(&mut rt, "block:x", Blocked, Some(Permission));
+    assert_eq!(chip(&rt).as_deref(), Some("2 need you"));
+    assert!(rect(&rt, "tabs")[2] > strip + 1., "the strip widened");
+    assert!(
+        rect(&rt, "tab:extra-4")[0] > tab.rect[0] + 1.,
+        "the tab moved"
+    );
+    assert_eq!(rt.state.tab_strip.pos.get()[0], offset);
+}
+
+/// The other way round from Error to Blocked: a shorter word moves the selected tab left
+/// while a shorter chip widens the strip, from too narrow for the tab to wide enough.
+#[test]
+fn the_selected_tab_follows_a_status_that_narrows_a_tab_and_widens_the_strip() {
+    use rex_rune::connection::activity::{BlockedKind::Permission, ProgramState};
+    let (mut ws, _host) = tabbed_workspace("single");
+    numbered(&mut ws, "extra-4");
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    view.windows[6].label = Some("The selected tab has a long title of its own here".into());
+    let mut rt = polled_runtime_at(ws, (740., 480.));
+    frames(&mut rt, 60);
+    let key = "tab:extra-4";
+    status(&mut rt, "block:b", ProgramState::Blocked, Some(Permission));
+    let (tab, strip) = (element(&rt, key), rect(&rt, "tabs")[2]);
+    assert!(tab.rect[2] > strip, "wider than the strip");
+    assert!(in_view(&rt, key), "as much of it as fits");
+    status(&mut rt, "block:b", ProgramState::Error, None);
+    assert!(rect(&rt, "tabs")[2] >= tab.rect[2], "it fits now");
+    assert!(in_view(&rt, key));
+}

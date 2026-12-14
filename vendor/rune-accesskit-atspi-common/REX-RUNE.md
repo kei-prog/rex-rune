@@ -1,7 +1,7 @@
 # Vendored rune-accesskit-atspi-common
 
 This is anomalyco/rune's `vendor/accesskit_atspi_common` at
-`b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7`: AccessKit 0.21.1 (MIT OR
+`8de8c1c31b394a2c3b8b6ffd0a31381d52175556`: AccessKit 0.21.1 (MIT OR
 Apache-2.0, with code derived from Chromium under `LICENSE.chromium`) plus
 Rune's `vendor/accesskit_atspi_common.patch`. Upstream
 [#4613](https://github.com/anomalyco/rune/pull/4613) renamed the package to
@@ -17,9 +17,8 @@ Rows a scroll brings into view reach AT-SPI
 AccessKit's `common_filter` leaves out a child of a node that clips its
 children when the child's bounding box lies outside the node's, except for
 the one next to a visible sibling. Rune sends a scroll view's rows in the
-view's content space and moves only the view's own transform and bounds when
-it scrolls, so a scroll changes which rows the filter keeps without changing
-any row. AccessKit re-filters only the nodes an update changed
+view's content space. Moving the viewport can change which rows the filter
+keeps without changing those rows themselves. AccessKit re-filters only the nodes an update changed
 (`node_updated`), so the rows a scroll brought into view were never
 registered on D-Bus and never announced (`CacheEvent::Added`): AT-SPI
 clients listed them as children but could not read them, until something
@@ -77,7 +76,7 @@ client to publish its tree again.
 
 ## Removing the patch
 
-At `b3adba15`, Rune's adapter sources are identical to `541435f0`.
+At `8de8c1c3`, Rune's adapter sources are identical to `1830f3f9`.
 One spelling test from [Rune #6039](https://github.com/anomalyco/rune/pull/6039)
 still needs `collect::<Vec<_>>()` to compile
 against `Node::set_character_positions`'s `impl Into<Vec<f32>>` parameter.

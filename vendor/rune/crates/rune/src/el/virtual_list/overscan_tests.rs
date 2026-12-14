@@ -412,7 +412,7 @@ fn pinned_fill_rearms_when_final_batch_measures_shorter_than_estimate() {
 
     // commit_mounted() re-arms OverscanFill::Deferred so the next frame mounts row 89.
     v.commit_mounted();
-    assert_eq!(v.overscan_fill(), OverscanFill::Deferred);
+    assert_eq!(v.overscan_fill(), OverscanFill::Deferred { pinned: true });
     assert!(v.has_deferred_overscan_fill());
     assert!(v.needs_window(0.0, true));
 
@@ -505,20 +505,52 @@ fn scroll_budget_paces_covered_overscan_refill_and_bursts_when_uncovered() {
 fn unpinned_first_settle_mounts_visible_plus_guard_and_scroll_fills_overscan() {
     let empty = HashSet::default();
     assert!(matches!(
-        SelectBudget::for_window(true, true, false, false, false, true, true, false, true, false, &empty),
+        SelectBudget::for_window(true, true, false, false, false, false, true, true, false, true, false, &empty),
         SelectBudget::UnpinnedFirst(_),
     ));
     assert!(matches!(
-        SelectBudget::for_window(true, true, false, false, true, true, true, false, true, false, &empty),
+        SelectBudget::for_window(true, true, false, false, false, true, true, true, false, true, false, &empty),
         SelectBudget::None,
     ));
     assert!(matches!(
-        SelectBudget::for_window(true, true, false, false, false, true, true, false, false, false, &empty),
+        SelectBudget::for_window(true, true, false, false, false, false, true, true, false, false, false, &empty),
         SelectBudget::None,
     ));
     assert!(matches!(
-        SelectBudget::for_window(true, true, false, false, false, true, true, false, false, true, &empty),
+        SelectBudget::for_window(true, true, false, false, false, false, true, true, false, false, true, &empty),
         SelectBudget::Scroll(_),
+    ));
+    // Fresh unpinned Commit::Instant / Commit::Unprompted (!lands) also uses UnpinnedFirst.
+    assert!(matches!(
+        SelectBudget::for_window(true, true, false, false, false, false, false, true, false, true, false, &empty),
+        SelectBudget::UnpinnedFirst(_),
+    ));
+    // Early Pass::Retry on a fresh unpinned window stays viewport-first instead of falling back
+    // to SelectBudget::None (full 2.0x overscan), while non-fresh retries and late retries widen.
+    assert!(matches!(
+        SelectBudget::for_window(true, false, true, false, false, false, false, true, false, true, false, &empty),
+        SelectBudget::UnpinnedFirst(_),
+    ));
+    assert!(matches!(
+        SelectBudget::for_window(true, false, true, false, false, false, false, true, false, false, false, &empty),
+        SelectBudget::None,
+    ));
+    assert!(matches!(
+        SelectBudget::for_window(true, false, false, false, false, false, false, true, false, true, false, &empty),
+        SelectBudget::None,
+    ));
+    // Fresh pinned windows use PinnedFirst even when !lands (including early fresh retries).
+    assert!(matches!(
+        SelectBudget::for_window(true, true, false, false, true, false, false, true, false, true, false, &empty),
+        SelectBudget::PinnedFirst(_),
+    ));
+    assert!(matches!(
+        SelectBudget::for_window(true, false, true, false, true, false, false, true, false, true, false, &empty),
+        SelectBudget::PinnedFirst(_),
+    ));
+    assert!(matches!(
+        SelectBudget::for_window(true, false, true, false, true, false, true, true, false, true, false, &empty),
+        SelectBudget::PinnedFirst(_),
     ));
 
     // 100 rows * 30 pt = 3000 pt, viewport 300 pt, overscan 0.5 vp with edge 0.0 (proving
@@ -534,7 +566,7 @@ fn unpinned_first_settle_mounts_visible_plus_guard_and_scroll_fills_overscan() {
     v.select_with(offset, false, SelectBudget::UnpinnedFirst(&empty), true);
     v.commit_mounted();
     assert_eq!(v.range, 39..51, "Frame 0 mounts visible + 1 guard row above and below");
-    assert_eq!(v.overscan_fill(), OverscanFill::Deferred);
+    assert_eq!(v.overscan_fill(), OverscanFill::Deferred { pinned: false });
     assert!(v.has_deferred_overscan_fill());
     assert!(!v.viewport_uncovered(offset, false), "100% of visible viewport covered on Frame 0");
     assert!(v.needs_window(offset, false), "deferred overscan wakes virtual_fill even with edge == 0.0");

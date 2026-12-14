@@ -2,16 +2,20 @@
 //! server's Unix socket on that machine to a local one with `ssh -L`, and the client attaches
 //! to the local end like any `unix://` endpoint. Only `sshd` is needed on the other side, so a
 //! machine with Tailscale SSH, or any SSH key already set up, works without configuring Rex
-//! there. Without a `/socket`, the machine is asked where its server listens.
+//! there. Without a `/socket`, the machine is asked where its server listens: first its own
+//! `rex`, as the official client asks ([`STATUS`]), then a shell lookup ([`RESOLVE`]).
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub mod agent;
 pub mod hostkey;
@@ -429,6 +433,62 @@ fn tunnels_directory() -> PathBuf {
 /// `none <user> <os> <uid> <rex|norex>`. Wrapped in `sh -c '…'`, so no single quotes.
 const RESOLVE: &str = r#"p=""; for c in "$(rex server status --autostart=false 2>/dev/null | grep -o "unix:///[^[:space:]]*\.sock" | head -n 1 | sed "s#^unix://##")" "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rex/server.sock" "$HOME/Library/Application Support/rex/server.sock" /run/rex/server.sock /var/run/rex/server.sock; do if [ -n "$c" ] && [ -S "$c" ]; then p="$c"; break; fi; done; if [ -n "$p" ]; then printf "sock %s\n" "$p"; else r=norex; if command -v rex >/dev/null 2>&1 || [ -x "$HOME/.local/bin/rex" ]; then r=rex; fi; printf "none %s %s %s %s\n" "$(id -un)" "$(uname -s)" "$(id -u)" "$r"; fi"#;
 
+/// What the official Rex client asks a host first: its own `rex`'s status, as JSON. It runs
+/// without `sh -c`, so a host whose login shell is not POSIX, or one that runs only Rex's own
+/// commands (a Rex gateway), still answers; and it never starts a server.
+const STATUS: &str = "rex server status --json --autostart=false";
+
+/// The Unix socket a `rex server status --json` answer names: the primary Unix listener's
+/// first address, else a `unix://` endpoint. `None` for anything else, including a path that
+/// `ssh -L` could not take.
+fn socket_from_status(stdout: &str) -> Option<String> {
+    let json = &stdout[stdout.find('{')?..];
+    let status: serde_json::Value = serde_json::from_str(json.trim_end()).ok()?;
+    let listener = status
+        .get("listeners")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|listeners| {
+            listeners.iter().find(|l| {
+                l.get("primary").and_then(serde_json::Value::as_bool) == Some(true)
+                    && l.get("transport").and_then(serde_json::Value::as_str) == Some("unix")
+            })
+        })
+        .and_then(|l| l.get("addresses")?.as_array()?.first()?.as_str())
+        .map(str::to_owned);
+    let path = listener.or_else(|| {
+        status
+            .get("endpoint")?
+            .as_str()?
+            .strip_prefix("unix://")
+            .map(str::to_owned)
+    })?;
+    let usable = path.starts_with('/')
+        && path.len() > 1
+        && !path.contains(|c: char| c == ':' || c.is_whitespace() || c.is_control());
+    usable.then_some(path)
+}
+
+// A login banner can precede the command. Look for the byte we sent, not just any output.
+const ECHO: u8 = 0;
+
+/// How a forward's `ssh` stays up: `Cat` runs `cat` on the host, which ends when this
+/// process's end of its stdin closes, so a client that dies without dropping the tunnel takes
+/// the forward with it; `NoCommand` (`-N`), what the official client uses, is for a host that
+/// runs no commands, such as a Rex gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    Cat,
+    NoCommand,
+}
+
+/// Whether `ssh` ended because the host refused the remote command, not the login or the
+/// forward.
+fn command_refused(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|l| l.trim_start().starts_with("exec request failed on channel"))
+}
+
 /// The check for a socket the user named: `sock <path>` when it is one, else `missing <path>`.
 fn check_script(socket: &str) -> String {
     format!(
@@ -441,8 +501,15 @@ pub struct Tunnel {
     child: tokio::process::Child,
     /// Held here because `Child::wait` closes the stdin it still owns, and that would end the
     /// remote `cat` and with it the login the forward lives on.
-    _stdin: Option<tokio::process::ChildStdin>,
+    stdin: Option<tokio::process::ChildStdin>,
+    /// Whether the remote `cat` has echoed the byte written to it: the host ran it, so the
+    /// forward is held. A host that refuses the command still sets the forward up for a
+    /// moment first, so the local socket accepting is not enough.
+    echoed: Arc<AtomicBool>,
     stderr: Arc<Mutex<String>>,
+    /// The task copying `ssh`'s stderr into `stderr`; done once `ssh` has exited and the
+    /// pipe has drained.
+    drained: Option<tokio::task::JoinHandle<()>>,
     local: PathBuf,
     endpoint: String,
     target: Target,
@@ -458,7 +525,7 @@ impl Tunnel {
     }
 
     /// Find the Rex socket on `target`, then forward it to a local socket and wait until the
-    /// local end accepts connections.
+    /// local end accepts connections and the remote command, if any, has answered.
     pub async fn open(target: &Target, agent: Option<&Path>) -> Result<Tunnel> {
         Self::open_with(target, std::ffi::OsStr::new("ssh"), agent, None).await
     }
@@ -475,43 +542,27 @@ impl Tunnel {
             Some(dir) => target.local_socket_in(dir),
             None => target.local_socket(),
         };
-        if let Some(parent) = local.parent() {
-            crate::platform::local::prepare_tunnel_directory(parent).await?;
-        }
-        // Only this process's own earlier forward of the endpoint can be here.
-        let _ = tokio::fs::remove_file(&local).await;
-        // The remote `cat` ends when its input does, so if this process dies without dropping
-        // the tunnel, the closed stdin pipe still ends the forward instead of leaving `ssh`
-        // behind.
-        let mut cmd = tokio::process::Command::new(ssh);
-        apply_agent_tokio(&mut cmd, agent);
-        let child = cmd
-            .args(target.options())
-            .args([
-                "-T",
-                "-o",
-                "ExitOnForwardFailure=yes",
-                "-o",
-                "StreamLocalBindUnlink=yes",
-            ])
-            .arg("-L")
-            .arg(format!("{}:{remote}", local.display()))
-            .arg("--")
-            .arg(target.destination())
-            .arg("cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(ssh_error)?;
-        let mut tunnel = Tunnel::adopt(child, target, local);
+        let mut hold = Hold::Cat;
+        let mut tunnel = Tunnel::spawn(target, ssh, agent, &local, &remote, hold).await?;
         let started = std::time::Instant::now();
         loop {
             if let Some(status) = tunnel.child.try_wait()? {
+                tunnel.settle_stderr().await;
+                // A host that runs no commands refuses `cat`; forward without one, as the
+                // official client does.
+                if hold == Hold::Cat && command_refused(&tunnel.stderr.lock().expect("ssh stderr"))
+                {
+                    hold = Hold::NoCommand;
+                    // Dropping the refused forward removes the local socket and its
+                    // directory, so it goes before the next one is made there.
+                    drop(tunnel);
+                    tunnel = Tunnel::spawn(target, ssh, agent, &local, &remote, hold).await?;
+                    continue;
+                }
                 return Err(tunnel.exit_error(status));
             }
-            if crate::platform::local::connect(&tunnel.local).await.is_ok() {
+            let held = hold == Hold::NoCommand || tunnel.echoed.load(Ordering::Acquire);
+            if held && crate::platform::local::connect(&tunnel.local).await.is_ok() {
                 return Ok(tunnel);
             }
             ensure!(
@@ -523,19 +574,104 @@ impl Tunnel {
         }
     }
 
+    /// Start `ssh -L` from `local` to `remote`, held up as `hold` says.
+    async fn spawn(
+        target: &Target,
+        ssh: &std::ffi::OsStr,
+        agent: Option<&Path>,
+        local: &Path,
+        remote: &str,
+        hold: Hold,
+    ) -> Result<Tunnel> {
+        if let Some(parent) = local.parent() {
+            crate::platform::local::prepare_tunnel_directory(parent).await?;
+        }
+        // Only this process's own earlier forward of the endpoint can be here.
+        let _ = tokio::fs::remove_file(local).await;
+        let mut cmd = tokio::process::Command::new(ssh);
+        apply_agent_tokio(&mut cmd, agent);
+        cmd.args(target.options());
+        if hold == Hold::NoCommand {
+            cmd.arg("-N");
+        }
+        cmd.args([
+            "-T",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "StreamLocalBindUnlink=yes",
+        ])
+        .arg("-L")
+        .arg(format!("{}:{remote}", local.display()))
+        .arg("--")
+        .arg(target.destination());
+        // The remote `cat` ends when its input does, so if this process dies without dropping
+        // the tunnel, the closed stdin pipe still ends the forward instead of leaving `ssh`
+        // behind. Without a command (`-N`) that guard is gone, and only dropping the tunnel
+        // ends the forward.
+        if hold == Hold::Cat {
+            cmd.arg("cat");
+        }
+        let child = cmd
+            .stdin(Stdio::piped())
+            .stdout(if hold == Hold::Cat {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(ssh_error)?;
+        let mut tunnel = Tunnel::adopt(child, target, local.to_path_buf());
+        // `cat` echoes this back once it runs; that is the sign the forward is held.
+        if hold == Hold::Cat
+            && let Some(stdin) = tunnel.stdin.as_mut()
+        {
+            let _ = stdin.write_all(&[ECHO]).await;
+        }
+        Ok(tunnel)
+    }
+
     fn adopt(mut child: tokio::process::Child, target: &Target, local: PathBuf) -> Tunnel {
         let stderr = Arc::new(Mutex::new(String::new()));
-        if let Some(pipe) = child.stderr.take() {
+        let drained = child.stderr.take().map(|pipe| {
             let sink = stderr.clone();
-            tokio::spawn(drain(pipe, sink));
+            tokio::spawn(drain(pipe, sink))
+        });
+        let echoed = Arc::new(AtomicBool::new(false));
+        if let Some(mut pipe) = child.stdout.take() {
+            let echoed = echoed.clone();
+            // Note the first echo, then keep reading so `cat` never blocks on a full pipe.
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 64];
+                while let Ok(n) = pipe.read(&mut buffer).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buffer[..n].contains(&ECHO) {
+                        echoed.store(true, Ordering::Release);
+                    }
+                }
+            });
         }
         Tunnel {
-            _stdin: child.stdin.take(),
+            stdin: child.stdin.take(),
+            echoed,
             child,
             stderr,
+            drained,
             endpoint: format!("unix://{}", local.display()),
             local,
             target: target.clone(),
+        }
+    }
+
+    /// Wait (briefly) until everything `ssh` wrote to stderr has been read, once it has
+    /// exited.
+    async fn settle_stderr(&mut self) {
+        if let Some(drained) = self.drained.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), drained).await;
         }
     }
 
@@ -660,7 +796,10 @@ async fn resolve_with(
     ssh: &std::ffi::OsStr,
     agent: Option<&Path>,
 ) -> Result<String> {
-    let (stdout, stderr) = lookup(target, ssh, agent).await?;
+    let (stdout, stderr) = match lookup(target, ssh, agent).await? {
+        Lookup::Socket(path) => return Ok(path),
+        Lookup::Shell(stdout, stderr) => (stdout, stderr),
+    };
     enum Answer {
         Sock(String),
         None(String),
@@ -693,50 +832,92 @@ async fn resolve_with(
     }
 }
 
-async fn lookup(
+/// Ask the host's own `rex` where its server listens ([`STATUS`]). `None` when it could not
+/// say: no `rex` there, no server running, or an answer without a usable Unix socket. An
+/// error only when `ssh` itself failed (it exits 255), which the shell lookup would repeat.
+async fn status(
     target: &Target,
     ssh: &std::ffi::OsStr,
     agent: Option<&Path>,
-) -> Result<(String, String)> {
-    crate::platform::local::require_ssh()?;
+) -> Result<Option<String>> {
+    let output = run(target, ssh, agent, STATUS).await?;
+    if output.status.code() == Some(255) {
+        return Err(failure(target, &output));
+    }
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(socket_from_status(&String::from_utf8_lossy(&output.stdout)))
+}
+
+enum Lookup {
+    Socket(String),
+    Shell(String, String),
+}
+
+/// First contact and the strict recheck after confirming a host key must work on
+/// the same machines. A successful login need not have a server running yet.
+async fn lookup(target: &Target, ssh: &std::ffi::OsStr, agent: Option<&Path>) -> Result<Lookup> {
+    if target.socket.is_none()
+        && let Some(path) = status(target, ssh, agent).await?
+    {
+        return Ok(Lookup::Socket(path));
+    }
     let script = match &target.socket {
         Some(socket) => check_script(socket),
         None => RESOLVE.to_owned(),
     };
+    let output = run(target, ssh, agent, &format!("sh -c '{script}'")).await?;
+    if !output.status.success() {
+        return Err(failure(target, &output));
+    }
+    Ok(Lookup::Shell(
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+/// Run `command` on the host and collect what it printed, within 30 seconds.
+async fn run(
+    target: &Target,
+    ssh: &std::ffi::OsStr,
+    agent: Option<&Path>,
+    command: &str,
+) -> Result<std::process::Output> {
+    crate::platform::local::require_ssh()?;
     let mut cmd = tokio::process::Command::new(ssh);
     apply_agent_tokio(&mut cmd, agent);
-    let output = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(30),
         cmd.args(target.options())
             .arg("--")
             .arg(target.destination())
-            .arg(format!("sh -c '{script}'"))
+            .arg(command)
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),
     )
     .await
     .with_context(|| format!("ssh {} did not answer", target.destination()))?
-    .map_err(ssh_error)?;
+    .map_err(ssh_error)
+}
+
+/// Why a remote command failed: a host-key or login problem when `ssh` says so, else its last
+/// useful line.
+fn failure(target: &Target, output: &std::process::Output) -> anyhow::Error {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        if let Some(problem) = key_problem(&stderr) {
-            return Err(problem.into());
-        }
-        let message = format!(
-            "ssh {}: {}",
-            target.destination(),
-            last_line(&stderr).unwrap_or_else(|| format!("exited ({})", output.status))
-        );
-        if auth_problem(&stderr) {
-            return Err(AuthProblem { message }.into());
-        }
-        bail!("{message}");
+    if let Some(problem) = key_problem(&stderr) {
+        return problem.into();
     }
-    Ok((
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr.into_owned(),
-    ))
+    let message = format!(
+        "ssh {}: {}",
+        target.destination(),
+        last_line(&stderr).unwrap_or_else(|| format!("exited ({})", output.status))
+    );
+    if auth_problem(&stderr) {
+        return AuthProblem { message }.into();
+    }
+    anyhow::anyhow!("{message}")
 }
 
 // Tunnel fixtures execute Unix shells and depend on Unix socket paths.
@@ -949,7 +1130,7 @@ mod tests {
             "the forward lasts as long as this process holds it"
         );
         // This process ending closes the pipe, and that ends the forward.
-        tunnel._stdin = None;
+        tunnel.stdin = None;
         let error = tokio::time::timeout(Duration::from_secs(5), tunnel.closed())
             .await
             .expect("the login ends with its stdin");
@@ -1017,6 +1198,233 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn the_status_answer_names_the_primary_unix_socket() {
+        // A Rex server's own answer (1.0.2), trimmed.
+        let server = r#"{
+  "endpoint": "unix:///run/user/1000/rex/server.sock",
+  "api_revision": 37,
+  "listeners": [
+    {"endpoint": "login-server:///run/user/1000/rex/login-server.sock",
+     "addresses": ["/run/user/1000/rex/login-server.sock"], "transport": "unix",
+     "admission": "login_server"},
+    {"endpoint": "unix:///run/user/1000/rex/server.sock",
+     "addresses": ["/run/user/1000/rex/server.sock"], "transport": "unix",
+     "admission": "peer_credentials", "primary": true}
+  ]
+}"#;
+        assert_eq!(
+            socket_from_status(server).as_deref(),
+            Some("/run/user/1000/rex/server.sock")
+        );
+        // A Rex gateway's discovery answer, after a login banner.
+        let gateway = "Welcome\n{\"endpoint\":\"unix:///run/rex-gateway/rex.sock\",\"rex_version\":\"1.0.1\",\"api_revision\":31,\"started\":false,\"listeners\":[{\"endpoint\":\"unix:///run/rex-gateway/rex.sock\",\"addresses\":[\"/run/rex-gateway/rex.sock\"],\"transport\":\"unix\",\"primary\":true}]}";
+        assert_eq!(
+            socket_from_status(gateway).as_deref(),
+            Some("/run/rex-gateway/rex.sock")
+        );
+        // An older answer without listeners still names its endpoint.
+        assert_eq!(
+            socket_from_status(r#"{"endpoint":"unix:///run/rex/server.sock"}"#).as_deref(),
+            Some("/run/rex/server.sock")
+        );
+        for unusable in [
+            "",
+            "rex server is not running",
+            "sock /run/rex/server.sock",
+            r#"{"endpoint":"https://box:7000"}"#,
+            r#"{"endpoint":"unix://relative.sock"}"#,
+            r#"{"endpoint":"unix:///run/a:b.sock"}"#,
+            r#"{"endpoint":"unix:///run/a b.sock"}"#,
+            r#"{"listeners":[{"addresses":["/run/x.sock"],"transport":"tcp","primary":true}]}"#,
+        ] {
+            assert_eq!(socket_from_status(unusable), None, "{unusable:?}");
+        }
+        assert!(!STATUS.contains('\''), "it runs without a shell");
+    }
+
+    #[tokio::test]
+    async fn the_hosts_own_rex_is_asked_before_the_shell_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("commands.log");
+        let target = Target::parse("ssh://me@box").unwrap().unwrap();
+
+        // A host whose rex answers: the shell lookup never runs.
+        let answers = dir.path().join("answers-ssh");
+        fake_tool::write(
+            &answers,
+            &format!(
+                r#"#!/bin/sh
+for last in "$@"; do :; done
+printf '%s\n' "$last" >> '{}'
+case "$last" in
+  "rex server status --json --autostart=false") printf '{{"endpoint":"unix:///run/rex-gateway/rex.sock"}}\n' ;;
+  *) echo "exec request failed on channel 0" >&2; exit 255 ;;
+esac
+"#,
+                log.display()
+            ),
+        );
+        let sock = resolve_with(&target, answers.as_os_str(), None)
+            .await
+            .unwrap();
+        assert_eq!(sock, "/run/rex-gateway/rex.sock");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+        // An SSH failure ends discovery immediately, without a second login.
+        std::fs::remove_file(&log).unwrap();
+        let denied = dir.path().join("denied-ssh");
+        fake_tool::write(
+            &denied,
+            &format!(
+                r#"#!/bin/sh
+echo attempt >> '{}'
+echo "me@box: Permission denied (publickey)." >&2
+exit 255
+"#,
+                log.display()
+            ),
+        );
+        let error = resolve_with(&target, denied.as_os_str(), None)
+            .await
+            .unwrap_err();
+        assert!(error.is::<AuthProblem>());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "attempt\n");
+
+        // A host without a running server (rex exits 1): the shell lookup decides.
+        std::fs::remove_file(&log).unwrap();
+        let shell = dir.path().join("shell-ssh");
+        fake_tool::write(
+            &shell,
+            &format!(
+                r#"#!/bin/sh
+for last in "$@"; do :; done
+printf '%s\n' "$last" >> '{}'
+case "$last" in
+  "rex server status --json --autostart=false") echo "Error: rex server is not running" >&2; exit 1 ;;
+  *) printf 'sock /run/rex/server.sock\n' ;;
+esac
+"#,
+                log.display()
+            ),
+        );
+        let sock = resolve_with(&target, shell.as_os_str(), None)
+            .await
+            .unwrap();
+        assert_eq!(sock, "/run/rex/server.sock");
+        let commands = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(commands.lines().count(), 2, "{commands}");
+        assert!(commands.lines().nth(1).unwrap().starts_with("sh -c '"));
+
+        // A named socket is only checked, never looked up through rex.
+        std::fs::remove_file(&log).unwrap();
+        let named = Target::parse("ssh://me@box/run/rex/server.sock")
+            .unwrap()
+            .unwrap();
+        resolve_with(&named, shell.as_os_str(), None).await.unwrap();
+        let commands = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(commands.lines().count(), 1, "{commands}");
+        assert!(commands.starts_with("sh -c '"));
+    }
+
+    #[tokio::test]
+    async fn a_host_that_refuses_cat_is_forwarded_without_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("server.sock");
+        let _listener = tokio::net::UnixListener::bind(&server).unwrap();
+        let log = dir.path().join("forwards.log");
+        let ssh = dir.path().join("gateway-ssh");
+        fake_tool::write(
+            &ssh,
+            &format!(
+                r#"#!/bin/sh
+for last in "$@"; do :; done
+case "$last" in
+  "rex server status --json --autostart=false") printf '{{"endpoint":"unix:///run/rex-gateway/rex.sock"}}\n'; exit 0 ;;
+esac
+forward=""; prev=""; hold=command
+for arg in "$@"; do
+  [ "$prev" = "-L" ] && forward="$arg"
+  [ "$arg" = "-N" ] && hold=none
+  prev="$arg"
+done
+echo "$hold" >> '{log}'
+ln -sf '{server}' "${{forward%%:*}}"
+if [ "$last" = cat ]; then
+  # A login banner and a working local socket are not proof that cat ran.
+  echo "Welcome"
+  sleep 0.3
+  echo "exec request failed on channel 0" >&2
+  exit 255
+fi
+exec cat
+"#,
+                log = log.display(),
+                server = server.display(),
+            ),
+        );
+        let target = Target::parse("ssh://me@gateway").unwrap().unwrap();
+        let tunnels = dir.path().join("tunnels");
+        let tunnel = Tunnel::open_with(&target, ssh.as_os_str(), None, Some(&tunnels))
+            .await
+            .unwrap();
+        assert!(tunnel.endpoint().starts_with("unix://"));
+        assert!(tokio::net::UnixStream::connect(&tunnel.local).await.is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "command\nnone\n",
+            "cat first, then -N"
+        );
+
+        let local = tunnel.local.clone();
+        drop(tunnel);
+        assert!(!local.exists());
+
+        // A host that fails for another reason is not retried without a command.
+        let refused = dir.path().join("refused-ssh");
+        let refused_log = dir.path().join("refused.log");
+        fake_tool::write(
+            &refused,
+            &format!(
+                r#"#!/bin/sh
+for last in "$@"; do :; done
+case "$last" in
+  "rex server status --json --autostart=false") printf '{{"endpoint":"unix:///run/rex/server.sock"}}\n'; exit 0 ;;
+esac
+echo x >> '{}'
+echo "channel 2: open failed: administratively prohibited: open failed" >&2
+echo "Could not request local forwarding." >&2
+exit 255
+"#,
+                refused_log.display()
+            ),
+        );
+        let error = Tunnel::open_with(&target, refused.as_os_str(), None, Some(&tunnels))
+            .await
+            .err()
+            .expect("the forward is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("Could not request local forwarding"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&refused_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn only_a_refused_command_counts_as_refused() {
+        assert!(command_refused("exec request failed on channel 0\n"));
+        assert!(!command_refused("Could not request local forwarding.\n"));
+        assert!(!command_refused("me@box: Permission denied (publickey).\n"));
     }
 
     #[test]

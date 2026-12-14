@@ -478,7 +478,7 @@ impl RuntimeCore {
         let (glides, curve_cfg, scale, now, track_hand) = (
             notch && self.wheel_glides(),
             self.scroll.wheel_curve(),
-            f64::from(self.env.scale * self.zoom()),
+            f64::from(self.env.scale),
             self.now_clock(),
             self.tracks_hand_scroll_hover(),
         );
@@ -566,6 +566,8 @@ impl RuntimeCore {
                 rune_motion::Vec2::new(delta as f32, 0.0),
                 moved,
             );
+        } else if moved && self.paint.has_presenter() {
+            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 
@@ -581,6 +583,11 @@ impl RuntimeCore {
         let Some(id) = self.scroll_at_axis(x, y, true) else {
             return;
         };
+        self.interrupt_scroll_coast(Some((id, true)));
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.coast_elastic[0] = false;
+            st.fling_snap[0] = false;
+        }
         if let Some(v) = self
             .scroll
             .scrolls
@@ -591,6 +598,20 @@ impl RuntimeCore {
                 && let Some(st) = self.scroll.scrolls.get_mut(&id)
             {
                 st.x.motion = XMotion::Momentum(v);
+            }
+            if vx != 0.0
+                && let Some(bridge) = self.paint.present.as_deref_mut()
+                && bridge
+                    .pose_state()
+                    .armed_or_pending()
+                    .is_some_and(|armed| armed.root_node != id)
+            {
+                bridge.clear_lazy_pose_arm();
+                let _ = bridge.invalidate_pose(
+                    crate::present::PoseRejectReason::ScrollChainHandoff,
+                    None,
+                    rune_motion::Vec2::ZERO,
+                );
             }
             if vx != 0.0 && self.tracks_hand_scroll_hover() {
                 let now = self.now_clock();

@@ -19,6 +19,7 @@ pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
 pub(crate) mod raf_wake;
 pub(crate) mod startup;
+pub(crate) mod touch_selection;
 pub(crate) mod viewport_keyboard;
 pub(crate) mod wasm_worker;
 
@@ -26,7 +27,9 @@ pub(crate) mod wasm_worker;
 pub(crate) use startup::{
     CONFIGURE_MAX_FAILURES, CONFIGURE_RETRY_BASE, GPU_START_QUIET, GPU_START_QUIET_LIMIT,
     GpuStartPhase, GpuStartup, GpuStartupEffect, GpuStartupEvent, SurfaceHealth,
-    SurfaceHealthEffect, SurfaceHealthEvent, needs_ready_yield,
+    SurfaceHealthEffect, SurfaceHealthEvent, WebResizeSurfaceAction, gpu_reveal_needs_redraw,
+    initial_web_suspended, needs_ready_yield, plan_web_surface_resize,
+    should_unconfigure_web_surface, web_surface_covered,
 };
 
 /// The canvas's size in device pixels. `css` is the canvas's CSS box and `reported` what winit
@@ -594,12 +597,22 @@ pub(crate) fn drain_runtime_updates<S: 'static>(
     rt: &mut crate::Runtime<S>,
     shared: &crate::app::Shared<S>,
 ) -> bool {
+    drain_runtime_updates_checked(rt, shared).0
+}
+
+/// Drains queued `AppHandle::update` / `update_if` closures and returns `(had_updates, any_changed)`
+/// so quiet no-op `update_if` batches never discard real `update_if` stale results.
+pub(crate) fn drain_runtime_updates_checked<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+) -> (bool, bool) {
     let updates = shared.take_updates();
     let had_updates = !updates.is_empty();
+    let mut any_changed = false;
     for update in updates {
-        rt.update_if(update);
+        any_changed |= rt.update_if(update);
     }
-    had_updates
+    (had_updates, any_changed)
 }
 
 /// Drains pre-start shortcut jobs and queued `AppHandle::update` / `update_if` closures on
@@ -771,6 +784,9 @@ pub(crate) fn step_resize_redraw(state: &mut ResizeRedraw, event: ResizeRedrawEv
 #[cfg(test)]
 #[path = "web_math_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "web_math_dpr_tests.rs"]
+mod dpr_tests;
 
 #[cfg(test)]
 #[path = "web_startup_tests.rs"]

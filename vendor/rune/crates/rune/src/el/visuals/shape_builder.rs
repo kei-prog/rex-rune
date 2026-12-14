@@ -12,7 +12,7 @@ use crate::shape::{Op, Shape};
 pub(crate) fn shape_has_unshiftable_ops(shape: &Shape) -> bool {
     shape.ops.iter().any(|op| match op {
         Op::Hidden => false,
-        Op::Rect { .. } => shape.view_box.is_none(),
+        Op::Rect { .. } | Op::RectCorners(..) => shape.view_box.is_none(),
         Op::RectGradient { gradient, .. } => {
             shape.view_box.is_none()
                 || !match gradient.kind() {
@@ -26,15 +26,15 @@ pub(crate) fn shape_has_unshiftable_ops(shape: &Shape) -> bool {
             *cap == crate::LineCap::Square || (color.a < 0.9995 && count > 1)
         }
         Op::Segment { cap, .. } => *cap == crate::LineCap::Square,
-        Op::StrokeStyled { points, closed, style, color, .. } => {
-            let single_open = !*closed && points.len() == 2;
-            let round_solid = style.cap() == crate::LineCap::Round
-                && style.join() == crate::shape::LineJoin::Round;
-            style.is_dashed()
-                || style.cap() == crate::LineCap::Square
-                || !(single_open || (color.a >= 0.9995 && round_solid))
+        Op::StrokeStyled(styled) => {
+            let single_open = !styled.closed && styled.points.len() == 2;
+            let round_solid = styled.style.cap() == crate::LineCap::Round
+                && styled.style.join() == crate::shape::LineJoin::Round;
+            styled.style.is_dashed()
+                || styled.style.cap() == crate::LineCap::Square
+                || !(single_open || (styled.color.a >= 0.9995 && round_solid))
         }
-        Op::Fill { .. } | Op::FillCompound { .. } | Op::FillArea { .. } | Op::Tris { .. } => false,
+        Op::Fill { .. } | Op::FillCompound { .. } | Op::FillArea { .. } | Op::Tris(..) => false,
         Op::FillDiagram { .. }
         | Op::FillGradient { .. }
         | Op::FillCompoundGradient { .. }
@@ -51,8 +51,11 @@ pub(crate) fn shape_has_unquantized_op(shape: &Shape) -> bool {
             *cap == LineCap::Square || *closed || points.len() > 2
         }
         Op::Segment { cap, .. } => *cap == LineCap::Square,
-        Op::StrokeStyled { points, closed, style, .. } => {
-            style.is_dashed() || style.cap() == LineCap::Square || *closed || points.len() != 2
+        Op::StrokeStyled(styled) => {
+            styled.style.is_dashed()
+                || styled.style.cap() == LineCap::Square
+                || styled.closed
+                || styled.points.len() != 2
         }
         Op::FillGradient { .. }
         | Op::FillCompoundGradient { .. }
@@ -93,6 +96,7 @@ enum ShapeSource {
 }
 
 pub(crate) struct ShapeBuilder {
+    pub(crate) link: Option<Box<dyn ShapeLink>>,
     source: ShapeSource,
     /// Last revision observed by a main-window paint pass (`Live` for passive, `Live` or `Hold`
     /// for active).
@@ -112,10 +116,57 @@ impl std::fmt::Debug for ShapeBuilder {
     }
 }
 
+/// Erase the anchor count at the runtime boundary; keep the frames inline and typed
+/// inside each link. Sampling a frame does not allocate.
+pub(crate) trait ShapeLink {
+    fn update(&self, frame: &mut dyn FnMut(&str) -> Option<[f32; 4]>);
+    fn retained_bytes(&self) -> usize;
+}
+
+struct Anchors<const N: usize> {
+    keys: [String; N],
+    frames: Rc<Cell<Option<[[f32; 4]; N]>>>,
+    rev: Rc<Cell<u64>>,
+}
+
+impl<const N: usize> ShapeLink for Anchors<N> {
+    fn update(&self, frame: &mut dyn FnMut(&str) -> Option<[f32; 4]>) {
+        let mut sample = || {
+            let mut rects = [[0.0; 4]; N];
+            for (rect, key) in rects.iter_mut().zip(&self.keys) {
+                *rect = frame(key)?;
+            }
+            Some(rects)
+        };
+        let frames = sample();
+        if self.frames.replace(frames) != frames {
+            self.rev.set(self.rev.get().wrapping_add(1));
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.keys.iter().map(String::capacity).sum::<usize>()
+            + 2 * std::mem::size_of::<usize>() + std::mem::size_of_val(self.frames.as_ref())
+    }
+}
+
 impl ShapeBuilder {
+    pub(crate) fn between<const N: usize>(
+        keys: [String; N],
+        build: impl Fn(Option<[[f32; 4]; N]>, Shape) -> Shape + 'static,
+    ) -> Self {
+        let rev = Rc::new(Cell::new(0));
+        let frames = Rc::new(Cell::new(None));
+        let sample = frames.clone();
+        let mut out = Self::new_rev(rev.clone(), move |_, _, shape| build(sample.get(), shape));
+        out.link = Some(Box::new(Anchors { keys, frames, rev }));
+        out
+    }
+
     fn from_source(source: ShapeSource) -> Self {
         Self {
             source,
+            link: None,
             last_painted_rev: Cell::new(None),
             frame_rev: Cell::new(None),
             resolved_rev: Cell::new(None),
@@ -137,6 +188,36 @@ impl ShapeBuilder {
 
     pub(crate) fn new_live_shape(shape: crate::LiveShape) -> Self {
         Self::from_source(ShapeSource::LiveShape(shape))
+    }
+
+    /// Approximate heap bytes owned by this [`ShapeBuilder`] (cached resolved [`Shape`] and
+    /// source storage, excluding the enclosing `Rc` header).
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let mut bytes = std::mem::size_of::<Self>();
+        if let Some(link) = &self.link {
+            bytes += link.retained_bytes();
+        }
+        match &self.source {
+            ShapeSource::Static(_) | ShapeSource::LiveRev { .. } => {}
+            ShapeSource::PassiveRev { .. } => {
+                bytes = bytes
+                    .saturating_add(rc_hdr)
+                    .saturating_add(std::mem::size_of::<Cell<u64>>());
+            }
+            ShapeSource::LiveShape(live) => {
+                bytes = bytes.saturating_add(live.retained_bytes());
+            }
+        }
+        if let Ok(guard) = self.cached.try_borrow()
+            && let Some((_, shape)) = guard.as_ref()
+        {
+            bytes = bytes
+                .saturating_add(rc_hdr)
+                .saturating_add(std::mem::size_of::<Shape>())
+                .saturating_add(shape.retained_bytes());
+        }
+        bytes
     }
 
     #[inline]

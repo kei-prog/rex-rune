@@ -96,24 +96,17 @@ pub(crate) struct TextInputState {
     pub(crate) primary: primary_selection::PrimarySelection,
     /// Bounded FIFO paste queue and keystroke ordering barrier (`runtime/input/paste.rs`).
     pub(crate) paste_queue: crate::runtime::input::paste::PasteQueue,
-    /// `Tx::read_clipboard` reads for the shell to start, by id.
-    pub(crate) read_requests: Vec<u64>,
-    /// `Tx::clipboard_formats` requests for the shell to start, by id.
-    pub(crate) format_list_requests: Vec<u64>,
-    /// `Tx::read_clipboard_format` requests for the shell to start, by (id, mime).
-    pub(crate) format_read_requests: Vec<(u64, String)>,
-    /// `Tx::read_primary_selection` requests for the shell to start, by id.
-    pub(crate) primary_read_requests: Vec<u64>,
-    /// `Tx::read_primary_selection_format` requests for the shell to start, by (id, mime).
-    pub(crate) primary_format_read_requests: Vec<(u64, String)>,
-    /// Their callbacks, until the clipboard answers.
-    pub(in crate::runtime) clipboard_reads: Vec<(u64, crate::el::ReadFn)>,
-    /// Pending `Tx::read_primary_selection` callbacks.
-    pub(in crate::runtime) primary_reads: Vec<(u64, crate::el::PrimaryReadFn)>,
-    /// Pending `Tx::clipboard_formats` callbacks.
-    pub(in crate::runtime) clipboard_formats_reads: Vec<(u64, crate::el::FormatsFn)>,
-    /// Pending `Tx::read_clipboard_format` and `Tx::read_primary_selection_format` callbacks.
-    pub(in crate::runtime) clipboard_format_reads: Vec<(u64, crate::el::FormatReadFn)>,
+    /// Outbound general clipboard and primary-selection read requests in FIFO order.
+    pub(crate) clipboard_read_requests: Vec<crate::ClipboardReadRequest>,
+    /// Pending `Tx::read_clipboard` callbacks (`(id, queued, cb)`).
+    pub(in crate::runtime) clipboard_reads: Vec<(u64, bool, crate::el::ReadFn)>,
+    /// Pending `Tx::read_primary_selection` callbacks (`(id, queued, cb)`).
+    pub(in crate::runtime) primary_reads: Vec<(u64, bool, crate::el::PrimaryReadFn)>,
+    /// Pending `Tx::clipboard_formats` callbacks (`(id, queued, cb)`).
+    pub(in crate::runtime) clipboard_formats_reads: Vec<(u64, bool, crate::el::FormatsFn)>,
+    /// Pending `Tx::read_clipboard_format` and `Tx::read_primary_selection_format` callbacks
+    /// (`(id, queued, cb)`).
+    pub(in crate::runtime) clipboard_format_reads: Vec<(u64, bool, crate::el::FormatReadFn)>,
     /// Pending `Tx::copy_image_then` callbacks, until the clipboard worker or browser settles.
     pub(in crate::runtime) copy_image_callbacks: Vec<(u64, crate::el::CopyImageFn)>,
     /// The plain text and pill ranges of this runtime's last copy that held pills, for web
@@ -171,11 +164,7 @@ impl TextInputState {
             #[cfg(any(target_os = "linux", test))]
             primary: Default::default(),
             paste_queue: crate::runtime::input::paste::PasteQueue::default(),
-            read_requests: Vec::new(),
-            format_list_requests: Vec::new(),
-            format_read_requests: Vec::new(),
-            primary_read_requests: Vec::new(),
-            primary_format_read_requests: Vec::new(),
+            clipboard_read_requests: Vec::new(),
             clipboard_reads: Vec::new(),
             primary_reads: Vec::new(),
             clipboard_formats_reads: Vec::new(),
@@ -249,27 +238,59 @@ impl TextInputState {
     }
 
     #[inline]
+    fn mark_read_queued<F>(entries: &mut [(u64, bool, F)], id: u64) -> bool {
+        let Some((_, queued, _)) = entries.iter_mut().find(|(entry_id, _, _)| *entry_id == id) else {
+            return false;
+        };
+        if *queued {
+            return false;
+        }
+        *queued = true;
+        true
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn mark_clipboard_read_queued(&mut self, id: u64) -> bool {
+        Self::mark_read_queued(&mut self.clipboard_reads, id)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn mark_primary_read_queued(&mut self, id: u64) -> bool {
+        Self::mark_read_queued(&mut self.primary_reads, id)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn mark_clipboard_formats_read_queued(&mut self, id: u64) -> bool {
+        Self::mark_read_queued(&mut self.clipboard_formats_reads, id)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn mark_clipboard_format_read_queued(&mut self, id: u64) -> bool {
+        Self::mark_read_queued(&mut self.clipboard_format_reads, id)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn take_clipboard_read(&mut self, id: u64) -> Option<crate::el::ReadFn> {
-        let i = self.clipboard_reads.iter().position(|(read, _)| *read == id)?;
-        Some(self.clipboard_reads.remove(i).1)
+        let i = self.clipboard_reads.iter().position(|(read, _, _)| *read == id)?;
+        Some(self.clipboard_reads.remove(i).2)
     }
 
     #[inline]
     pub(in crate::runtime) fn take_primary_read(&mut self, id: u64) -> Option<crate::el::PrimaryReadFn> {
-        let i = self.primary_reads.iter().position(|(read, _)| *read == id)?;
-        Some(self.primary_reads.remove(i).1)
+        let i = self.primary_reads.iter().position(|(read, _, _)| *read == id)?;
+        Some(self.primary_reads.remove(i).2)
     }
 
     #[inline]
     pub(in crate::runtime) fn take_clipboard_formats_read(&mut self, id: u64) -> Option<crate::el::FormatsFn> {
-        let i = self.clipboard_formats_reads.iter().position(|(read, _)| *read == id)?;
-        Some(self.clipboard_formats_reads.remove(i).1)
+        let i = self.clipboard_formats_reads.iter().position(|(read, _, _)| *read == id)?;
+        Some(self.clipboard_formats_reads.remove(i).2)
     }
 
     #[inline]
     pub(in crate::runtime) fn take_clipboard_format_read(&mut self, id: u64) -> Option<crate::el::FormatReadFn> {
-        let i = self.clipboard_format_reads.iter().position(|(read, _)| *read == id)?;
-        Some(self.clipboard_format_reads.remove(i).1)
+        let i = self.clipboard_format_reads.iter().position(|(read, _, _)| *read == id)?;
+        Some(self.clipboard_format_reads.remove(i).2)
     }
 
     #[inline]
@@ -313,19 +334,27 @@ impl RuntimeCore {
         for r in std::iter::successors(Some(i), |&p| nodes[p].parent().filter(|_| nodes[p].above.is_none())) {
             let Some(c) = nodes[r].parent().filter(|&c| nodes[c].growth.is_some()) else { continue };
             let Some(stack) = self.motion.stacks.get(&nodes[c].id) else { continue };
-            if applied && let Some(&top) = stack.tops.get(&nodes[r].id) {
-                let mut count = 0usize;
-                let before_r: f32 = stack.order.iter()
-                    .take_while(|&&id| id != nodes[r].id)
-                    .filter_map(|id| self.motion.grows.get(id))
-                    .map(|g| { count += 1; g.h })
-                    .sum::<f32>() + stack.gap * count as f32;
-                dy += stack.pad_top + before_r - top;
+            if !nodes[r].in_flow() {
+                continue;
+            }
+            let rid = nodes[r].id;
+            if applied {
+                if let Some(&top) = stack.tops.get(&rid)
+                    && let Some(presented) = stack.presented_row_top(&stack.order, &self.motion.grows, rid)
+                {
+                    dy += (presented - f64::from(top)) as f32;
+                }
             } else if stack.moving {
-                for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c)) {
+                for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c) && nodes[j].in_flow()) {
                     if let Some(g) = self.motion.grows.get(&nodes[j].id) {
-                        dy += g.h - nodes[j].local.h;
+                        dy += (g.h - nodes[j].local.h) + stack.row_margin_delta(&nodes[j].id, g.h);
                     }
+                }
+                if let Some(g) = self.motion.grows.get(&rid)
+                    && !stack.margins.is_empty()
+                    && let Some(m) = stack.margins.get(&rid)
+                {
+                    dy += m.effective(g.h).0 - m.top;
                 }
             }
         }
@@ -533,7 +562,7 @@ impl RuntimeCore {
     pub(crate) fn set_visual_viewport_y(&mut self, band: Option<(f32, f32)>) {
         if self.host.visual_viewport_y != band {
             self.host.visual_viewport_y = band;
-            if self.commit.window_size_read() {
+            if self.commit.window_size_read().both() {
                 self.commit.dirty = true;
             } else if self.tree.has_above {
                 self.commit.relayout = true;
@@ -586,17 +615,20 @@ impl RuntimeCore {
         self.edit.clipboard()
     }
 
+    /// Takes and clears outbound general clipboard and primary-selection read requests in FIFO
+    /// order without copying or reallocating.
+    #[inline]
+    pub(crate) fn take_clipboard_read_requests(&mut self) -> Vec<crate::ClipboardReadRequest> {
+        std::mem::take(&mut self.edit.clipboard_read_requests)
+    }
+
     /// Drains pending clipboard clear/read queues without copying or reallocating.
     #[inline]
     pub(crate) fn take_clipboard_requests(&mut self) -> PendingClipboardRequests {
         PendingClipboardRequests {
             clear_secret: std::mem::take(&mut self.edit.clear_secret_request),
             pastes: self.edit.paste_queue.take_outbound(),
-            reads: std::mem::take(&mut self.edit.read_requests),
-            format_lists: std::mem::take(&mut self.edit.format_list_requests),
-            format_reads: std::mem::take(&mut self.edit.format_read_requests),
-            primary_reads: std::mem::take(&mut self.edit.primary_read_requests),
-            primary_format_reads: std::mem::take(&mut self.edit.primary_format_read_requests),
+            reads: self.take_clipboard_read_requests(),
         }
     }
 
@@ -617,11 +649,7 @@ impl RuntimeCore {
 pub(crate) struct PendingClipboardRequests {
     pub(crate) clear_secret: bool,
     pub(crate) pastes: Vec<crate::runtime::input::paste::PasteRequest>,
-    pub(crate) reads: Vec<u64>,
-    pub(crate) format_lists: Vec<u64>,
-    pub(crate) format_reads: Vec<(u64, String)>,
-    pub(crate) primary_reads: Vec<u64>,
-    pub(crate) primary_format_reads: Vec<(u64, String)>,
+    pub(crate) reads: Vec<crate::ClipboardReadRequest>,
 }
 
 #[cfg(test)]

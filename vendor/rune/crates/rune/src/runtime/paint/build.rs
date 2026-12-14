@@ -345,6 +345,8 @@ impl RuntimeCore {
             }
             let base_edges = raw_edges;
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
+            let cohort_ok = !self.paint.is_snapshot() && !self.host.renderer_kind.is_cpu();
+            layers::record_presence_blur_cohort_node(&mut self.paint.presence_blur_cohort, &self.tree.nodes, &self.scene, self.commit.memo.present_len, cohort_ok, i, raw_edges, pinh.scale, pcold.anchor, pcold.anchor_to, clip, vp, s, p.blur);
             // A product of 1 (0.5 inside 2.0) can still move the box.
             let mut rect_pt = if let Some(dest) = flight_dest {
                 pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, Some(self.pointer.flight_rests_mut()))
@@ -536,6 +538,15 @@ impl RuntimeCore {
                 };
                 self.paint.pixel_snap.snapped(n.id, motion, (r_paint_exact, raw), snap_ctx, (snap_layer, sc), pcold.snap_parent.filter(|_| !marquee_snap))
             };
+            if snaps && unscaled && !snap_disabled && snap_layer == 0 && !is_flight && n.above.is_none()
+                && size_frac[1].is_none() && !press_gliding && frac_rest_edges.is_none()
+                && let Some(b) = scroll_pose::growth_row_snapped_bottom(
+                    &self.scene, n.id, masked_pose.map(|mp| mp.exact), rest, presented_y, r_paint_exact[3],
+                    row_h, if self.is_exiting(n.id) { 0.0 } else { n.local.h }, off_d_rest[1], &pinh, &pcold, rigid[1], s,
+                )
+            {
+                r[3] = b;
+            }
             let hairline_alpha = if n.vis.cold.get().is_some_and(|c| c.hairline) {
                 let (hr, a) = pixel_snap::hairline(r, r_paint_exact);
                 r = hr;
@@ -654,34 +665,16 @@ impl RuntimeCore {
                 if self.retained_capture_is_node(i) && clip == NO_CLIP { mixed_mask_fade = None; }
             }
             let layers::LayerScope {
-                o,
-                skip_paint,
-                in_cache,
-                open_cache,
-                blur_hole,
-                effect_emitted,
-                glyphs_clear,
-                hit_clip,
-                hit_fade,
-                hit_origin,
-                primitive_start,
-                surface_start,
-                layer_round,
+                o, skip_paint, in_cache, open_cache, blur_hole, effect_emitted, glyphs_clear,
+                hit_clip, hit_fade, hit_origin, primitive_start, surface_start, layer_round,
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
                 m, base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
-                additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn, turned_layer_idx,
-                node_turn: node_turn.as_ref(),
-                next, scale_motion, vp, paint_state_hash, glyph_count,
-                clip: &mut clip,
-                fade: &mut fade,
-                fade_origin: &mut fade_origin,
-                rounded: &mut rounded,
-                isolate: &mut isolate,
-                mixed_mask_fade: mixed_mask_fade.as_ref(),
-                layers: &mut layers,
-                active_cache: &mut active_cache,
+                additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn, gpu_presence_k, turned_layer_idx,
+                node_turn: node_turn.as_ref(), next, scale_motion, vp, paint_state_hash, glyph_count,
+                clip: &mut clip, fade: &mut fade, fade_origin: &mut fade_origin, rounded: &mut rounded,
+                isolate: &mut isolate, mixed_mask_fade: mixed_mask_fade.as_ref(), layers: &mut layers, active_cache: &mut active_cache,
             });
 
             let first_instance = self.instances.len();
@@ -694,12 +687,12 @@ impl RuntimeCore {
                 .and_then(|_| input_caret(n, self.tree.tables.node_inset(n), r, sc, s, gliding, &mut self.edit.input_scroll));
             if let Some((_, area)) = input_caret {
                 if n.input.as_ref().is_some_and(|input| !input.edit.is_secure()) && !self.is_node_read_only(i) {
-                    self.ime_area = Some(area);
+                    self.ime_area = Some(transform_ime_area(area, node_turn, s));
                     self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
                     self.edit.ime_purpose = crate::ImePurpose::Normal;
                 }
             } else if n.ime_cursor() && self.ime_area.is_none() && self.allowed(i) && !self.subtree_exiting(i) {
-                self.ime_area = Some(app_ime::area(r, s));
+                self.ime_area = Some(transform_ime_px(r, node_turn, s));
                 self.edit.ime_option_as_alt = n.ime_option_as_alt();
                 self.edit.ime_purpose = n.ime_purpose();
             }
@@ -745,7 +738,7 @@ impl RuntimeCore {
                     o: o * hairline_alpha,
                     base_own, hairline_alpha, effective_opacity, base_opacity,
                     draw: p.draw,
-                    m, clip, hit_clip, fade, fade_origin, vp: leaf_vp, pressed, press_to, loop_value, blur_hole,
+                    m, clip, hit_clip, fade, fade_origin, rounded, vp: leaf_vp, pressed, press_to, loop_value, blur_hole,
                     effect_emitted, cover, scale_motion, scale_lands_at_one,
                     snap_rest: snap_rest.as_ref(),
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer: !layers.is_empty(),
@@ -753,11 +746,7 @@ impl RuntimeCore {
                     // An inactive window's field keeps its focus and its IME area but draws no
                     // caret, as a native field and a browser's: keys go to another window.
                     caret: input_caret.map(|(caret, _)| caret).filter(|_| self.caret_window_focused()),
-                    video_clock,
-                    sel_ranges: &sel_ranges,
-                    mark_ranges: &mark_ranges,
-                    video_signature: &mut video_signature,
-                    glyph_count: &mut glyph_count,
+                    video_clock, sel_ranges: &sel_ranges, mark_ranges: &mark_ranges, video_signature: &mut video_signature, glyph_count: &mut glyph_count,
                 })
             } else {
                 (None, None)
@@ -786,4 +775,23 @@ impl RuntimeCore {
         break self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient);
         }
     }
+}
+
+/// Maps a logical-point `[x, y, w, h]` IME area through `node_turn` (device-pixel edges) at `s`.
+pub(in crate::runtime) fn transform_ime_area(area: [f32; 4], node_turn: Option<Turn>, s: f32) -> [f32; 4] {
+    if !(s.is_finite() && s > 0.0) { return [0.0; 4]; }
+    match node_turn {
+        Some(t) => transform_ime_px([area[0] * s, area[1] * s, (area[0] + area[2].max(0.0)) * s, (area[1] + area[3].max(0.0)) * s], Some(t), s),
+        None if area.iter().all(|v| v.is_finite()) => area,
+        None => [0.0; 4],
+    }
+}
+
+/// Maps device-pixel edges `r` through `node_turn` into a finite logical-point `[x, y, w, h]` IME area.
+pub(in crate::runtime) fn transform_ime_px(r: [f32; 4], node_turn: Option<Turn>, s: f32) -> [f32; 4] {
+    if !(s.is_finite() && s > 0.0) { return [0.0; 4]; }
+    let r_px = [r[0], r[1], r[2].max(r[0]), r[3].max(r[1])];
+    let b = node_turn.map_or(r_px, |t| t.bbox(r_px));
+    let out = app_ime::area([b[0], b[1], b[2].max(b[0]), b[3].max(b[1])], s);
+    if out.iter().all(|v| v.is_finite()) { out } else { [0.0; 4] }
 }

@@ -19,6 +19,8 @@ pub(crate) struct SurfaceParams<'a> {
     pub(crate) wide_color_blend: WideColorBlend,
     pub(crate) wide_color_depth: WideColorDepth,
     pub(crate) vsync: bool,
+    /// Explicit swap-chain presentation mode override (`App::present_mode`, `OverlaySpec::present_mode`).
+    pub(crate) present_mode: Option<wgpu::PresentMode>,
     /// `desired_maximum_frame_latency` (`window::frame_latency`).
     pub(crate) frame_latency: u32,
     pub(crate) prewarm_effects: crate::PrewarmEffects,
@@ -42,7 +44,8 @@ pub(crate) fn configure_surface<T>(
 ) -> Result<(wgpu::SurfaceConfiguration, T), SurfaceSetupError> {
     let (mut config, translucent) = surface_config_scoped(
         surface, &gpu.adapter, size, params.srgb_blend, params.frame_callback_paced,
-        params.wide_color, params.wide_color_blend, params.vsync, params.frame_latency, params.top_level,
+        params.wide_color, params.wide_color_blend, params.vsync, params.present_mode,
+        params.frame_latency, params.top_level,
     )
     .ok_or_else(|| SurfaceSetupError::unsupported(unsupported))?;
     let answer = adjust(&mut config, translucent)?;

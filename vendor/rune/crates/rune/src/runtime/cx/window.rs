@@ -1,11 +1,64 @@
 //! Window chrome, backdrop, renderer, titlebar, accent and window-manager state accessors on [`Cx`].
 use super::*;
 
+/// Which axes of [`Cx::window_size`](crate::Cx::window_size) a view build observed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowSizeRead {
+    pub(crate) width: bool,
+    pub(crate) height: bool,
+}
+
+impl WindowSizeRead {
+    pub(crate) const NONE: Self = Self { width: false, height: false };
+    pub(crate) const WIDTH: Self = Self { width: true, height: false };
+    pub(crate) const HEIGHT: Self = Self { width: false, height: true };
+    pub(crate) const BOTH: Self = Self { width: true, height: true };
+
+    #[inline]
+    pub(crate) const fn both(self) -> bool { self.width && self.height }
+
+    #[inline]
+    pub(crate) const fn merge(self, other: Self) -> Self {
+        Self { width: self.width || other.width, height: self.height || other.height }
+    }
+
+    #[inline]
+    pub(crate) fn moved(self, was: (f32, f32), now: (f32, f32)) -> bool {
+        (self.width && was.0 != now.0) || (self.height && was.1 != now.1)
+    }
+}
+
+impl CxCore {
+    #[inline]
+    pub(super) fn note_window_read(&self, read: WindowSizeRead) {
+        self.window_size_read.set(self.window_size_read.get().merge(read));
+    }
+
+    pub(crate) fn window_size(&self) -> (f32, f32) {
+        self.note_window_read(WindowSizeRead::BOTH);
+        crate::memo::read_window_size(self.window_size);
+        self.window_size
+    }
+
+    pub(crate) fn window_width(&self) -> f32 {
+        self.note_window_read(WindowSizeRead::WIDTH);
+        crate::memo::read_window_width(self.window_size.0);
+        self.window_size.0
+    }
+
+    pub(crate) fn window_height(&self) -> f32 {
+        self.note_window_read(WindowSizeRead::HEIGHT);
+        crate::memo::read_window_height(self.window_size.1);
+        self.window_size.1
+    }
+}
+
 impl<S> Cx<S> {
     /// The key of the window this view is building for: the key passed to
     /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
-    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
-    /// (matching [`WindowHandle::key`](crate::WindowHandle::key) and
+    /// [`WindowSpec::new`](crate::WindowSpec::new), [`App::window_key`](crate::App::window_key)
+    /// (defaulting to `"main"` for [`App::run`](crate::App::run), matching
+    /// [`WindowHandle::key`](crate::WindowHandle::key) and
     /// [`FrameEncoded::window`](crate::FrameEncoded::window)), or the `canvas_id` of a shared
     /// [`WebIsland`](crate::WebIsland).
     ///
@@ -55,27 +108,81 @@ impl<S> Cx<S> {
     /// (the headless viewport in headless runs, the stage size in an open playground, or the
     /// browser layout viewport in `App::web_document`, divided by [`Self::zoom`]).
     ///
-    /// Available on the very first pass, so width-dependent layouts (such as collapsing side
-    /// panes when narrow) render correctly on pass 1 without an `El::on_layout` round trip or
-    /// headless `--settle`. Views and `memo` closures that read this rebuild automatically when
-    /// the window resizes, while views and memos that do not keep fast resize relayout and cache
-    /// reuse.
+    /// Available on the very first pass, so responsive layouts render correctly on pass 1 without
+    /// an `El::on_layout` round trip or headless `--settle`. Views and `memo` closures that read
+    /// this rebuild automatically when either axis resizes, while views and memos that do not keep
+    /// fast resize relayout and cache reuse.
+    ///
+    /// When a view only branches on one axis (such as collapsing a side pane below a width
+    /// threshold), prefer [`Self::window_width`] or [`Self::window_height`] instead of
+    /// `cx.window_size().0` / `.1` so resizes along the unread axis stay on fast relayout without
+    /// rerunning the view.
     ///
     /// ```
     /// # use rune::{Cx, El, Env, Runtime, col, el};
     /// fn view(_: &(), cx: &mut Cx<()>) -> El {
-    ///     let (w, _) = cx.window_size();
+    ///     let (w, h) = cx.window_size();
+    ///     col().child(el().key(if w < 600.0 && h < 900.0 { "compact" } else { "full" }).w(100.0).h(20.0))
+    /// }
+    /// let mut rt = Runtime::new((), view, (800.0, 870.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("full")));
+    /// rt.set_viewport((400.0, 870.0), 1.0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("compact")));
+    /// ```
+    #[inline(always)]
+    pub fn window_size(&self) -> (f32, f32) { self.core.window_size() }
+    /// The width component of [`Self::window_size`] in view points.
+    ///
+    /// Prefer this over `cx.window_size().0` whenever the view or `memo` closure only depends on
+    /// width (responsive breakpoints, column counts, collapsing side panes): pure height changes
+    /// (dragging the window's bottom edge, vertical split resizes, mobile browser toolbar motion)
+    /// stay on fast relayout without rerunning the view, while width changes still rebuild
+    /// immediately.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, col, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     let w = cx.window_width();
     ///     col().child(el().key(if w < 600.0 { "narrow" } else { "wide" }).w(100.0).h(20.0))
     /// }
     /// let mut rt = Runtime::new((), view, (800.0, 870.0), Env::default());
     /// rt.frame(0.0);
-    /// assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("wide")));
-    /// rt.set_viewport((400.0, 870.0), 1.0);
+    /// let rebuilds = rt.stats.rebuilds;
+    /// rt.set_viewport((800.0, 640.0), 1.0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert_eq!(rt.stats.rebuilds, rebuilds);
+    /// rt.set_viewport((400.0, 640.0), 1.0);
     /// rt.frame(1.0 / 60.0);
     /// assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("narrow")));
     /// ```
     #[inline(always)]
-    pub fn window_size(&self) -> (f32, f32) { self.core.window_size() }
+    pub fn window_width(&self) -> f32 { self.core.window_width() }
+    /// The height component of [`Self::window_size`] in view points.
+    ///
+    /// Prefer this over `cx.window_size().1` whenever the view or `memo` closure only depends on
+    /// height: pure width changes stay on fast relayout without rerunning the view, while height
+    /// changes still rebuild immediately.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, col, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     let h = cx.window_height();
+    ///     col().child(el().key(if h < 600.0 { "short" } else { "tall" }).w(100.0).h(20.0))
+    /// }
+    /// let mut rt = Runtime::new((), view, (800.0, 870.0), Env::default());
+    /// rt.frame(0.0);
+    /// let rebuilds = rt.stats.rebuilds;
+    /// rt.set_viewport((640.0, 870.0), 1.0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert_eq!(rt.stats.rebuilds, rebuilds);
+    /// rt.set_viewport((640.0, 500.0), 1.0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("short")));
+    /// ```
+    #[inline(always)]
+    pub fn window_height(&self) -> f32 { self.core.window_height() }
     /// The currently visible, unoccluded viewport rectangle `[x, y, width, height]` in view
     /// points (same coordinate space as [`Self::window_size`], divided by [`Self::zoom`]).
     ///
@@ -339,7 +446,13 @@ impl<S> Cx<S> {
     /// - **macOS**: `true` for desktop windows (the process-wide screen-top `NSMenu` bar).
     /// - **Windows**: `true` for standard OS-decorated windows where the Win32 menu bar is
     ///   attached; `false` for custom-titlebar (`App::titlebar`) and borderless windows.
-    /// - **Linux, web, Android, iOS, overlays, and staged playground subviews**: `false`.
+    /// - **Linux (with the `dbus` feature)**: `true` only while a non-empty menu bar is exported
+    ///   over `com.canonical.dbusmenu` to the window's compositor/WM and
+    ///   `com.canonical.AppMenu.Registrar` is owned on the session bus (for example KDE Plasma
+    ///   with a Global Menu panel applet); flips dynamically when the panel applet is added or
+    ///   removed, and stays `false` on desktops without a global menu host (such as GNOME or
+    ///   Sway).
+    /// - **Web, Android, iOS, Linux without `dbus`, overlays, and staged playground subviews**: `false`.
     /// - **Headless runs**: `false` unless set with
     ///   [`Runtime::set_has_native_menubar`](crate::Runtime::set_has_native_menubar).
     ///

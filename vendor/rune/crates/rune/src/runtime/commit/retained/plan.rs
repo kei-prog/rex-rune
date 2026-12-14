@@ -1,7 +1,14 @@
 //! Checking one dirty [`RetainedRegion`](crate::RetainedRegion) for an isolated splice: its
-//! container is still mounted under an unbroken parent chain, holds nothing a splice cannot
-//! carry (focus, IME, scrolling, virtual rows, text, nested regions), and overlaps no other plan.
-use super::eligibility::{node_subtree_spliceable, path_eq_or_under};
+//! host container is still mounted under an unbroken parent chain, holds no host-level
+//! blockers (focus, IME, scrolling, growth, sticky positioning, virtual lists, text,
+//! portals, extra static children, or `on_path`), contains no nested regions or interior
+//! blockers (focus/IME, portals, anchored overlays, matched geometry, or unscrolled virtual
+//! lists relying on an exterior scrollport — interior scroll viewports, sticky headers, growth
+//! stacks, scrolled virtual lists, and `virtual_items` are spliceable), and overlaps no other
+//! plan.
+use super::eligibility::{
+    has_interior_scrollport, node_base_spliceable, node_input_eligible, path_eq_or_under,
+};
 use super::*;
 
 impl Measurement<'_> {
@@ -38,7 +45,12 @@ impl Measurement<'_> {
         {
             return Err(RetainedFallbackReason::ParentMissing);
         }
-        // Verify unbroken parent chain up to root 0.
+        // Verify unbroken parent chain up to root 0 and whether any ancestor blocks input focus.
+        let mut container_input_blocked = container.is_secure()
+            || container.in_secure()
+            || container.inert()
+            || container.focus.disabled
+            || container.hidden();
         let mut cur = old_idx;
         while cur > 0 {
             let Some(p) = self.nodes[cur].parent() else {
@@ -47,6 +59,9 @@ impl Measurement<'_> {
             if p >= cur || self.nodes[p].is_moved_stub() {
                 return Err(RetainedFallbackReason::ParentMissing);
             }
+            let pn = &self.nodes[p];
+            container_input_blocked |=
+                pn.is_secure() || pn.in_secure() || pn.inert() || pn.focus.disabled || pn.hidden();
             cur = p;
         }
         let direct_in_growth = container.in_row() == RowLayout::Free
@@ -55,6 +70,7 @@ impl Measurement<'_> {
             || container.hidden()
             || container.scroll.is_some()
             || container.growth.is_some()
+            || container.sticky.is_some()
             || container.virtual_list()
             || container.virtual_items()
             || container.has_portal_state()
@@ -66,9 +82,16 @@ impl Measurement<'_> {
             return Err(RetainedFallbackReason::UnsupportedSubtree);
         }
         if self
-            .focused
-            .is_some_and(|f| path_eq_or_under(f, &entry.path))
+            .virtual_inputs
+            .keys()
+            .any(|p| path_eq_or_under(p, &entry.path))
         {
+            return Err(RetainedFallbackReason::FocusOrIme);
+        }
+        let focused_in_region = self
+            .focused
+            .filter(|f| path_eq_or_under(f, &entry.path));
+        if focused_in_region == Some(entry.path.as_str()) {
             return Err(RetainedFallbackReason::FocusOrIme);
         }
         let mut subtree_end = old_idx + 1;
@@ -77,11 +100,13 @@ impl Measurement<'_> {
         {
             subtree_end += 1;
         }
-        for n in &self.nodes[old_idx + 1..subtree_end] {
+        let mut old_focused_input: Option<String> = None;
+        let mut region_has_virtual = false;
+        for (offset, n) in self.nodes[old_idx + 1..subtree_end].iter().enumerate() {
             if self.retained.path_to_id.contains_key(n.path.as_str()) {
                 return Err(RetainedFallbackReason::NestedRetained);
             }
-            if !node_subtree_spliceable(n) {
+            if !node_base_spliceable(n) {
                 let reason = if n.input.is_some() || n.ime_cursor() {
                     RetainedFallbackReason::FocusOrIme
                 } else {
@@ -89,6 +114,52 @@ impl Measurement<'_> {
                 };
                 return Err(reason);
             }
+            let idx = old_idx + 1 + offset;
+            if n.input.is_some() {
+                if container_input_blocked
+                    || !node_input_eligible(n)
+                    || focused_in_region != Some(n.path.as_str())
+                    || old_focused_input.is_some()
+                {
+                    return Err(RetainedFallbackReason::FocusOrIme);
+                }
+                let mut anc = n.parent();
+                while let Some(p) = anc {
+                    if p <= old_idx {
+                        break;
+                    }
+                    let pn = &self.nodes[p];
+                    if pn.is_secure()
+                        || pn.in_secure()
+                        || pn.inert()
+                        || pn.focus.disabled
+                        || pn.hidden()
+                    {
+                        return Err(RetainedFallbackReason::FocusOrIme);
+                    }
+                    anc = pn.parent();
+                }
+                old_focused_input = Some(n.path.to_string());
+            }
+            if n.virtual_items() {
+                region_has_virtual = true;
+            }
+            if n.virtual_list() {
+                region_has_virtual = true;
+                let interior_scroll = has_interior_scrollport(self.nodes, old_idx, idx)
+                    && self.virtuals.get(n.path.as_str()).is_some_and(|v| {
+                        v.scroll_path != entry.path
+                            && path_eq_or_under(&v.scroll_path, &entry.path)
+                    });
+                if !interior_scroll {
+                    return Err(RetainedFallbackReason::UnsupportedSubtree);
+                }
+            }
+        }
+        if (focused_in_region.is_some() && old_focused_input.is_none())
+            || (old_focused_input.is_some() && region_has_virtual)
+        {
+            return Err(RetainedFallbackReason::FocusOrIme);
         }
         if plans
             .iter()
@@ -107,6 +178,9 @@ impl Measurement<'_> {
             provided: entry.provided.clone(),
             builder: entry.builder.clone(),
             child: None,
+            region_reads: crate::memo::RetainedRegionReads::NONE,
+            expected_focused_input: old_focused_input,
+            windowed_virtuals: Vec::new(),
             #[cfg(debug_assertions)]
             snapshot: Vec::new(),
         })

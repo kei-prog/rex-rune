@@ -82,6 +82,11 @@ impl InstallLayout {
         })
     }
 
+    // Resolve a symlinked HOME/bin directory, but retain the final component.
+    fn resolved_binary(&self) -> Result<PathBuf> {
+        Ok(fs::canonicalize(self.binary.parent().unwrap())?.join("rex-rune"))
+    }
+
     fn receipt(&self) -> PathBuf {
         self.data.join("rex-rune/install.json")
     }
@@ -152,11 +157,8 @@ impl InstallLayout {
     }
 
     fn validate_receipt(&self, current: &str) -> Result<()> {
-        ensure!(
-            verify_install_receipt(&self.receipt(), &self.binary),
-            "install receipt does not verify against this binary; repair with install.sh before updating"
-        );
-        let receipt: InstallReceipt = serde_json::from_slice(&fs::read(self.receipt())?)?;
+        let receipt = verified_install_receipt(&self.receipt(), &self.binary)
+            .context("install receipt does not verify against this binary; repair with install.sh before updating")?;
         ensure!(
             receipt.version == current,
             "installed version differs from this running app; restart before updating"
@@ -359,28 +361,97 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
+/// Check the live installation independently of the cached release manifest. A Linux
+/// process can keep running the unlinked inode after install.sh replaces its binary.
+pub fn status(running: &str) -> InstallStatus {
+    let exe = std::env::current_exe().ok();
+    if let Some(channel) = InstallChannel::system_channel(exe.as_deref()) {
+        return InstallStatus::Channel(channel);
+    }
+    let Ok(layout) = InstallLayout::current() else {
+        return InstallStatus::Channel(InstallChannel::Unmanaged);
+    };
+    status_at(&layout, exe.as_deref(), running)
+}
+
+fn status_at(layout: &InstallLayout, exe: Option<&Path>, running: &str) -> InstallStatus {
+    let unmanaged = InstallStatus::Channel(InstallChannel::Unmanaged);
+    let Some(exe) = exe else { return unmanaged };
+    // An absolute desktop launcher can omit the install shell's XDG_BIN_HOME.
+    // Only restart may follow the running path. Writes still require the configured bin.
+    let binary = exe.with_file_name("rex-rune");
+    let current = exe == binary;
+    if !current && (exe != binary.with_file_name("rex-rune (deleted)") || exe.exists()) {
+        return unmanaged;
+    }
+    let configured = layout.resolved_binary().is_ok_and(|path| path == binary);
+    if !configured && !fs::canonicalize(&layout.local).is_ok_and(|local| binary.starts_with(local))
+    {
+        return unmanaged;
+    }
+    if !fs::symlink_metadata(&binary).is_ok_and(|meta| meta.is_file())
+        || !fs::symlink_metadata(layout.receipt()).is_ok_and(|meta| meta.is_file())
+    {
+        return unmanaged;
+    }
+    let Some(receipt) = verified_install_receipt(&layout.receipt(), &binary) else {
+        return unmanaged;
+    };
+    let (Ok(installed), Ok(running)) = (
+        StableVersion::parse(&receipt.version),
+        StableVersion::parse(running),
+    ) else {
+        return unmanaged;
+    };
+    if installed > running {
+        InstallStatus::Restart(Installed {
+            binary,
+            version: receipt.version,
+        })
+    } else if current && installed == running {
+        InstallStatus::Channel(if configured {
+            InstallChannel::Tarball
+        } else {
+            InstallChannel::ManualTarball
+        })
+    } else {
+        unmanaged
+    }
+}
+
 /// Download and install a freshly re-verified manifest, never trusting cached UI metadata.
 /// The expected version binds the operation to the release shown when the user clicked.
 pub fn install(
     config: &CheckConfig,
     expected: &str,
+    progress: impl FnMut(Progress),
+) -> Result<Installed> {
+    install_checked(status(&config.current_version), config, expected, progress)
+}
+
+fn install_checked(
+    live: InstallStatus,
+    config: &CheckConfig,
+    expected: &str,
     mut progress: impl FnMut(Progress),
-) -> Result<PathBuf> {
+) -> Result<Installed> {
+    match live {
+        InstallStatus::Restart(installed) => return Ok(installed),
+        InstallStatus::Channel(InstallChannel::Tarball) => {}
+        _ => bail!("the running app no longer matches a verified install.sh installation"),
+    }
     let mut layout = InstallLayout::current()?;
-    // Resolve a symlinked HOME/bin directory, but retain the final component so
-    // validate_paths still rejects a symlink in place of the installed file.
-    layout.binary = fs::canonicalize(layout.binary.parent().unwrap())?.join("rex-rune");
-    ensure!(
-        InstallChannel::detect() == InstallChannel::Tarball,
-        "self-update requires a verified install.sh receipt (not a package or source build)"
-    );
+    layout.binary = layout.resolved_binary()?;
     ensure!(
         std::env::current_exe()? == fs::canonicalize(&layout.binary)?,
         "running binary is not the install.sh binary at {}",
         layout.binary.display()
     );
     install_with(config, expected, &layout, &mut progress, download)?;
-    Ok(layout.binary)
+    Ok(Installed {
+        binary: layout.binary,
+        version: expected.into(),
+    })
 }
 
 fn install_with(

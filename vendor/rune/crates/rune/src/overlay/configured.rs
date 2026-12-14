@@ -2,7 +2,7 @@
 
 use crate::{Align, Cx, El, ScreenEdge};
 
-use super::{OverlayCreated, OverlayOptions, OverlaySpec, WaylandSurface};
+use super::{OverlayCreated, OverlayOptions, OverlaySpec, PointerEdgePolicy, WaylandSurface};
 
 macro_rules! overlay_setters {
     (@set $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
@@ -32,10 +32,10 @@ impl<T: 'static> OverlaySpec<T> {
             setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
             wheel_curve: None, wheel_line: None, trackpad_momentum: None, in_window_popup_menus: None, macos_level: None,
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
-            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true,
+            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true, present_mode: None,
             keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
             on_materials: None, animate_reveal: false, suspend_during_file_dialog: false, release_after: None,
-            renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
+            renderer: crate::RendererKind::Gpu, pointer_edge: PointerEdgePolicy::default(), sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
             outside_namespace: None, outside_all_outputs: false, outside_layer: None,
             outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
@@ -59,6 +59,13 @@ impl<T: 'static> OverlaySpec<T> {
         /// Sets display targeting, placement, stacking, capture exclusion, and native input policy,
         /// preserving any other builder settings already configured on this overlay.
         options(options: OverlayOptions) => options;
+        /// Selects how pointer-anchored placements ([`OverlayPlacement::FollowPointer`](crate::OverlayPlacement::FollowPointer)
+        /// and [`OverlayPlacement::AtPointer`](crate::OverlayPlacement::AtPointer)) handle display
+        /// edges (defaults to [`PointerEdgePolicy::Clamp`]).
+        ///
+        /// Update at runtime with [`OverlayHandle::set_pointer_edge`](crate::OverlayHandle::set_pointer_edge).
+        /// Ignored by non-pointer placements (`Edge`, `Rect`, `FullScreen`).
+        pointer_edge(policy: PointerEdgePolicy) => pointer_edge;
         /// Temporarily hides this overlay while any native file dialog in this app is open
         /// (whether opened by the main window, another window, another overlay, or this overlay
         /// itself) and restores it automatically once no file dialog remains open (defaults to
@@ -164,22 +171,7 @@ impl<T: 'static> OverlaySpec<T> {
         /// [`App::wide_color_depth`](crate::App::wide_color_depth). Defaults to
         /// [`WideColorDepth::Float16`](crate::WideColorDepth::Float16).
         wide_color_depth(depth: crate::WideColorDepth) => wide_color_depth;
-        /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
-        /// `true`), like [`App::vsync`](crate::App::vsync). Ignored on iOS, Android, and the web.
-        ///
-        /// When `false` on desktop, selects `PresentMode::AutoNoVsync` (resolving `Immediate`, then
-        /// `Mailbox`, then `Fifo` per surface capabilities; on macOS, disables
-        /// `CAMetalLayer.displaySyncEnabled` while `CVDisplayLink` continues to pace submissions).
-        /// Tearing is allowed with vsync disabled, so vsync stays `true` by default.
-        ///
-        /// ```no_run
-        /// use rune::{OverlayOptions, OverlaySpec, el};
-        ///
-        /// let _overlay = OverlaySpec::new("hud", (480.0, 120.0), |_: &(), _| el())
-        ///     .options(OverlayOptions::default())
-        ///     .vsync(false);
-        /// ```
-        vsync(enabled: bool) => vsync;
+
         /// Controls when this key-taking native overlay drains queued keyboard input
         /// ([`KeyboardDispatch`](crate::KeyboardDispatch)), like
         /// [`App::keyboard_dispatch`](crate::App::keyboard_dispatch).
@@ -550,11 +542,16 @@ impl<T: 'static> OverlaySpec<T> {
         /// `Mailbox` so Vulkan drivers keep the minimum swapchain image count. Ignored on mobile
         /// and the web.
         ///
-        /// With two drawables a frame that runs late waits instead of overlapping the next; at
-        /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
-        /// animating overlay it is the right trade. Applied when the surface is created rather than
-        /// changed live (changing `CAMetalLayer.maximumDrawableCount` while visible forces a
-        /// synchronous reconfigure and can reallocate drawables or drop a frame).
+        /// On macOS (`CAMetalLayer`), `.frame_latency(1)` configures double-buffering
+        /// (`maximumDrawableCount = 2`). Under sustained drawable contention during continuous
+        /// animation or scrolling, Core Animation holds the front drawable across display scanout
+        /// past the next vsync boundary, which can halve presentation rate (for example, 60 Hz on a
+        /// 120 Hz ProMotion display or 30 Hz on 60 Hz). Keep `.frame_latency(2)` (the default, 3
+        /// drawables) for smooth continuous animation or scrolling, and reserve `.frame_latency(1)`
+        /// for static or rarely-animating overlays.
+        /// Applied when the surface is created rather than changed live (changing
+        /// `CAMetalLayer.maximumDrawableCount` while visible forces a synchronous reconfigure and
+        /// can reallocate drawables or drop a frame).
         ///
         /// ```no_run
         /// use rune::{OverlayOptions, OverlaySpec, el};
@@ -635,6 +632,40 @@ impl<T: 'static> OverlaySpec<T> {
     /// compiled pipeline immediately. Ignored on `wasm32`.
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
         self.prewarm_shaders = Some(rune_render::element_shader::dedup_prewarm_specs(specs));
+        self
+    }
+
+    /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
+    /// `true`), like [`App::vsync`](crate::App::vsync). Clears any earlier
+    /// [`Self::present_mode`] override. Ignored on iOS, Android, and the web.
+    ///
+    /// When `false` on desktop, selects `PresentMode::AutoNoVsync` (resolving `Immediate`, then
+    /// `Mailbox`, then `Fifo` per surface capabilities; on macOS, disables
+    /// `CAMetalLayer.displaySyncEnabled` while `CVDisplayLink` continues to pace submissions).
+    /// Tearing is allowed with vsync disabled, so vsync stays `true` by default.
+    ///
+    /// ```no_run
+    /// use rune::{OverlayOptions, OverlaySpec, el};
+    ///
+    /// let _overlay = OverlaySpec::new("hud", (480.0, 120.0), |_: &(), _| el())
+    ///     .options(OverlayOptions::default())
+    ///     .vsync(false);
+    /// ```
+    pub fn vsync(mut self, enabled: bool) -> Self {
+        self.vsync = enabled;
+        self.present_mode = None;
+        self
+    }
+
+    /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`) for this overlay,
+    /// like [`App::present_mode`](crate::App::present_mode) (unset by default). Updates
+    /// [`Self::vsync`] to stay consistent.
+    pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
+        self.present_mode = Some(mode);
+        self.vsync = !matches!(
+            mode,
+            wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+        );
         self
     }
 }

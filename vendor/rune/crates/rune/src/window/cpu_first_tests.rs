@@ -80,11 +80,10 @@ fn desktop_opens_on_cpu_with_pool_ignores_software_pool_under_auto_automatic() {
     use crate::gpu::fallback::Policy;
     use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
 
-    // Opaque second window with a software GPU in gpu_pool stays on CPU under Auto + Automatic,
-    // while Gpu opens on CPU when pool is empty and reuses even a software pool GPU when live.
+    // Opaque second window with a software GPU in gpu_pool stays on CPU under Auto/Gpu + Automatic.
     assert!(CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
     assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
-    assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
     // Pinned adapter reuses pooled software GPU.
     assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(Cpu)));
     assert!(!CpuFirst::Gpu.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(Cpu)));
@@ -400,15 +399,24 @@ fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving
         }
     }
 
-    // 6. Pinned adapter (WGPU_ADAPTER_NAME), CpuFirst::Gpu, and CpuFirst::Off escalate allowing software.
+    // 6. CpuFirst::Gpu + Policy::Automatic probes hardware only for cosmetic modifiers (staying off
+    // software WARP/lavapipe), while Policy::Pinned, CpuFirst::Off, and hard NeedsGpu escalate.
     for reason in cosmetic {
         assert_eq!(
             CpuFirst::Auto.needs_gpu_policy(Policy::Pinned, CpuGpuState::Waiting, false, reason).escalation,
             NeedsGpuEscalation::EscalateAllowSoftware,
         );
         assert_eq!(
-            CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, false, reason).escalation,
+            CpuFirst::Gpu.needs_gpu_policy(Policy::Pinned, CpuGpuState::Waiting, false, reason).escalation,
             NeedsGpuEscalation::EscalateAllowSoftware,
+        );
+        assert_eq!(
+            CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, false, reason).escalation,
+            NeedsGpuEscalation::ProbeHardwareOnly,
+        );
+        assert_eq!(
+            CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, true, reason),
+            NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu },
         );
         assert_eq!(
             CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Failed, true, reason),
@@ -417,6 +425,13 @@ fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving
         assert_eq!(
             CpuFirst::Off.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, false, reason).escalation,
             NeedsGpuEscalation::EscalateAllowSoftware,
+        );
+    }
+    for reason in hard_degradable.into_iter().chain(hard_non_degradable) {
+        assert_eq!(
+            CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, true, reason).escalation,
+            NeedsGpuEscalation::EscalateAllowSoftware,
+            "CpuFirst::Gpu hard blocker {reason:?} must escalate from SoftwareDeferred",
         );
     }
 
@@ -435,12 +450,17 @@ fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving
 
 #[test]
 fn web_start_decision_matrix() {
-    // Document and inline embedded pages always start on the GPU regardless of CpuFirst.
+    // Document pages always start on the GPU regardless of CpuFirst.
     for mode in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Only, CpuFirst::Off] {
         assert_eq!(mode.web_start(true, false), WebStart::GpuFirst, "{mode:?} document");
-        assert_eq!(mode.web_start(false, true), WebStart::GpuFirst, "{mode:?} embedded");
         assert_eq!(mode.web_start(true, true), WebStart::GpuFirst, "{mode:?} document+embedded");
     }
+
+    // Inline embedded canvases and islands honor CpuFirst::Only; Auto/Gpu/Off start on the GPU.
+    assert_eq!(CpuFirst::Auto.web_start(false, true), WebStart::GpuFirst);
+    assert_eq!(CpuFirst::Gpu.web_start(false, true), WebStart::GpuFirst);
+    assert_eq!(CpuFirst::Only.web_start(false, true), WebStart::CpuOnly);
+    assert_eq!(CpuFirst::Off.web_start(false, true), WebStart::GpuFirst);
 
     // Full-window pages follow the resolved CpuFirst mode.
     assert_eq!(CpuFirst::Auto.web_start(false, false), WebStart::CpuFirst);

@@ -147,10 +147,13 @@ impl RuntimeCore {
             if tx.cold().is_some_and(|cold| cold.paste > 0) {
                 self.latch_paste_requests(tx);
             }
+            let ext = queued
+                .mods_snapshot
+                .map_or(self.kbd.key_modifier_state, |s| s.key_modifier_state);
             if self
                 .edit
                 .paste_queue
-                .should_buffer(&queued.action, self.kbd.key_platform)
+                .should_buffer(&queued.action, self.kbd.key_platform, ext)
             {
                 let mut queued = queued;
                 queued.mods_snapshot.get_or_insert(ModifiersSnapshot {
@@ -275,8 +278,7 @@ impl RuntimeCore {
                     }
                     let tracing = self.tracing();
                     self.motion.capture_flights(
-                        &self.tree.nodes,
-                        &self.tree.tables,
+                        &self.tree,
                         &mut self.paint,
                         &mut self.text,
                         self.env.scale,

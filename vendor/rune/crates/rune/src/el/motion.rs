@@ -3,6 +3,14 @@
 use super::*;
 use crate::el::layout::el_cold_setters;
 
+/// How the destination's laid-out children fit inside a moving matched frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlightFit {
+    Cover,
+    CropLeading,
+    CropCentered,
+}
+
 /// Authored motion traits for [`El::motion_intent`], inherited by descendants. Motion checks
 /// (`rune::motion_gate` and `--trace`) read these marks so deliberate overshoots, kicks, shakes
 /// and discrete typing cuts pass without broad allowlist rules.
@@ -291,6 +299,14 @@ impl MotionBlur {
 }
 
 impl El {
+    /// Spring this element's full frame inside a growth row. Wrapped text follows
+    /// the presented width while its enclosing clip changes height.
+    #[doc(hidden)]
+    pub fn reflow_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().reflow_motion = true;
+        self.animate_layout().animated_changes().frame_motion(anim)
+    }
+
     fn set_motion(&mut self, s: Spring, authored_instant: bool) {
         self.cold_mut().motion = Some(s);
         if authored_instant || self.vis.instant_motion {
@@ -529,7 +545,11 @@ impl El {
         /// height, cropped to it, rather than scaled to cover it: for a row whose width changes as
         /// it flies, as a tab moving between a titlebar's strip and a sidebar, whose avatar and title
         /// would otherwise scale up or slide off its leading edge.
-        [vis_cold(flight_crop)] matched_crop() => true;
+        [vis_cold(flight_fit)] matched_crop() => FlightFit::CropLeading;
+        /// Like [`matched_crop`](Self::matched_crop), but centre the children on both axes
+        /// of the moving frame. They keep their final layout and size as the frame grows or
+        /// shrinks around them, so a centred label stays centred throughout the flight.
+        [vis_cold(flight_fit)] matched_crop_centered() => FlightFit::CropCentered;
         /// Keep this [`matched`](Self::matched) element in its destination's paint order and
         /// ancestor compositing layers (clips, rounded clips, opacity, blur and turns) while it
         /// flies, instead of lifting it above the whole window.
@@ -550,6 +570,11 @@ impl El {
         /// # let _ = pill;
         /// ```
         [vis_cold(flight_in_place)] matched_in_place() => true;
+        /// Start the destination's fill at `color` instead of transparent when this keyed element
+        /// is the source of [`Tx::launch`](crate::Tx::launch) or [`Tx::launch_gated`](crate::Tx::launch_gated).
+        /// The flight's spring takes it to the destination's own fill, including its alpha.
+        /// A fully transparent destination stays clear: its children may own the visible surface.
+        [vis_cold(launch_fill)] launch_fill(color: Color) => Some(color);
         /// When an animated commit changes this element's width (a side panel springing open
         /// beside a column of text), it and everything in it take the layout they land at in
         /// that frame, so text wraps once rather than on every frame of the travel, and the whole

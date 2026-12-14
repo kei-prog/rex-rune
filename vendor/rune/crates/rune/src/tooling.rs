@@ -232,7 +232,7 @@ fn app_id_in(slot: &std::sync::OnceLock<String>) -> Option<&str> {
     slot.get().map(String::as_str)
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios", desktop_embed, test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn runtime_for<S: 'static>(spec: &AppSpec<S>, state: S, size: (f32, f32), env: Env, waker: Waker) -> Runtime<S> {
     *runtime_for_configured(spec, Box::new(state), size, env, waker, None)
 }
@@ -564,16 +564,7 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
     if args.headless() {
         #[cfg(any(feature = "tooling", debug_assertions))]
         {
-            let headless = match scope {
-                RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
-                RunScope::Process => {
-                    #[cfg(all(not(test), feature = "media"))]
-                    crate::audio::set_headless_audio(true);
-                    #[cfg(all(test, feature = "media"))]
-                    crate::audio::set_headless_audio_for_thread(Some(true));
-                    None
-                }
-            };
+            let headless = enter_headless_scope(scope);
             crate::render::discard_prewarm();
             let _opened = OpenedGuard::new();
             let script = try_read_script(&args).map_err(StartError::Headless)?;
@@ -581,6 +572,8 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
             crate::window::displays::reset();
             crate::window::displays::remember(&displays);
             headless_window(factory(&displays), &displays, args, options, cpu_first)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            signal_process_headless_ready();
             Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
         }
         #[cfg(not(any(feature = "tooling", debug_assertions)))]
@@ -700,15 +693,15 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
     let size = args.desktop.as_ref().map(|path| -> Result<(f64, f64), String> { match args.size {
         Some((w, h)) => Ok((f64::from(w), f64::from(h))),
         None => {
-            #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+            #[cfg(feature = "png")]
             {
                 let (w, h) = ::image::image_dimensions(path).map_err(|e| path_error(path, &e))?;
                 Ok((f64::from(w) / scale, f64::from(h) / scale))
             }
-            #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+            #[cfg(not(feature = "png"))]
             {
                 let _ = (path, scale);
-                Err("desktop backdrop images require native or the `png` feature".to_owned())
+                Err("desktop backdrop images require rune's `png` feature".to_owned())
             }
         }
     }}).transpose()?;

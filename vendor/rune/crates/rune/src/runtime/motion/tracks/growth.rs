@@ -12,10 +12,11 @@ impl MotionState {
         let mut count = 0usize;
         let rows: f64 = order
             .iter()
-            .filter_map(|id| grows.get(id))
-            .map(|g| {
+            .filter_map(|id| {
+                let g = grows.get(id)?;
                 count += 1;
-                f64::from(g.h)
+                let (mt, mb) = stack.row_margin(id, g.h);
+                Some(f64::from(mt) + f64::from(g.h) + f64::from(mb))
             })
             .sum();
         let gaps = f64::from(stack.gap) * count.saturating_sub(1) as f64;
@@ -44,7 +45,7 @@ impl RuntimeCore {
         let win_scale = f64::from(self.time_scale.max(0.0));
         let mut moving = false;
         let mut placed = false;
-        let (mut restored, mut gave) = (Vec::new(), Vec::new());
+        let (mut restored, mut gave, mut landed_shut) = (Vec::new(), Vec::new(), Vec::new());
         for (cid, stack) in self.motion.stacks.iter_mut() {
             let Some(&ci) = self.tree.node_index.get(cid) else {
                 continue;
@@ -78,6 +79,7 @@ impl RuntimeCore {
                     continue;
                 };
                 let h0 = g.h;
+                let (mt0, mb0) = stack.row_margin(id, h0);
                 let run_row = in_runs.iter().find(|r| r.id == *id).copied();
                 let in_run = run_row.is_some();
                 let started_zero = run_row.map_or(h0 <= 1e-4, |r| r.started_zero);
@@ -183,14 +185,17 @@ impl RuntimeCore {
                 if !now_moving {
                     g.give = None;
                 }
-                if g.was_moving
-                    && !now_moving
-                    && let Some(&ri) = self.tree.node_index.get(id)
-                    && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
-                {
-                    self.frame
-                        .queue
-                        .push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
+                if g.was_moving && !now_moving {
+                    if g.shut() {
+                        landed_shut.push(*id);
+                    }
+                    if let Some(&ri) = self.tree.node_index.get(id)
+                        && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
+                    {
+                        self.frame
+                            .queue
+                            .push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
+                    }
                 }
                 g.was_moving = now_moving;
                 if held_zero {
@@ -199,14 +204,33 @@ impl RuntimeCore {
                 if !is_closing && !g.streaming && g.paced() && g.h + 1.0 < g.target {
                     paced_unrevealed_above = true;
                 }
-                stack.grown += (g.h - h0).max(0.0);
+                if !stack.margins.is_empty()
+                    && let Some(m) = stack.margins.get_mut(id)
+                    && m.scale_ref_h > 1e-4
+                    && !is_closing
+                    && (g.h >= m.scale_ref_h - 1e-4
+                        || (!now_moving
+                            && !hold_behind_paced
+                            && !stack.pending_heights.contains_key(id)
+                            && !(g.streaming && g.h <= 1e-4)))
+                {
+                    m.settle();
+                }
+                let (mt1, mb1) = stack.row_margin(id, g.h);
+                let margin_delta = (mt1 + mb1) - (mt0 + mb0);
+                stack.grown += ((g.h + mt1 + mb1) - (h0 + mt0 + mb0)).max(0.0);
                 st_growing |= stack.row_growing(id, g);
-                st_moving |= now_moving || hold_behind_paced || (g.h - h0).abs() > 1e-5;
+                st_moving |= now_moving
+                    || hold_behind_paced
+                    || (g.h - h0).abs() > 1e-5
+                    || margin_delta.abs() > 1e-5;
                 st_moving |= stack.slides.step(*id, g, spec.spring, steps);
             }
             st_moving |= !stack.pending_heights.is_empty();
+            let closing = &stack.closing;
+            let margins = &mut stack.margins;
             stack.order.retain(|id| {
-                let keep = !stack.closing.contains_key(id)
+                let keep = !closing.contains_key(id)
                     || self
                         .motion
                         .grows
@@ -214,6 +238,9 @@ impl RuntimeCore {
                         .is_some_and(|g| g.h > 0.01 || g.target > 0.0);
                 if !keep {
                     self.motion.grows.remove(id);
+                    if !margins.is_empty() {
+                        margins.remove(id);
+                    }
                 }
                 keep
             });
@@ -241,6 +268,9 @@ impl RuntimeCore {
         }
         for (id, d, finished) in gave {
             self.lower_hold(id, d, finished);
+        }
+        for id in landed_shut {
+            self.finish_shut_hold(id);
         }
         moving
     }

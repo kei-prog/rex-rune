@@ -152,12 +152,12 @@ impl RuntimeCore {
         };
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
-            caret, caret_read: false, window_size_read: false,
+            caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
-            a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view),
+            a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
             layout: &mut self.commit.layout, node_index: &mut self.tree.node_index,
             path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, memo: &mut self.commit.memo,
@@ -175,6 +175,8 @@ impl RuntimeCore {
             released_layouts: &mut self.commit.apply_scratch.released_layouts,
             panic: &mut self.commit.panic,
             frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
+            reflow_widths: full.then_some(&self.motion.reflow_widths),
+            motion: full.then_some(&self.motion),
         });
         if !full {
             (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None);
@@ -230,6 +232,7 @@ impl Measurement<'_> {
             system_languages: self.system_languages.clone(),
             system_hour_cycle: self.system_hour_cycle,
             system_reduced_motion: self.system_reduced_motion,
+            double_click_interval: self.double_click_interval,
             pointer_locked: self.pointer_locked,
             pointer_mode: self.pointer_mode,
             reduced_motion: self.system_reduced_motion,
@@ -238,7 +241,7 @@ impl Measurement<'_> {
             defaults: Default::default(),
             window_size: self.window_size,
             viewport_metrics: self.viewport_metrics,
-            window_size_read: std::cell::Cell::new(false),
+            window_size_read: std::cell::Cell::new(cx::WindowSizeRead::NONE),
             caret: self.caret.clone(),
             caret_read: std::cell::Cell::new(false),
             wm_state: self.wm_state,
@@ -257,9 +260,8 @@ impl Measurement<'_> {
             edr_headroom_read: std::cell::Cell::new(false),
             shader_statuses: self.shader_statuses.clone(),
             shader_status_reads: Default::default(),
-            network_status: self.network_status.clone(),
-            network_status_read: std::cell::Cell::new(false),
-            clock_generation: self.clock_generation.clone(),
+            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false),
+            clock_generation: self.clock_generation.clone(), clock_generation_read: std::cell::Cell::new(false),
             wall_now_ns: self.wall_now_ns.clone(),
             wall_wake: std::cell::Cell::new(None),
             display_features: self.display_features.clone(),
@@ -368,7 +370,7 @@ impl Measurement<'_> {
     }
 
     fn build_root(&mut self, text: &mut TextSystem, cx: cx::CxCore, tx: &Tx, force_all: bool, keep_windows: bool) -> (El, cx::CxCore) {
-        self.lend_built(text, tx, force_all, keep_windows, |this| this.root_view(cx))
+        self.with_view_reads(|this| this.lend_built(text, tx, force_all, keep_windows, |this| this.root_view(cx)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -434,10 +436,11 @@ impl Measurement<'_> {
         emptied: crate::memo::MemoCache,
         fresh_cx: impl Fn(&Self) -> cx::CxCore,
     ) -> (El, cx::CxCore, crate::memo::Guard) {
-        let fallback_emptied = emptied.emptied();
+        self.clear_view_reads(); let fallback_emptied = emptied.emptied();
         let mut cx = fresh_cx(self);
         let mut memo = self.enter_memo(emptied, &cx);
         if self.app.has_panic_fallback() {
+            let _scope = panic_recovery::RecoveryScopeGuard::enter();
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.lend_built(&mut *text, tx, force_all, keep_windows, |this| {
                     let (root, cx) = this.app.panic_fallback(report, cx, this.viewport).expect("has_panic_fallback guarantees Some");
@@ -484,9 +487,8 @@ impl Measurement<'_> {
         bits
     }
 
-    pub(in crate::runtime) fn finish(self, text: &mut TextSystem, tx: &Tx) -> Measured {
-        self.finish_from(text, tx, 0)
-    }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime) fn finish(self, text: &mut TextSystem, tx: &Tx) -> Measured { self.finish_from(text, tx, 0) }
 
     pub(in crate::runtime) fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
         let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height } = loop {
@@ -521,6 +523,7 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
+            clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
@@ -530,6 +533,8 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height,
             retained_rebuilt: 0,
+            retained_region_reads: Vec::new(),
+            virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         }
@@ -579,7 +584,7 @@ impl Measurement<'_> {
                         // The failed build's memo scope, cache and context writes go; the startup
                         // view builds from scratch against the retained state.
                         drop(memo);
-                        self.abandon_build_staging();
+                        self.clear_view_reads(); self.abandon_build_staging();
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
                         let cx = fresh_cx(self);
@@ -618,7 +623,7 @@ impl Measurement<'_> {
             self.titlebar = cx.titlebar;
             // Reads made by memos this build reused count as made again.
             self.caret_read = cx.caret_read.get() || replayed.caret;
-            self.window_size_read = cx.window_size_read.get() || replayed.window_size;
+            self.window_size_read = cx.window_size_read.get().merge(replayed.window_size);
             self.wm_state_read = cx.wm_state_read.get();
             self.primary_pointer_read = cx.primary_pointer_read.get();
             self.edr_headroom_read = cx.edr_headroom_read.get() || replayed.edr_headroom;
@@ -626,6 +631,7 @@ impl Measurement<'_> {
             for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
             self.shader_status_reads = shader_reads;
             self.network_status_read = cx.network_status_read.get() || replayed.network_status;
+            self.clock_generation_read = cx.clock_generation_read.get() || replayed.clock_generation;
             self.view_wall_wake = match (cx.wall_wake.get(), replayed.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -654,6 +660,7 @@ impl Measurement<'_> {
                 reused.clear();
                 let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
                 path_buf.clear();
+                self.memo.parked.begin_flatten();
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
                     old_present_len: self.memo.present_len,
@@ -707,7 +714,7 @@ impl Measurement<'_> {
                 }
             }
             if self.committing {
-                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &taffy, &pending, self.text_epoch, self.commits);
+                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &mut taffy, &pending, self.virtuals, self.text_epoch, self.commits);
                 release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
             }
             taffy.finish_flatten();
@@ -743,12 +750,13 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) defaults: cx::ViewDefaults,
     pub(in crate::runtime) titlebar: crate::titlebar::TitlebarSet,
     pub(in crate::runtime) caret_read: bool,
-    pub(in crate::runtime) window_size_read: Option<bool>,
+    pub(in crate::runtime) window_size_read: Option<cx::WindowSizeRead>,
     pub(in crate::runtime) wm_state_read: Option<bool>,
     pub(in crate::runtime) primary_pointer_read: Option<bool>,
     pub(in crate::runtime) edr_headroom_read: Option<bool>,
     pub(in crate::runtime) shader_status_reads: Option<Vec<u64>>,
     pub(in crate::runtime) network_status_read: Option<bool>,
+    pub(in crate::runtime) clock_generation_read: Option<bool>,
     pub(in crate::runtime) view_wall_wake: Option<Option<i128>>,
     pub(in crate::runtime) app_drag_read: Option<AppDragCommitRead>,
     pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
@@ -764,6 +772,8 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) root_authored_height: Option<Dimension>,
     /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
     pub(in crate::runtime) retained_rebuilt: u64,
+    pub(in crate::runtime) retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
+    pub(in crate::runtime) virtual_splice_rollback: Option<Box<retained::VirtualSpliceCheckpoint>>,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) retained_snapshots: Vec<(u64, Vec<String>)>,
 }
