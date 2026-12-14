@@ -173,6 +173,12 @@ fn workspace() -> Workspace {
 }
 
 fn workspace_hosts(count: usize) -> Workspace {
+    let mut ws = workspace_before_focus(count);
+    ws.window_focused = true;
+    ws
+}
+
+fn workspace_before_focus(count: usize) -> Workspace {
     let endpoint = "unix:///nonexistent/rex-test.sock";
     let options = Options::parse_from(["rex-rune", "--endpoint", endpoint]);
     let settings = Settings {
@@ -220,7 +226,9 @@ fn relaunch(ws: &Workspace) -> Workspace {
     ]);
     let settings = Settings::load(&ws.settings_path).unwrap();
     let handle = rune::App::new(AppSpec::new("Rex", (1024., 700.), placeholder, view)).handle();
-    Workspace::new(options, settings, ws.settings_path.clone(), handle, None)
+    let mut again = Workspace::new(options, settings, ws.settings_path.clone(), handle, None);
+    again.window_focused = true;
+    again
 }
 
 #[test]
@@ -255,7 +263,7 @@ fn offline_launch(
     use super::workspace::{HostId, HostState};
     let handle = rune::App::new(AppSpec::new("Rex", (1024., 700.), placeholder, view)).handle();
     let mut startup = Vec::new();
-    let ws = Workspace::new_with_connector(
+    let mut ws = Workspace::new_with_connector(
         Options::try_from_arguments(args, false).unwrap(),
         settings,
         path,
@@ -280,6 +288,7 @@ fn offline_launch(
             });
         },
     );
+    ws.window_focused = true;
     (ws, startup)
 }
 
@@ -955,7 +964,10 @@ fn tabs_and_splits_start_the_right_hosts_shell() {
 
 /// Host 0 connected on session "s" with a one-pane tab "single" and a split tab "split".
 fn tabbed_workspace(active: &str) -> (Workspace, flume::Receiver<HostCommand>) {
-    let mut ws = workspace();
+    with_tabs(workspace(), active)
+}
+
+fn with_tabs(mut ws: Workspace, active: &str) -> (Workspace, flume::Receiver<HostCommand>) {
     let rx = capture_host(&mut ws, 0);
     let model = &mut ws.hosts[0].model;
     model.connected = true;
@@ -3767,6 +3779,64 @@ fn terminal_copies_reach_the_clipboard_once_and_only_in_the_foreground() {
             Some("later copy")
         );
         std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+}
+
+#[test]
+fn a_window_already_focused_at_creation_hears_the_gain_before_its_first_frame() {
+    let mut rt = super::fonts::test_runtime(
+        workspace_before_focus(1),
+        view,
+        (1024., 700.),
+        Env::new(true, 1.),
+    );
+    rt.window_focus(true);
+    rt.frame(1. / 60.);
+    assert!(rt.state.window_focused);
+}
+
+#[test]
+fn a_background_launch_waits_for_focus_to_claim_copy_and_outline() {
+    use rex_rune::connection::clipboard::ClipboardCopy;
+    let (mut ws, rx) = with_tabs(workspace_before_focus(1), "split");
+    ws.settings.pane_density = rex_rune::settings::PaneDensity::Compact;
+    ws.settings.interface.highlight_active_pane = Some(true);
+    ws.hosts[0].model.visible = true;
+    *ws.hosts[0].connection.model.lock().unwrap() = ws.hosts[0].model.clone();
+    let mut rt = runtime(ws);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    for event in [None, Some(true), Some(false)] {
+        if let Some(focused) = event {
+            rt.window_focus(focused);
+            rt.frame(1. / 60.);
+        }
+        clipboard.set_text("other app");
+        rt.update(|s, tx| {
+            // After blur, even a newly visible pane would be eligible for a claim.
+            if event == Some(false) {
+                s.claimed.clear();
+            }
+            s.hosts[0].connection.model.lock().unwrap().clipboard = Some(ClipboardCopy {
+                session: "s".into(),
+                block: "block:b".into(),
+                text: "terminal".into(),
+            });
+            s.sync(0, tx);
+        });
+        rt.frame(1. / 60.);
+        let focused = event == Some(true);
+        assert_eq!(has(&rt, "pane-outline:block:b"), focused, "{event:?}");
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(if focused { "terminal" } else { "other app" }),
+            "{event:?}"
+        );
+        let claims = rx
+            .try_iter()
+            .filter(|c| matches!(c, HostCommand::Claim { .. }))
+            .count();
+        assert_eq!(claims, usize::from(focused), "{event:?}");
     }
 }
 

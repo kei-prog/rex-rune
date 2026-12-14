@@ -8,12 +8,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::app::{IslandHandle, Shared, WebIsland};
+use crate::app::{IslandHandle, RedrawKey, Shared, WebIsland};
 use crate::edit::KeyEvent;
 use crate::el::Tx;
 use crate::runtime::{AppDriver, AppRefMut, Runtime, RuntimeCore, RuntimeHooks};
 use crate::text::TextSystem;
-use crate::{App, Env, Waker};
+use crate::{Env, Waker};
+
+mod registry;
+
+pub(crate) use registry::*;
 
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -24,6 +28,8 @@ pub(crate) const SHARED_ISLANDS_UNSUPPORTED_ERR: &str =
 /// Single-threaded shared state cell owned by a primary web app and all of its shared-state
 /// [`WebIsland<S>`] canvases.
 type MutateHook = Box<dyn Fn(u64)>;
+type SharedPanicFallback<S> = Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>;
+type SharedOnPanic<S> = Rc<dyn Fn(&mut S, &crate::PanicReport, &mut Tx)>;
 
 pub(crate) struct SharedStateCell<S: 'static> {
     group_id: u64,
@@ -31,6 +37,10 @@ pub(crate) struct SharedStateCell<S: 'static> {
     version: Cell<u64>,
     on_mutate: RefCell<Option<MutateHook>>,
     turn_scope: Cell<Option<crate::app::TurnScope<S>>>,
+    recover_panics: Cell<bool>,
+    capture_panic_location: Cell<bool>,
+    panic_fallback: RefCell<Option<SharedPanicFallback<S>>>,
+    on_panic: RefCell<Option<SharedOnPanic<S>>>,
 }
 
 impl<S: 'static> SharedStateCell<S> {
@@ -41,6 +51,10 @@ impl<S: 'static> SharedStateCell<S> {
             version: Cell::new(1),
             on_mutate: RefCell::new(None),
             turn_scope: Cell::new(None),
+            recover_panics: Cell::new(false),
+            capture_panic_location: Cell::new(false),
+            panic_fallback: RefCell::new(None),
+            on_panic: RefCell::new(None),
         }
     }
 
@@ -50,6 +64,19 @@ impl<S: 'static> SharedStateCell<S> {
 
     pub(crate) fn turn_scope(&self) -> Option<crate::app::TurnScope<S>> {
         self.turn_scope.get()
+    }
+
+    pub(crate) fn set_panic_policy(
+        &self,
+        recover: bool,
+        capture_location: bool,
+        fallback: Option<SharedPanicFallback<S>>,
+        on_panic: Option<SharedOnPanic<S>>,
+    ) {
+        self.recover_panics.set(recover);
+        self.capture_panic_location.set(capture_location);
+        *self.panic_fallback.borrow_mut() = fallback;
+        *self.on_panic.borrow_mut() = on_panic;
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -118,6 +145,7 @@ pub(crate) struct SharedIslandDefaults {
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) web_automation: bool,
     pub(crate) keep_awake: bool,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) cpu_first: crate::CpuFirst,
 }
 
 /// One web island's retained `RuntimeCore` coupled to a shared `Rc<SharedStateCell<S>>`.
@@ -127,10 +155,15 @@ pub(crate) struct SharedIslandRuntime<S: 'static> {
     seen_version: u64,
     poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     on_quit: Option<fn(&mut S, &mut Tx)>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
     hooks: Option<RuntimeHooks<S>>,
     shared: Option<Arc<Shared<S>>>,
     defaults: SharedIslandDefaults,
+    redraw_key: Option<RedrawKey<S>>,
+    last_redraw_key: Option<u64>,
     #[cfg(debug_assertions)]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     dev_state: Option<crate::app::DevState<S>>,
@@ -145,9 +178,16 @@ impl<S: 'static> SharedIslandRuntime<S> {
         defaults: SharedIslandDefaults,
         #[cfg(debug_assertions)] dev_state: Option<crate::app::DevState<S>>,
     ) -> Self {
-        let (core, state, poll, on_key, hooks) = rt.into_parts();
+        let (mut core, state, poll, on_key, hooks) = rt.into_parts();
+        core.enable_view_reads();
         let state = Rc::new(SharedStateCell::new(state));
         state.set_turn_scope(hooks.turn_scope);
+        state.set_panic_policy(
+            core.panic_recovery_enabled(),
+            core.panic_location_capture_enabled(),
+            hooks.panic_fallback.clone(),
+            hooks.on_panic.clone(),
+        );
         let seen_version = state.version();
         Self {
             core: Some(core),
@@ -155,10 +195,15 @@ impl<S: 'static> SharedIslandRuntime<S> {
             seen_version,
             poll,
             on_key,
+            on_quit_request: None,
             on_quit: None,
+            on_rest: None,
+            on_active_trim: None,
             hooks: Some(hooks),
             shared: Some(shared),
             defaults,
+            redraw_key: None,
+            last_redraw_key: None,
             #[cfg(debug_assertions)]
             dev_state,
         }
@@ -185,6 +230,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         rt.core_mut().enable_motion_needs_cause();
         rt.set_live_waker(live_wake);
         let (mut core, _, _, _, _) = rt.into_parts();
+        core.enable_view_reads();
         core.set_window_key(Some(&island.canvas_id));
         core.set_srgb_blend(defaults.srgb_blend);
         core.host.test_id_attribute = defaults.test_id_attribute.clone();
@@ -195,10 +241,14 @@ impl<S: 'static> SharedIslandRuntime<S> {
         core.host.keep_awake = defaults.keep_awake;
         core.host.web_automation = defaults.web_automation;
         core.host.set_fit_height(island.fit_content_height);
+        core.set_panic_recovery_enabled(state.recover_panics.get());
+        core.set_panic_location_capture_enabled(state.capture_panic_location.get());
         let mut hooks = RuntimeHooks::new(island.view);
         hooks.on_focus = island.on_focus;
         hooks.on_focus_exit = island.on_focus_exit;
         hooks.turn_scope = state.turn_scope();
+        hooks.panic_fallback = state.panic_fallback.borrow().clone();
+        hooks.on_panic = state.on_panic.borrow().clone();
         let seen_version = state.version();
         Self {
             core: Some(core),
@@ -206,13 +256,37 @@ impl<S: 'static> SharedIslandRuntime<S> {
             seen_version,
             poll: None,
             on_key: island.on_key,
+            on_quit_request: None,
             on_quit: None,
+            on_rest: None,
+            on_active_trim: None,
             hooks: Some(hooks),
             shared: None,
             defaults,
+            redraw_key: None,
+            last_redraw_key: None,
             #[cfg(debug_assertions)]
             dev_state: None,
         }
+    }
+
+    /// Builds a sibling island runtime and its [`crate::frame::stage::HostObservability`], scoping
+    /// startup text setup under `island`'s stage hooks (`seq == None`, `window == Some(canvas_id)`).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn start_sibling(
+        state: Rc<SharedStateCell<S>>, defaults: SharedIslandDefaults, island: &mut WebIsland<S>,
+        viewport: (f32, f32), env: Env, live_wake: Waker, redraw_key: Option<RedrawKey<S>>,
+    ) -> (Self, crate::frame::stage::HostObservability) {
+        let observability = crate::frame::stage::new_host_observability(
+            island.take_window_observability(),
+            Some(&island.canvas_id),
+        );
+        let sibling = {
+            let _startup = observability.scope_stages(None);
+            Self::new_sibling(state, defaults, island, viewport, env, live_wake)
+                .with_redraw_key(redraw_key)
+        };
+        (sibling, observability)
     }
 
     /// Builds a sibling island runtime sharing this island's `Rc<SharedStateCell<S>>` with its
@@ -371,15 +445,23 @@ impl<S: 'static> SharedIslandRuntime<S> {
                 .hooks
                 .as_mut()
                 .expect("shared island hooks are lent to a temporary Runtime<S>");
+            let rebuilds_before = core.stats.rebuilds;
             let mut state = self.state.borrow_mut();
-            let mut driver = AppRefMut {
-                state: &mut *state,
-                poll: self.poll,
-                on_key: self.on_key,
-                hooks,
-                state_mutated: Some(&mut mutated),
-            };
-            f(core, &mut driver);
+            {
+                let mut driver = AppRefMut {
+                    state: &mut *state,
+                    poll: self.poll,
+                    on_key: self.on_key,
+                    hooks,
+                    state_mutated: Some(&mut mutated),
+                };
+                f(core, &mut driver);
+            }
+            if core.stats.rebuilds != rebuilds_before
+                && let Some(key_fn) = self.redraw_key.as_deref()
+            {
+                self.last_redraw_key = Some(key_fn(&state));
+            }
         }
         if mutated {
             self.seen_version = self.state.bump();
@@ -390,16 +472,22 @@ impl<S: 'static> SharedIslandRuntime<S> {
     /// Bumps the shared version when any update mutates shared state without `Tx::local_only` /
     /// `Tx::live_only`.
     pub(crate) fn drain_updates(&mut self) -> bool {
-        let Some(shared) = self.shared.as_ref() else { return false };
+        self.drain_updates_checked().0
+    }
+
+    /// Drains `AppHandle::update` / `update_if` closures and returns `(had_updates, any_stale)`.
+    pub(crate) fn drain_updates_checked(&mut self) -> (bool, bool) {
+        let Some(shared) = self.shared.as_ref() else { return (false, false) };
         let updates = shared.take_updates();
         if updates.is_empty() {
-            return false;
+            return (false, false);
         }
-        self.in_turn_scope(|rt| rt.drain_updates_unscoped(updates))
+        (true, self.in_turn_scope(|rt| rt.drain_updates_unscoped(updates)))
     }
 
     fn drain_updates_unscoped(&mut self, updates: Vec<crate::app::Update<S>>) -> bool {
         let mut any_changed = false;
+        let mut any_stale = false;
         let core = self
             .core
             .as_mut()
@@ -408,6 +496,8 @@ impl<S: 'static> SharedIslandRuntime<S> {
             .hooks
             .as_mut()
             .expect("shared island hooks are lent to a temporary Runtime<S>");
+        let redraw_key = self.redraw_key.as_deref();
+        let last_redraw_key = self.last_redraw_key;
         for update in updates {
             let mut state = self.state.borrow_mut();
             let mut mutated = false;
@@ -419,29 +509,56 @@ impl<S: 'static> SharedIslandRuntime<S> {
                 state_mutated: Some(&mut mutated),
             };
             let (mut one, stall) = core.begin_update(&app);
-            if core.panic_recovery_enabled() {
+            let mut suppressed_primary = false;
+            let stale = if core.panic_recovery_enabled() {
                 let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| update(app.state, &mut one))) {
-                    Ok(changed) => { core.finish_update(&mut app, stall, one, changed, false); }
+                    Ok(changed) => {
+                        let unchanged_for_primary = if let Some(key_fn) = redraw_key {
+                            last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
+                        } else {
+                            core.view_reads_unchanged()
+                        };
+                        let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
+                            suppressed_primary = true;
+                            false
+                        } else {
+                            changed
+                        };
+                        core.finish_update(&mut app, stall, one, primary_changed, false).0
+                    }
                     Err(payload) => {
                         drop(one);
                         stall.end_named("an `update` closure");
                         core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
                         mutated = true;
+                        true
                     }
                 }
             } else {
                 let changed = update(app.state, &mut one);
-                core.finish_update(&mut app, stall, one, changed, false);
-            }
-            if mutated {
+                let unchanged_for_primary = if let Some(key_fn) = redraw_key {
+                    last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
+                } else {
+                    core.view_reads_unchanged()
+                };
+                let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
+                    suppressed_primary = true;
+                    false
+                } else {
+                    changed
+                };
+                core.finish_update(&mut app, stall, one, primary_changed, false).0
+            };
+            if mutated || suppressed_primary {
                 any_changed = true;
             }
+            any_stale |= stale;
         }
         if any_changed {
             self.seen_version = self.state.bump();
         }
-        true
+        any_stale
     }
 
     /// Invokes `App::on_panic` with `&mut S` and a fresh `Tx` when configured and when `S` is
@@ -483,24 +600,136 @@ impl<S: 'static> SharedIslandRuntime<S> {
             return false;
         }
         self.seen_version = cur;
+        if self.shared_update_unchanged() {
+            return false;
+        }
         self.rt_mut().invalidate();
         true
     }
 
-    pub(crate) fn with_on_quit(mut self, on_quit: Option<fn(&mut S, &mut Tx)>) -> Self {
-        self.on_quit = on_quit;
-        self
+    fn shared_update_unchanged(&mut self) -> bool {
+        if self.redraw_key.is_some() {
+            let Some(prev) = self.last_redraw_key else {
+                return false;
+            };
+            return self.in_turn_scope(|rt| {
+                let Some(key_fn) = rt.redraw_key.as_deref() else {
+                    return false;
+                };
+                key_fn(&rt.state.borrow()) == prev
+            });
+        }
+        self.rt().view_reads_unchanged()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn with_on_quit_request(mut self, f: Option<crate::app::QuitRequestHook<S>>) -> Self { self.on_quit_request = f; self }
+    pub(crate) fn with_on_quit(mut self, f: Option<fn(&mut S, &mut Tx)>) -> Self { self.on_quit = f; self }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn has_quit_request(&self) -> bool { self.on_quit_request.is_some() }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        let hook = self.on_quit_request?;
+        Some(self.in_turn_scope(|rt| rt.run_on_quit_request_unscoped(hook, reason)))
+    }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) fn with_on_rest(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_rest = f; self }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) fn with_on_active_trim(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_active_trim = f; self }
+    pub(crate) fn with_redraw_key(mut self, f: Option<RedrawKey<S>>) -> Self { self.redraw_key = f; self }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) fn run_on_rest(&mut self) -> bool { self.on_rest.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_rest` hook", f))) }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) fn run_on_active_trim(&mut self) -> bool { self.on_active_trim.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_active_trim` hook", f))) }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn run_update_if_hook(&mut self, name: &'static str, f: fn(&mut S, &mut Tx) -> bool) -> bool {
+        let mut mutated = false;
+        let stale = {
+            let core = self.core.as_mut().expect("shared island core is lent to a temporary Runtime<S>");
+            let hooks = self.hooks.as_mut().expect("shared island hooks are lent to a temporary Runtime<S>");
+            let mut state = self.state.borrow_mut();
+            let mut app = AppRefMut { state: &mut *state, poll: self.poll, on_key: self.on_key, hooks, state_mutated: Some(&mut mutated) };
+            let (mut one, stall) = core.begin_update(&app);
+            if core.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
+                    Ok(changed) => { core.finish_update(&mut app, stall, one, changed, false); changed }
+                    Err(payload) => { drop(one); stall.end_named(name); core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload); mutated = true; true }
+                }
+            } else {
+                let changed = f(app.state, &mut one);
+                core.finish_update(&mut app, stall, one, changed, false);
+                changed
+            }
+        };
+        if mutated { self.seen_version = self.state.bump(); }
+        stale || mutated
     }
 
     /// Runs the primary app's [`App::on_quit`](crate::App::on_quit) hook synchronously under a
     /// scoped quitting state so `rune::quitting()` is true during the callback and clears on
     /// return (safe if the page is later restored from bfcache).
-    pub(crate) fn run_on_quit(&mut self) -> bool {
-        let Some(f) = self.on_quit else { return false };
-        self.in_turn_scope(|rt| rt.run_on_quit_unscoped(f))
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn run_on_quit_request_unscoped(
+        &mut self,
+        hook: crate::app::QuitRequestHook<S>,
+        reason: crate::QuitReason,
+    ) -> crate::QuitResponse {
+        let mut mutated = false;
+        let mut resp = crate::QuitResponse::Quit;
+        {
+            let core = self
+                .core
+                .as_mut()
+                .expect("shared island core is lent to a temporary Runtime<S>");
+            let hooks = self
+                .hooks
+                .as_mut()
+                .expect("shared island hooks are lent to a temporary Runtime<S>");
+            let state_cell = &self.state;
+            let poll = self.poll;
+            let on_key = self.on_key;
+            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
+                let mut state = state_cell.borrow_mut();
+                let mut app = AppRefMut {
+                    state: &mut *state,
+                    poll,
+                    on_key,
+                    hooks,
+                    state_mutated: Some(&mut mutated),
+                };
+                let (mut one, stall) = core.begin_update(&app);
+                if core.panic_recovery_enabled() {
+                    let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.call(app.state, reason, &mut one))) {
+                        Ok(r) => { resp = r; core.finish_update(&mut app, stall, one, true, false); }
+                        Err(payload) => {
+                            drop(one);
+                            stall.end_named("an `on_quit_request` hook");
+                            core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                            mutated = true;
+                        }
+                    }
+                } else {
+                    resp = hook.call(app.state, reason, &mut one);
+                    core.finish_update(&mut app, stall, one, true, false);
+                }
+            });
+        }
+        if mutated {
+            self.seen_version = self.state.bump();
+        }
+        resp
     }
 
-    fn run_on_quit_unscoped(&mut self, f: fn(&mut S, &mut Tx)) -> bool {
+    pub(crate) fn run_on_quit(&mut self) -> bool {
+        self.run_on_quit_with_reason(crate::QuitReason::User)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason) -> bool {
+        let Some(f) = self.on_quit else { return false };
+        self.in_turn_scope(|rt| rt.run_on_quit_unscoped(f, reason))
+    }
+
+    fn run_on_quit_unscoped(&mut self, f: fn(&mut S, &mut Tx), reason: crate::QuitReason) -> bool {
         let mut mutated = false;
         {
             let core = self
@@ -514,7 +743,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             let state_cell = &self.state;
             let poll = self.poll;
             let on_key = self.on_key;
-            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(crate::QuitReason::User), || {
+            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(reason), || {
                 let mut state = state_cell.borrow_mut();
                 let mut app = AppRefMut {
                     state: &mut *state,
@@ -555,9 +784,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn save_dev_state(&mut self) -> Option<Vec<u8>> {
         self.dev_state.as_ref()?;
-        if self.state.try_borrow_mut().is_none() {
-            return None;
-        }
+        self.state.try_borrow_mut()?;
         self.in_turn_scope(|rt| {
             let state = rt.state.try_borrow_mut()?;
             rt.dev_state.as_ref().map(|ds| ds.save(&*state))
@@ -565,176 +792,12 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 }
 
-/// Whether a web `App<S>` should run through `SharedWebApp<S>` so `App::web_island` and
-/// `AppHandle::mount_web_island` share live state `S` across sibling canvases.
-pub(crate) fn app_uses_shared_islands<S: 'static>(app: &App<S>) -> bool {
-    app.compositor.is_none() && app.playground.is_none()
-}
-
-/// Human-readable reason an app running on `TypedWebApp<S>` cannot host shared-state islands.
-pub(crate) fn unsupported_islands_reason<S: 'static>(app: &App<S>) -> &'static str {
-    match (app.compositor.is_some(), app.playground.is_some()) {
-        (true, true) => "custom compositor and playground",
-        (true, false) => "custom compositor",
-        (false, true) => "playground",
-        (false, false) => "this app mode",
-    }
-}
-
-/// Marks every pre-queued shared-state island handle on `app` (both `App::web_island` and
-/// pre-startup `AppHandle::mount_web_island`) as failed with `err`.
-pub(crate) fn fail_pending_web_islands<S: 'static>(app: &mut App<S>, err: &str) {
-    for (_, handle) in &app.web_islands {
-        handle.inner.fail(err);
-    }
-    for (_, handle) in app.shared.take_web_islands() {
-        handle.inner.fail(err);
-    }
-}
-
-/// Validates that `app` can start on web, failing any pre-queued `IslandHandle`s when startup
-/// rejects shared-state islands or unsupported window modes.
-pub(crate) fn check_pending_web_app<S: 'static>(app: &mut App<S>) -> Result<(), String> {
-    let unsupported_window_mode =
-        !app.open || app.on_window.is_some() || app.on_window_released.is_some();
-    let shared_islands_unsupported =
-        (!app.web_islands.is_empty() || app.shared.has_web_islands())
-            && !app_uses_shared_islands(app);
-    let res: Result<(), String> = if unsupported_window_mode {
-        Err("web does not support windowless apps or native window hooks".into())
-    } else if shared_islands_unsupported {
-        Err(SHARED_ISLANDS_UNSUPPORTED_ERR.into())
-    } else {
-        Ok(())
-    };
-    if let Err(err) = &res {
-        fail_pending_web_islands(app, err);
-    }
-    res
-}
-
-/// Drains dynamically queued `WebIsland<S>` requests on an app whose mode (`custom compositor`
-/// or `playground`) cannot host shared-state islands, marks each handle failed, and invokes
-/// `report(canvas_id, message)` so the host surfaces the error loudly.
-pub(crate) fn reject_queued_web_islands<S: 'static>(
-    shared: &Shared<S>,
-    reason: &str,
-    mut report: impl FnMut(&str, &str),
-) -> usize {
-    let queued = shared.take_web_islands();
-    let count = queued.len();
-    for (island, handle) in queued {
-        let msg = format!(
-            "cannot mount web island #{}: web shared-state islands do not support {reason}",
-            island.canvas_id,
-        );
-        handle.inner.fail(msg.clone());
-        report(&island.canvas_id, &msg);
-    }
-    count
-}
-
-/// Pure-Rust registry tracking mounted web canvas IDs, duplicate-canvas rejection, and whether
-/// the shared browser event loop still has any live canvas keeping it alive.
-#[derive(Default)]
-pub(crate) struct IslandRegistry {
-    primary_canvas: Option<String>,
-    primary_alive: bool,
-    primary_inline: bool,
-    islands: Vec<(u64, String)>,
-}
-
-impl IslandRegistry {
-    pub(crate) fn new(primary_canvas: Option<String>, primary_alive: bool, primary_inline: bool) -> Self {
-        Self {
-            primary_canvas,
-            primary_alive,
-            primary_inline,
-            islands: Vec::new(),
-        }
-    }
-
-    /// Validates that `canvas_id` is non-empty and not already claimed by any live island.
-    pub(crate) fn validate_canvas_id(canvas_id: &str) -> Result<(), String> {
-        if canvas_id.trim().is_empty() {
-            return Err("web island canvas_id must not be empty".into());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn has_canvas(&self, canvas_id: &str) -> bool {
-        (self.primary_alive && self.primary_canvas.as_deref() == Some(canvas_id))
-            || self.islands.iter().any(|(_, id)| id == canvas_id)
-    }
-
-    /// Registers a new island on `canvas_id`, rejecting blank or duplicate IDs.
-    pub(crate) fn register(&mut self, island_id: u64, canvas_id: &str) -> Result<(), String> {
-        Self::validate_canvas_id(canvas_id)?;
-        if self.has_canvas(canvas_id) {
-            return Err(already_mounted(canvas_id));
-        }
-        self.islands.push((island_id, canvas_id.to_owned()));
-        Ok(())
-    }
-
-    /// Unregisters an island on unmount, freeing its `canvas_id` for future remounts.
-    pub(crate) fn unregister(&mut self, island_id: u64) -> bool {
-        let before = self.islands.len();
-        self.islands.retain(|(id, _)| *id != island_id);
-        self.islands.len() != before
-    }
-
-    /// Marks the primary canvas retired (for example when its `AppHandle::quit` runs while
-    /// independent sibling islands remain mounted).
-    pub(crate) fn retire_primary(&mut self) {
-        self.primary_alive = false;
-        self.primary_canvas = None;
-    }
-
-
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn primary_alive(&self) -> bool {
-        self.primary_alive
-    }
-
-    /// Returns `true` once neither the primary canvas nor any island remains mounted.
-    pub(crate) fn should_exit_loop(&self) -> bool {
-        !self.primary_alive && self.islands.is_empty()
-    }
-
-    /// Decides whether an incoming `App::try_run()` call can attach as an inline island on the
-    /// currently running event loop instead of returning `BUSY`.
-    pub(crate) fn can_attach_inline_app(
-        &self,
-        canvas_id: Option<&str>,
-        embedded: bool,
-        document: bool,
-    ) -> Result<bool, String> {
-        if !embedded || document {
-            return Ok(false);
-        }
-        if self.primary_alive && !self.primary_inline {
-            return Ok(false);
-        }
-        let Some(id) = canvas_id else {
-            return Ok(false);
-        };
-        Self::validate_canvas_id(id)?;
-        if self.has_canvas(id) {
-            return Err(already_mounted(id));
-        }
-        Ok(true)
-    }
-}
-
-/// The duplicate-canvas rejection, outlined so `register` and `can_attach_inline_app` keep
-/// their formatting machinery off the success path.
-#[cold]
-#[inline(never)]
-fn already_mounted(canvas_id: &str) -> String {
-    format!("canvas #{canvas_id} is already mounted by a Rune island")
-}
-
 #[cfg(test)]
 #[path = "islands_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "islands/observability_tests.rs"]
+mod observability_tests;
+#[cfg(test)]
+#[path = "islands/redraw_tests.rs"]
+mod redraw_tests;

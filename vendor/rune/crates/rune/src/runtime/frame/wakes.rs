@@ -10,13 +10,10 @@ impl RuntimeCore {
         self.wall_start.map_or(self.clock, |t| t.elapsed().as_secs_f64())
     }
 
-    /// Clock seconds stamped on memo entries as they go cold, for native age expiry on
-    /// `RestEffect::TrimUnused`; `NaN` (never stamped) on `wasm32`, which has no such sweep.
+    /// Clock seconds stamped on memo entries as they go cold for age expiry on
+    /// `RestEffect::TrimUnused`.
     #[inline]
     pub(in crate::runtime) fn memo_cold_clock(&self) -> f64 {
-        #[cfg(target_arch = "wasm32")]
-        return f64::NAN;
-        #[cfg(not(target_arch = "wasm32"))]
         self.now_clock()
     }
 
@@ -72,6 +69,10 @@ impl RuntimeCore {
         let fixed_h_same = self.host.content_sizing.fits_height() || viewport.1 == self.viewport.1;
         if self.host.content_sizing.fits_any() && fixed_w_same && fixed_h_same && scale == self.env.scale {
             self.viewport = viewport;
+            if self.window_size_moved() {
+                self.commit.relayout = true;
+                return true;
+            }
             return false;
         }
         let scale_changed = scale != self.env.scale;
@@ -254,6 +255,15 @@ impl RuntimeCore {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn window_has_focus(&self) -> bool { self.host.window_focused == Some(true) }
 
+    /// Clears the tracked native focus state when a window hides, closes, or is replaced
+    /// without delivering a blur, so a reopened or replacement window starts unfocused and
+    /// suppresses any initial pre-focus `Focused(false)` until it actually gains focus.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reset_window_focus(&mut self) {
+        self.host.window_focused = None;
+        self.pointer.hover_paused = false;
+    }
+
     /// The window gets no more keys: it lost focus or hid, which may never report a blur. The
     /// focused physical handler hears `FocusLost` and held modifier keys are released, once
     /// until the window has focus again (or until unfocused input leaves held keys/modifiers
@@ -400,13 +410,27 @@ impl RuntimeCore {
     fn poll_wake_deadline_with(&self, next_frame_wake: Option<f64>) -> Option<f64> {
         next_frame_wake.into_iter()
             .chain(self.pointer.touch_hold_deadline())
+            .chain(self.pointer.touch_press_delay_deadline())
             .chain(self.pointer.mouse_long_press_deadline())
             .chain(self.pointer.gesture_arena_deadline())
             .chain(self.pointer.help_wake_deadline(self.clock))
             .chain(self.pointer.press_repeat_deadline())
             .chain(self.kbd.keymap.pending_deadline())
             .chain(self.edit.paste_queue.pending_deadline())
+            .chain(self.covered_a11y_deadline())
             .min_by(f64::total_cmp)
+    }
+
+    fn covered_a11y_deadline(&self) -> Option<f64> {
+        if self.live_visible()
+            || self.host.a11y.is_none()
+            || !self.host.system_screen_reader
+            || self.host.covered_a11y_commit != self.commit.commits
+            || !(self.needs_commit() || self.commit.commits == 0)
+        {
+            return None;
+        }
+        self.host.covered_a11y.deadline()
     }
 
     /// The next frame motion asks for at its own cadence (a loop's next step, a video's next

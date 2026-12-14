@@ -77,8 +77,8 @@ pub use a11y::{AutoComplete, Current, HasPopup, LargeContentSpec, LiveRegion, Or
 pub(crate) use a11y::{A11y, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
 pub(crate) use crate::clipboard::tx::{
-    ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, CopyImageFn,
-    FormatReadFn, FormatsFn, PrimaryReadFn, PrimarySelectionRead, ReadFn,
+    CopyImageCallback, CopyImageFn, FormatReadFn, FormatsFn, PendingClipboardRead, PrimaryReadFn,
+    ReadFn,
 };
 pub use crate::cursor::{Cursor, CursorImage};
 pub use crate::states::{StateAccess, StateRef};
@@ -99,18 +99,19 @@ pub use handlers::{
     PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
     PointerEvent, PointerHandler, PointerKind, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler,
-    SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
-    SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TouchHandler, TxHandler, ValueHandler,
-    VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
+    SelectionChangeHandler, SelectionMenuBuildHandler, SelectionMenuPickHandler, SmartMagnifyHandler,
+    SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
+    SystemContextMenuBuildHandler, TouchHandler, TxHandler, ValueHandler, VisibleRowsDetailHandler,
+    VisibleRowsHandler, WheelHandler,
 };
-pub(crate) use handlers::{A11yActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
+pub(crate) use handlers::{A11yActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SelectionMenuBuildFn, SelectionMenuPickFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
 #[cfg(any(test, target_os = "ios"))]
 pub(crate) use handlers::altitude_azimuth_to_tilt;
 #[cfg(any(test, target_os = "android"))]
 pub(crate) use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
-pub use input::{Autofill, EnterKeyHint, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
+pub use input::{Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine, auto_grow, edit_access, text_input};
 pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_static};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
@@ -121,7 +122,7 @@ pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
 pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
 pub use rare::{ImePurpose, OptionAsAlt};
-pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, VirtualFlat};
+pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, RowBottom, VirtualFlat};
 pub use rune_motion::Cycle;
 pub use scroll::{DragAutoScroll, KeyboardDismissMode, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
 pub(crate) use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsDetailFn, VisibleRowsFn};

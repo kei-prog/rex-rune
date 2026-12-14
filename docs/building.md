@@ -404,7 +404,7 @@ Five dependencies are vendored with small, documented patches and wired in
 through `[patch]` in [`Cargo.toml`](../Cargo.toml):
 
 - [`vendor/rune/`](../vendor/rune/README.md): just the `rune` crate from
-  `anomalyco/rune` at `b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7` (MIT).
+  `anomalyco/rune` at `8de8c1c31b394a2c3b8b6ffd0a31381d52175556` (MIT).
   Upstream prefers Mailbox for frame-callback-paced Wayland surfaces at the
   default latency and FIFO when frame latency is explicitly 1. Rex keeps
   its top-level presentation override, `Tx::system_dark`, GSettings bus handling,

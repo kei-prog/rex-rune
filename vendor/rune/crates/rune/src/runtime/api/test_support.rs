@@ -51,7 +51,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(in crate::runtime) fn capture_text_flight(&mut self, source: String, target: String) {
         let c = self.core_mut();
-        c.motion.capture_text_flight(&c.tree.nodes, &c.tree.tables, &mut c.paint, &mut c.text, c.env.scale, c.viewport, c.t, source, target);
+        c.motion.capture_text_flight(&c.tree, &mut c.paint, &mut c.text, c.env.scale, c.viewport, c.t, source, target);
     }
 
     #[cfg(test)]
@@ -152,7 +152,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(in crate::runtime) fn selection_menu(&mut self, path: &str, x: f32, y: f32) -> bool {
         let (core, app) = self.split_mut();
-        core.selection_menu(&app, path, x, y)
+        core.selection_menu(&app, path, x, y, false)
     }
 
     #[cfg(test)]

@@ -55,6 +55,17 @@ pub(in crate::window) fn window_key_fallback(
 }
 
 impl Host {
+    /// Whether a native `WindowEvent::Focused` transition should be delivered to
+    /// `App::on_focus` and `El::on_window_focus`: focus gains always deliver, while blurs
+    /// only deliver when the window was actually focused (suppressing initial pre-focus blurs
+    /// such as X11 `MapNotify` re-issuing `Focused(false)` and duplicate blurs).
+    pub(in crate::window) const fn should_deliver_native_focus(
+        currently_focused: bool,
+        next_focused: bool,
+    ) -> bool {
+        next_focused || currently_focused
+    }
+
     /// The focus a window gains or loses before the rest of its event: false when the event
     /// must stop here as the launcher's first unnotified frame or a stale panel does.
     pub(in crate::window) fn on_focus_prologue(&mut self, event_loop: &ActiveEventLoop, focused: bool) -> bool {
@@ -85,16 +96,26 @@ impl Host {
         }
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         self.set_desktop_frame_cap_focused(focused);
-        self.observability.report_focus(focused);
+        if let Some((_, renderer)) = &mut self.gpu {
+            renderer.core.on_window_focus(focused);
+        }
         #[cfg(target_os = "windows")]
         if !focused { self.cancel_direct_manipulation(); }
-        // Deliver independently of drawable availability, including hide/occlusion.
-        self.app.window_focus(focused);
-        // The key window's App takes the menu bar, so its items act in this window.
-        if focused { self.menus.claim(); }
-        #[cfg(target_os = "windows")]
-        if focused { self.sync_windows_menu_theme(); }
-        self.shell(event_loop);
+        if Self::should_deliver_native_focus(self.app.rt().window_has_focus(), focused) {
+            self.observability.report_focus(focused);
+            // Deliver independently of drawable availability, including hide/occlusion.
+            self.app.window_focus(focused);
+            // The key window's App takes the menu bar, so its items act in this window.
+            if focused { self.menus.claim(); }
+            #[cfg(target_os = "windows")]
+            if focused { self.sync_windows_menu_theme(); }
+            self.shell(event_loop);
+        } else {
+            // Clear unfocused held keys/IME without firing `App::on_focus(false)` or
+            // `El::on_window_focus(false)`, while still returning `true` so `on_focus(false)`
+            // runs internal host blur cleanup (modifiers, IME, pointer lock, cursor).
+            self.app.keys_lost();
+        }
         true
     }
 
@@ -137,6 +158,16 @@ impl Host {
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
         sync_chrome_core(rt, l, chrome, titlebar);
         if !focused {
+            self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
+                | winit::keyboard::ModifiersState::NUM_LOCK
+                | winit::keyboard::ModifiersState::SCROLL_LOCK;
+            self.control_click = false;
+            let next_ext = rt
+                .key_modifier_state()
+                .with_alt_graph(false)
+                .with_hyper(false)
+                .with_xkb_meta(false);
+            rt.set_key_modifier_state(next_ext);
             // `window_focus` wrote the composition into its field: the input method drops its copy.
             crate::platform::ime::cancel(&l.window);
             crate::platform::ime::sync_cursor_area(&l.window, None);
@@ -225,7 +256,7 @@ impl Host {
             crate::edit::KeyCommands::default()
         };
         let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         let win_menu_accel = if pressed && !suppress && !event.repeat {
             let physical = match event.physical_key {
                 winit::keyboard::PhysicalKey::Code(code) => Some(code),
@@ -242,7 +273,7 @@ impl Host {
         } else {
             None
         };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", all(target_os = "linux", feature = "dbus"))))]
         let win_menu_accel: Option<crate::runtime::Unhandled> = None;
         #[cfg(target_os = "macos")]
         let macos_lookup = (pressed

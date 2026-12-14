@@ -37,6 +37,12 @@ pub(in crate::runtime) struct HelpState {
     /// The host shows system tooltips from `help_regions`.
     native: bool,
     regions: Vec<([f32; 4], String)>,
+    /// Instance range `instances_start..instances_end` painted by the last `update_help` pass.
+    instances_start: usize,
+    instances_end: usize,
+    /// True while the open tooltip last painted with `alpha < 1.0` or `scale != 1.0`, so its
+    /// final landing frame still runs the overlay-only redraw to settle onto atlas masks.
+    fade_in_unsettled: bool,
 }
 
 /// A help hit's or target's `link` in `ICON_HELP..TEXT_HELP` names an inline icon of the text,
@@ -62,6 +68,57 @@ fn decode_help(link: Option<usize>) -> HelpKind {
         Some(k) if k >= TEXT_HELP => HelpKind::Text(k - TEXT_HELP),
         Some(k) if k >= ICON_HELP => HelpKind::Icon(k - ICON_HELP),
         Some(k) => HelpKind::Link(k),
+    }
+}
+
+/// Borrowed counterpart of [`Target`] for zero-allocation tooltip change detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TargetRef<'a> {
+    path: &'a str,
+    link: Option<usize>,
+}
+
+impl TargetRef<'_> {
+    #[inline]
+    fn from_target(target: &Target) -> TargetRef<'_> {
+        TargetRef { path: target.path.as_str(), link: target.link }
+    }
+
+    #[inline]
+    fn into_owned(self) -> Target {
+        Target { path: self.path.to_owned(), link: self.link }
+    }
+}
+
+impl Target {
+    #[inline]
+    fn matches(&self, other: TargetRef<'_>) -> bool {
+        self.link == other.link && self.path == other.path
+    }
+}
+
+/// Borrowed counterpart of [`Over`] for zero-allocation tooltip change detection in `help_changes`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OverRef<'a> {
+    Away,
+    Nothing,
+    Help(TargetRef<'a>, (f32, f32)),
+    Covered(TargetRef<'a>),
+    Focused(TargetRef<'a>),
+    Forced(TargetRef<'a>),
+}
+
+impl OverRef<'_> {
+    #[inline]
+    fn into_owned(self) -> Over {
+        match self {
+            OverRef::Away => Over::Away,
+            OverRef::Nothing => Over::Nothing,
+            OverRef::Help(target, pos) => Over::Help(target.into_owned(), pos),
+            OverRef::Covered(target) => Over::Covered(target.into_owned()),
+            OverRef::Focused(target) => Over::Focused(target.into_owned()),
+            OverRef::Forced(target) => Over::Forced(target.into_owned()),
+        }
     }
 }
 
@@ -98,7 +155,7 @@ fn subtract(a: [f32; 4], b: [f32; 4]) -> Vec<[f32; 4]> {
 impl capture::PointerState {
     /// The host shows AppKit's tooltips: on macOS, while the view keeps the system look.
     #[inline]
-    pub(super) fn native_help(&self, custom_look: bool) -> bool { self.help.native && !custom_look }
+    pub(in crate::runtime) fn native_help(&self, custom_look: bool) -> bool { self.help.native && !custom_look }
 
     /// The host shows the system's own tooltips for [`Runtime::help_regions`], so Rune draws none.
     #[cfg(target_os = "macos")]
@@ -118,11 +175,29 @@ impl capture::PointerState {
     #[inline]
     pub(in crate::runtime) fn help_occluders(&self) -> &[Option<crate::runtime::Occluder>; 2] { &self.help.drawn_surfaces }
 
+    /// Remaining seconds in an active tooltip fade-in or fade-out, or `None` when settled.
+    #[inline]
+    fn tooltip_fade_remaining(&self, clock: f64, fade: [f64; 2]) -> Option<f64> {
+        let opening = match self.help.state {
+            Tip::Open { since, .. } if clock < since + fade[0] => Some(since + fade[0] - clock),
+            _ => None,
+        };
+        let leaving = self
+            .help
+            .leaving
+            .as_ref()
+            .and_then(|(_, at)| (clock < *at + fade[1]).then_some(*at + fade[1] - clock));
+        match (opening, leaving) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
     /// The open tooltip fades in, or a closed one fades out, so frames keep coming.
     #[inline]
     fn tooltip_fading(&self, clock: f64, fade: [f64; 2]) -> bool {
-        let opening = matches!(self.help.state, Tip::Open { since, .. } if clock < since + fade[0]);
-        opening || self.help.leaving.as_ref().is_some_and(|(_, at)| clock < at + fade[1])
+        self.tooltip_fade_remaining(clock, fade).is_some()
     }
 
     /// Next wake deadline on the runtime clock for a waiting tooltip, or `None`.
@@ -144,6 +219,19 @@ impl capture::PointerState {
     #[inline]
     pub(in crate::runtime) fn help_leaving(&self) -> bool {
         self.help.leaving.is_some()
+    }
+
+    /// Whether the tooltip overlay needs another fade redraw (mid fade-in, landing onto `k == 1.0`,
+    /// or fading out a closed tooltip).
+    #[inline]
+    pub(in crate::runtime) fn tooltip_fade_overlay_active(&self, clock: f64, fade: [f64; 2]) -> bool {
+        self.tooltip_fading(clock, fade) || self.help.leaving.is_some() || self.help.fade_in_unsettled
+    }
+
+    /// Instance slice `[start, end)` painted by the last [`RuntimeCore::update_help`] pass.
+    #[inline]
+    pub(in crate::runtime) fn help_instance_range(&self) -> (usize, usize) {
+        (self.help.instances_start, self.help.instances_end)
     }
 
     /// Hashes paint-visible tooltip state into an `IdlePaintStamp` hasher.
@@ -213,7 +301,8 @@ impl RuntimeCore {
 
     /// A tooltip waits for a frame at or after its delay to draw, or fades in or out.
     pub(in crate::runtime) fn tooltip_waiting(&self) -> bool {
-        self.pointer.tooltip_waiting(self.clock, self.help_look().fade)
+        let fade = if self.reduced_motion { [0.0; 2] } else { self.help_look().fade };
+        self.pointer.tooltip_waiting(self.clock, fade)
     }
 
     /// The open and skip delays for `node` (and `link`), honouring `El::help_delay` / `TextHelp::delay` when set.
@@ -366,6 +455,11 @@ impl RuntimeCore {
         Some((h, link, self.allowed(h) && !covered))
     }
 
+    #[inline]
+    fn help_target_ref(&self, i: usize, link: Option<usize>) -> TargetRef<'_> {
+        TargetRef { path: self.tree.nodes[i].path.as_str(), link }
+    }
+
     /// Whether the current pointer position changes what the tooltip machine sees, so a host
     /// that skips frames for unchanged pixels still starts, hides or switches a tooltip.
     pub(in crate::runtime) fn help_changes(&self) -> bool {
@@ -375,60 +469,98 @@ impl RuntimeCore {
         {
             return false;
         }
-        match self.help_over().0 {
-            Over::Forced(at) => !matches!(tip, Tip::Open { target, .. } if *target == at),
-            Over::Focused(at) => tip.target() != Some(&at),
-            Over::Help(at, pos) => match tip {
-                Tip::Waiting { target, at: wait_at, .. } if *target == at => moved_past_rest(*wait_at, pos),
-                _ => tip.target() != Some(&at),
+        let tip_matches = |at: TargetRef<'_>| tip.target().is_some_and(|t| t.matches(at));
+        match self.help_over_ref().0 {
+            OverRef::Forced(at) => !matches!(tip, Tip::Open { target, .. } if target.matches(at)),
+            OverRef::Focused(at) => !tip_matches(at),
+            OverRef::Help(at, pos) => match tip {
+                Tip::Waiting { target, at: wait_at, .. } if target.matches(at) => {
+                    moved_past_rest(*wait_at, pos)
+                }
+                _ => !tip_matches(at),
             },
-            Over::Covered(at) if tip.target() == Some(&at) => !matches!(tip, Tip::Suppressed { .. }),
-            Over::Away if matches!(tip, Tip::Suppressed { .. }) => false,
-            Over::Away | Over::Nothing | Over::Covered(_) => tip.target().is_some(),
+            OverRef::Covered(at) if tip_matches(at) => !matches!(tip, Tip::Suppressed { .. }),
+            OverRef::Away if matches!(tip, Tip::Suppressed { .. }) => false,
+            OverRef::Away | OverRef::Nothing | OverRef::Covered(_) => tip.target().is_some(),
         }
     }
 
-    /// What the pointer is over for the tooltip, and the node of a help element it reaches.
-    fn help_over(&self) -> (Over, Option<usize>) {
-        let target = |i: usize, link| Target { path: self.tree.nodes[i].path.to_string(), link };
+    /// What the pointer is over for the tooltip (borrowed, zero-alloc), and the node of a help
+    /// element it reaches.
+    fn help_over_ref(&self) -> (OverRef<'_>, Option<usize>) {
         // A tooltip held open shows first (a Copy button's "Copied").
         // Noted as the frame's help hits were pushed (`HitState::help_held`): no walk, and no
         // lookup at all when nothing is held open, as almost always.
-        if let Some(i) = self.hit.help_held.and_then(|id| self.tree.node_index.get(&id).copied()).filter(|&i| self.node_help_text(i).is_some()) { return (Over::Forced(target(i, None)), Some(i)); }
-        let (over, under) = self.pointer_help_over();
+        if let Some(i) = self
+            .hit
+            .help_held
+            .and_then(|id| self.tree.node_index.get(&id).copied())
+            .filter(|&i| self.node_help_text(i).is_some())
+        {
+            return (OverRef::Forced(self.help_target_ref(i, None)), Some(i));
+        }
+        let (over, under) = self.pointer_help_over_ref();
         // With the pointer on no help element, the one the keyboard focused shows its own.
-        if matches!(over, Over::Nothing | Over::Away) && self.help_look().on_focus && self.kbd.focus.keyboard()
+        if matches!(over, OverRef::Nothing | OverRef::Away)
+            && self.help_look().on_focus
+            && self.kbd.focus.keyboard()
             && let Some(i) = self.focused_index()
-            && self.allowed(i) && !self.subtree_exiting(i)
+            && self.allowed(i)
+            && !self.subtree_exiting(i)
         {
             let link = self.link_focus().filter(|&k| self.help_text(i, Some(k)).is_some());
             if link.is_some() || self.node_help_text(i).is_some() {
-                return (Over::Focused(target(i, link)), Some(i));
+                return (OverRef::Focused(self.help_target_ref(i, link)), Some(i));
             }
         }
         (over, under)
     }
 
-    /// What the pointer is over for the tooltip.
-    fn pointer_help_over(&self) -> (Over, Option<usize>) {
+    /// What the pointer is over for the tooltip (borrowed, zero-alloc).
+    fn pointer_help_over_ref(&self) -> (OverRef<'_>, Option<usize>) {
         // A menu is up or about to open and has the pointer: the element it came from keeps
         // its tooltip hidden.
-        if !self.host.popups.is_empty() { return (self.pointer.help.state.target().cloned().map_or(Over::Away, Over::Covered), None); }
-        let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y)) else { return (Over::Away, None) };
-        let target = |i: usize, link| Target { path: self.tree.nodes[i].path.to_string(), link };
+        if !self.host.popups.is_empty() {
+            return (
+                self.pointer
+                    .help
+                    .state
+                    .target()
+                    .map_or(OverRef::Away, |t| OverRef::Covered(TargetRef::from_target(t))),
+                None,
+            );
+        }
+        let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y)) else {
+            return (OverRef::Away, None);
+        };
         // While moving layout holds hover, the tooltip keeps its element, and nothing sliding
         // under the pointer starts a wait.
         if self.held_hover().is_some() {
-            let kept = self.pointer.help.state.target().and_then(|t| Some((self.hover_live(&t.path)?, t.link)));
-            return kept.map_or((Over::Nothing, None), |(i, k)| (Over::Help(target(i, k), (x, y)), Some(i)));
+            let kept = self
+                .pointer
+                .help
+                .state
+                .target()
+                .and_then(|t| Some((self.hover_live(&t.path)?, t.link)));
+            return kept.map_or((OverRef::Nothing, None), |(i, k)| {
+                (OverRef::Help(self.help_target_ref(i, k), (x, y)), Some(i))
+            });
         }
-        let Some((i, link, reaches)) = self.help_under(x, y) else { return (Over::Nothing, None) };
-        let at = target(i, link);
+        let Some((i, link, reaches)) = self.help_under(x, y) else {
+            return (OverRef::Nothing, None);
+        };
+        let at = self.help_target_ref(i, link);
         // A press holds the pointer: a drag across other elements starts no tooltip.
-        if self.pointer.captured() && self.pointer.help.state.target() != Some(&at) {
-            return (Over::Nothing, None);
+        if self.pointer.captured()
+            && !self.pointer.help.state.target().is_some_and(|t| t.matches(at))
+        {
+            return (OverRef::Nothing, None);
         }
-        if reaches { (Over::Help(at, (x, y)), Some(i)) } else { (Over::Covered(at), None) }
+        if reaches {
+            (OverRef::Help(at, (x, y)), Some(i))
+        } else {
+            (OverRef::Covered(at), None)
+        }
     }
 
     /// The parts of help element `h`'s rect `r` that nothing interactive drawn over it (not
@@ -447,6 +579,8 @@ impl RuntimeCore {
 
     /// After `build`'s hits: track the rest, show or hide the tooltip and draw it.
     pub(in crate::runtime) fn update_help(&mut self) {
+        self.pointer.help.instances_start = self.instances.len();
+        self.pointer.help.fade_in_unsettled = false;
         self.pointer.help.regions.clear();
         self.pointer.help.drawn_surfaces = [None, None];
         if self.pointer.native_help(self.commit.defaults.help.is_some()) {
@@ -464,9 +598,11 @@ impl RuntimeCore {
             self.pointer.help.state = Tip::Idle;
             self.pointer.help.drawn = None;
             self.pointer.help.leaving = None;
+            self.pointer.help.instances_end = self.instances.len();
             return;
         }
-        let (over, under) = self.help_over();
+        let (over_ref, under) = self.help_over_ref();
+        let over = over_ref.into_owned();
         let look = self.help_look();
         let over_link = match &over {
             Over::Help(t, _) | Over::Covered(t) | Over::Focused(t) | Over::Forced(t) => t.link,
@@ -519,12 +655,19 @@ impl RuntimeCore {
                     let icons = if link.is_none() { self.node_help_icons(i, text.len()) } else { Vec::new() };
                     let d = Drawn { text, icons, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
                     let [x, y, w, h] = self.draw_tooltip(&d);
+                    self.pointer.help.fade_in_unsettled =
+                        motion && (t < 1.0 || (d.scale - 1.0).abs() > 1e-4);
                     self.pointer.help.tip = Some((crate::el::help_words(&d.text).into_owned(), [x, y, w, h]));
                     self.pointer.help.drawn = Some(d);
                 }
             }
         }
-        if self.pointer.tooltip_fading(self.clock, look.fade) { self.schedule_wakes([std::time::Duration::ZERO]); }
+        if motion
+            && let Some(remaining) = self.pointer.tooltip_fade_remaining(self.clock, look.fade)
+        {
+            self.wake_for_tooltip_fade(self.clock + remaining.min(crate::frame::clock::RESUME_STEP));
+        }
+        self.pointer.help.instances_end = self.instances.len();
     }
 }
 

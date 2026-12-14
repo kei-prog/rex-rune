@@ -19,6 +19,7 @@ impl OverlayCore {
 
     pub(in crate::overlay) fn hide_fading_inner(&mut self, app: &mut dyn OverlayApp, fade: Duration) {
         self.last_pointer = None;
+        self.clear_pinned_display();
         self.reset_frame_hold();
         // Any Fn change the monitor saw reaches the view while it's still shown; the hide
         // then releases what it held.
@@ -89,6 +90,8 @@ impl OverlayCore {
             live.reset_damage();
             #[cfg(target_os = "macos")]
             if let Some(pacing) = &mut live.pacing { pacing.stop(); }
+            #[cfg(target_os = "windows")]
+            live.compositor_pace.stop();
         }
         app.set_live_visible(false);
         self.backoff_step(crate::window::BackoffEvent::Lapsed);

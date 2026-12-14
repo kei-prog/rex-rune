@@ -108,7 +108,7 @@ pub(crate) struct ReconcileStats {
 
 /// Explicit state machine governing viewport-first lazy invalidation and bounded offscreen
 /// reconciliation. Zero heap bytes when [`Self::Clean`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) enum ReconcileState {
     /// Every row in `extents` matches the active layout environment (`!extents.has_stale()`).
     #[default]
@@ -119,7 +119,7 @@ pub(super) enum ReconcileState {
 }
 
 /// Active state for an in-progress lazy reconciliation generation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct PendingReconcile {
     pub(super) generation: u32,
     pub(super) approx: StaleApprox,
@@ -375,7 +375,33 @@ impl VirtualList {
             || self.heights_cache.estimates.has_stamp()
             || self.heights_cache.is_pending()
             || self.heights_cache.measured_count > 0;
-        let use_lazy = ctx.same_keys
+        let pending_prefix_matches = match &self.heights_cache.reconcile {
+            ReconcileState::Pending(p) => {
+                heights.is_none_or(|h| {
+                    p.known_mode == LayerSyncMode::Deferred
+                        && PendingReconcile::layer_matches(
+                            p.known_key,
+                            p.known_id,
+                            &p.known_reads,
+                            h.id(),
+                            heights_key,
+                            ctx.allow_unchanged_skip,
+                        )
+                }) && estimates.is_none_or(|e| {
+                    p.estimates_mode == LayerSyncMode::Deferred
+                        && PendingReconcile::layer_matches(
+                            p.estimates_key,
+                            p.estimates_id,
+                            &p.estimates_reads,
+                            e.id(),
+                            estimates_key,
+                            ctx.allow_unchanged_skip,
+                        )
+                })
+            }
+            ReconcileState::Clean => false,
+        };
+        let use_lazy = (ctx.same_keys || (ctx.appended_from.is_some() && pending_prefix_matches))
             && !ctx.force_eager
             && grid_cols == 0
             && rows > LAZY_RECONCILE_THRESHOLD

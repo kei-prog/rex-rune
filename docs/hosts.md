@@ -56,7 +56,11 @@ An `ssh://` host is reached by forwarding the Rex server's Unix socket on that
 machine to a local one with `ssh -L` (OpenSSH's Unix-socket forwarding, so only
 `sshd` is needed there). Unless the endpoint names the socket
 (`ssh://user@host/run/rex/server.sock`), the client first asks the machine where
-it is: the path `rex server status --autostart=false` prints, then the login
+it is. It runs `rex server status --json --autostart=false` directly and reads
+the primary Unix listener or Unix endpoint. This works on a Rex gateway that
+accepts Rex commands without a POSIX shell. If Rex is missing or reports no
+usable socket, a shell lookup tries the path `rex server
+status --autostart=false` prints, then the login
 user's own server (`$XDG_RUNTIME_DIR/rex/server.sock` on Linux,
 `~/Library/Application Support/rex/server.sock` on macOS), then a shared server's
 `/run/rex/server.sock` or `/var/run/rex/server.sock`. If none is a socket, a
@@ -78,6 +82,12 @@ reconnects through a new one like any other disconnect, and the reason `ssh` gav
 (for example "tailnet policy does not permit you to SSH as user …") is shown next
 to Retry. Edit host… shows the `ssh://` endpoint, where the user name and socket
 can be changed.
+
+Normally, the client waits for the remote `cat` to echo a byte before using the
+forward. Closing the client closes the input to `cat` and ends the forward, even
+if the client crashes. If the gateway refuses the command, the client retries
+once with `ssh -N` and closes that forward when it disconnects. This fallback
+lacks the input pipe that ends a normal forward after a crash.
 
 Ordinary attachment uses socket forwarding and never asks Rex to auto-start a
 server. No local Rex executable or Tailscale is required for SSH attachment; your

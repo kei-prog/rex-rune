@@ -7,7 +7,7 @@
 //! remembers the exact [`VirtualParkEnv`] under which its `measured` heights were laid out
 //! (stored inside `VirtualList::heights_cache`) rather than the unmount commit's environment.
 //! On native targets, periodic active `CommitState::trim_unused(now_s)` sweeps also expire parked
-//! tables aged `>= MemoCache::COLD_MAX_AGE_SECS` (`15 s`) and shrink slack buffer capacity while
+//! tables aged `>= MemoCache::COLD_MAX_AGE_SECS` and shrink slack buffer capacity while
 //! leaving mounted `CommitState::virtuals` intact. All parked tables are flushed immediately on
 //! `CommitState::rest()` and `CommitState::clear_memo()`.
 
@@ -17,13 +17,15 @@ use crate::el::virtual_list::{VirtualList, VirtualParkEnv};
 use crate::runtime::HashMap;
 
 /// Maximum number of recently-unmounted virtual tables retained across tabs.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 64;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 16;
 
 /// Upper bound on total row keys held across all parked virtual tables.
 pub(in crate::runtime) const RECENT_VIRTUALS_MAX_KEYS: usize = 65_536;
 
 /// Clock stamp of a parked [`VirtualList`] for native `TrimUnused` age expiry.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ParkedAt {
     /// Parked during `apply` or `prune_exited` before `commit` stamps it with `now_clock()`.
@@ -35,7 +37,6 @@ enum ParkedAt {
     Unstamped,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl ParkedAt {
     #[inline]
     fn from_clock(now_s: f64) -> Self {
@@ -43,16 +44,16 @@ impl ParkedAt {
     }
 }
 
+#[derive(Clone)]
 struct ParkedVirtual {
     path: Box<str>,
     list: VirtualList,
-    #[cfg(not(target_arch = "wasm32"))]
     parked_at: ParkedAt,
 }
 
 /// Small oldest-first LRU cache of recently-unmounted [`VirtualList`] tables (newest at back),
 /// plus temporary non-committing probe paths rolled back in `CommitState::discard_measured`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RecentVirtuals {
     entries: VecDeque<ParkedVirtual>,
     total_keys: usize,
@@ -86,7 +87,6 @@ impl RecentVirtuals {
         self.entries.push_back(ParkedVirtual {
             path: path.into_boxed_str(),
             list,
-            #[cfg(not(target_arch = "wasm32"))]
             parked_at: ParkedAt::Pending,
         });
     }
@@ -97,9 +97,6 @@ impl RecentVirtuals {
     /// their expiry. No-op on `wasm32`, which has no periodic `TrimUnused` sweep.
     #[inline]
     pub(in crate::runtime) fn stamp_pending(&mut self, now_s: f64) {
-        #[cfg(target_arch = "wasm32")]
-        let _ = now_s;
-        #[cfg(not(target_arch = "wasm32"))]
         if !self.entries.is_empty() {
             let stamp = ParkedAt::from_clock(now_s);
             for entry in &mut self.entries {
@@ -110,7 +107,7 @@ impl RecentVirtuals {
         }
     }
 
-    /// Evicts parked virtual tables aged `>= MemoCache::COLD_MAX_AGE_SECS` (`15 s`) at `now_s`
+    /// Evicts parked virtual tables aged `>= MemoCache::COLD_MAX_AGE_SECS` at `now_s`
     /// during sustained active drawing (`RestEffect::TrimUnused`) and shrinks `VecDeque` and
     /// `probe_paths` slack capacity (releasing backing storage completely when empty).
     ///
@@ -118,7 +115,6 @@ impl RecentVirtuals {
     /// (for example `prune_exited` finishing an exit transition during loop-only frames) is
     /// stamped with `now_s` on its first sweep so it stays warm for that grace window and expires
     /// on the next.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
         if now_s.is_finite() && !self.entries.is_empty() {
             let mut kept_keys = 0usize;
@@ -150,7 +146,6 @@ impl RecentVirtuals {
         self.shrink_slack();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn shrink_slack(&mut self) {
         if self.entries.is_empty() {
             if self.entries.capacity() > 0 {
@@ -188,6 +183,19 @@ impl RecentVirtuals {
         self.total_keys = self.total_keys.saturating_sub(entry.list.keys.len());
         entry.list.mark_restored(horizontal, env);
         Some(entry.list)
+    }
+
+    /// Snapshots all parked entries if at least one matches `matches`, so an isolated
+    /// `RetainedRegion` splice that restores a parked list can roll back atomically on fallback.
+    pub(in crate::runtime) fn snapshot_if_any_under(
+        &self,
+        mut matches: impl FnMut(&str) -> bool,
+    ) -> Option<Self> {
+        if self.entries.iter().any(|e| matches(&e.path)) {
+            Some(self.clone())
+        } else {
+            None
+        }
     }
 
     /// Records a temporary `VirtualList` inserted into `CommitState::virtuals` by a

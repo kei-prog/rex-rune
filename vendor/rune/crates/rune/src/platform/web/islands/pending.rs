@@ -24,12 +24,17 @@ pub(crate) struct PendingIsland {
     pub(super) preserve_host_focus: bool,
     pub(super) keep_awake: bool,
     pub(super) confirm_leave: bool,
+    pub(super) ambient_period: Option<std::time::Duration>,
+    pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
+    pub(super) gpu: Option<crate::render::Gpu>,
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
     pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
     pub(super) on_ready: Option<OnWindow>,
-    /// `App::on_frame_encoded` of an island made from its own `App`.
+    /// `App::on_frame_encoded` (independent `App` island) or `WebIsland::on_frame_encoded`
+    /// (shared-state sibling island).
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     pub(super) shared: Arc<SharedCore>,
@@ -93,7 +98,11 @@ pub(crate) fn pending_from_app<S: 'static>(
     let preserve_host_focus = app.preserve_host_focus;
     let keep_awake = app.keep_awake;
     let confirm_leave = app.confirm_leave;
+    let ambient_period = app.ambient_period;
+    let unfocused_period = app.unfocused_period;
+    let cpu_first = app.cpu_first;
     let gpu_loss_policy = app.gpu_loss_policy;
+    let gpu = app.gpu.take();
     let font_urls = std::mem::take(&mut app.font_urls);
     let late_font_urls = std::mem::take(&mut app.late_font_urls);
     let on_demand_fonts = std::mem::take(&mut app.on_demand_fonts);
@@ -130,7 +139,11 @@ pub(crate) fn pending_from_app<S: 'static>(
         preserve_host_focus,
         keep_awake,
         confirm_leave,
+        ambient_period,
+        unfocused_period,
+        cpu_first,
         gpu_loss_policy,
+        gpu,
         font_urls,
         late_font_urls,
         on_demand_fonts,
@@ -165,13 +178,24 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let click_through_empty = island.click_through_empty;
     let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
+    let cpu_first = super::super::web_math::cpu_canvas::resolve_island_cpu_first(island.cpu_first, defaults.cpu_first);
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
         island.on_frame_drawn.take().map(|f| f as crate::frame::encoded::OnFrameDrawn<S>);
+    let on_frame_encoded = island.take_frame_encoded();
+    let redraw_key = island.redraw_key.take();
     let shared_for_app = shared.clone();
     let spec_fonts = defaults.fonts;
     let start: StartFn = Box::new(move |_fonts, viewport, env, wake, live_wake| {
-        let sibling = SharedIslandRuntime::new_sibling(state, defaults, &island, viewport, env, live_wake);
+        let (sibling, observability) = SharedIslandRuntime::start_sibling(
+            state,
+            defaults,
+            &mut island,
+            viewport,
+            env,
+            live_wake,
+            redraw_key,
+        );
         let dummy_shared = Arc::new(crate::app::Shared::<()>::default());
         let menus = crate::native_menu::MenuGuard::attach(&dummy_shared, false);
         let shortcuts = crate::shortcuts::Guard::attach(&dummy_shared, wake, false, false);
@@ -185,7 +209,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
             menus,
             shortcuts,
             fonts: spec_fonts,
-            observability: crate::frame::stage::new_host_observability(Default::default(), None),
+            observability,
             prewarm_shaders: Vec::new(),
         }
     });
@@ -202,12 +226,16 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         preserve_host_focus,
         keep_awake,
         confirm_leave: false,
+        ambient_period: None,
+        unfocused_period: None,
+        cpu_first,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
+        gpu: None,
         font_urls: Vec::new(),
         late_font_urls: Vec::new(),
         on_demand_fonts: Vec::new(),
         on_ready,
-        on_frame_encoded: None,
+        on_frame_encoded,
         on_gpu_fallback: None,
         shared,
         independent_shared: false,
@@ -240,9 +268,10 @@ pub fn mount_island<S: 'static>(
     app.canvas_id = Some(canvas_id.clone());
     app.full_viewport = false;
     app.web_document = false;
+    let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
     let pending = pending_from_app(
-        canvas_id.clone(),
         canvas_id,
+        window_key,
         app,
         island_handle.inner.clone(),
         true,

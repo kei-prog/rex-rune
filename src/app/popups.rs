@@ -298,20 +298,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     let k = palette.kit();
     let panel = s.panel.as_ref().expect("list panel");
     let sessions = matches!(panel.kind, PanelKind::Picker(true) | PanelKind::Hosts(_));
-    // Context menus (a pane's, a tab's, a sidebar session's) share one shape.
-    let pane = matches!(
-        panel.kind,
-        PanelKind::Pane
-            | PanelKind::Layer
-            | PanelKind::Session
-            | PanelKind::Host(_)
-            | PanelKind::Window
-            | PanelKind::Pinned(_)
-            | PanelKind::SlotMenu(_)
-            | PanelKind::WorkspaceSplitMenu
-            | PanelKind::WorkspaceRow(_)
-            | PanelKind::AddToWorkspace(_)
-    );
+    let pane = panel.is_context_menu();
     let entries = s.entries();
     let nested = pane && entries.iter().any(|entry| submenu(&entry.action));
     let commands = matches!(panel.kind, PanelKind::Picker(false));

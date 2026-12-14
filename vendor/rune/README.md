@@ -1,7 +1,7 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`b3adba15d0eb32dd64ba5c50f0e19fefbb53b4d7` (MIT, see `LICENSE`). Its `Cargo.toml`
+`8de8c1c31b394a2c3b8b6ffd0a31381d52175556` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
 The other Rune crates and four of upstream's five registry patches (`winit`,
@@ -14,11 +14,19 @@ patches. Rex overrides just
 in Rune's git source (see #271 below).
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `svg`, `tooling` and
-`x11`. It leaves Hunspell, Rune's default embedded fonts and `pdf-preview` off.
-`b3adba15` keeps the same defaults as `541435f0`. The opt-in `exr` and `heif`
-decoders stay off. Rune's workspace now requires `libc` 0.2.190 or later
-([#6552](https://github.com/anomalyco/rune/pull/6552)). Both inherited
-entries use that floor and Rex already locks 0.2.191.
+`x11`. At `1830f3f9`, [#6792](https://github.com/anomalyco/rune/pull/6792)
+gates native raster codecs and colour conversion behind features. Rex now
+names `bmp`, `gif`, `icc`, `ico`, `jpeg`, `png` and `webp` explicitly to keep the
+native support it had at `b3adba15`. PNG also covers app icons, clipboard
+images and bitmap strikes in fonts. Hunspell, Rune's embedded fonts,
+`pdf-preview`, `speech`, `exr` and `heif` stay off.
+At `8de8c1c3`, the only new default is `svg-raster`
+([#6822](https://github.com/anomalyco/rune/pull/6822)). Rex enables it
+alongside `svg` to follow Rune's icon rendering, including embedded bitmaps.
+Previously `svg` alone drew only vectors. The set of registry patches and
+the six shader inputs to `rune-paint` are unchanged. The patched `winit`
+now handles X11 focus requests across mapping ([#6970](https://github.com/anomalyco/rune/pull/6970)).
+
 Since [#6053](https://github.com/anomalyco/rune/pull/6053), `rune-media` is
 optional. Rex drops `ogg-audio`, which previously pulled in `macos-media`
 and its AVFoundation and CoreMedia playback/recording links. Rex uses no
@@ -109,6 +117,15 @@ and `fast_exit_hide_after_last` opt-in unused. Rune still hides windows before
 `src/app/exit.rs` stops the workers and hands a restart to `exec`. A successful
 `exec` never returns to Rune to hide them later.
 
+At `1830f3f9`, [#6726](https://github.com/anomalyco/rune/pull/6726)
+guards foreign Wayland objects when the display dies and changes event-loop
+teardown order. Rex keeps its existing fast exit and restart path. The headless
+CLI (`--snap`) can fall back to CPU painting on software-GL-only hosts
+([#6810](https://github.com/anomalyco/rune/pull/6810)). Rex's
+`REX_TEST_SNAP_DIR` tests still use the GPU camera path. The D-Bus probe retry in
+[#6791](https://github.com/anomalyco/rune/pull/6791) belongs to `rune-notify`.
+Rex uses its own notification worker and does not link that crate.
+
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
 expand `workspace = true` in its `Cargo.toml` from upstream's workspace table,
 replace internal path dependencies (including the renamed AccessKit adapters)
@@ -125,51 +142,45 @@ button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`.
 
-At `b3adba15` all 145 selected tests passed with `--profile test-quick` and
-`RUST_MIN_STACK=16777216`. With that profile's default test-thread stack,
-`tooling::window_tests::headless_chrome_overlay_follows_dynamic_titlebar_changes`
-overflowed on both unpatched and patched Rune on x86_64 Linux. All seven
-unpatched `cold_tests` passed. In
-`el::tx::cold_tests::default_tx_is_small_and_boxes_nothing`, `Tx` measured
-384 bytes both ways, below the 400-byte ceiling. Another 89 tests passed
-covering glyphs, blur, partial redraw, retained textures, scroll copies,
-macOS launch policy and quit order. The patched crate also checks for
-`wasm32-unknown-unknown` with and without default features.
+At `8de8c1c3`, 207 selected tests passed on patched Rune on x86_64 Linux with
+`--profile test-quick`, `RUST_MIN_STACK=16777216` and one test thread. The run includes the
+400-byte `Tx` size guard, the mixed-script baseline test, dead Wayland display
+teardown, headless CPU captures, embedded frames and explicit frame latency.
+To reproduce it, add `mark_display_dead headless_cpu throttle_pacing_tests
+windows_pacing_tests event_loop_tests frame_latency embed_frame` to the filters above.
+Keep the larger stack for
+the headless titlebar tests. Run in Rune's workspace because the standalone
+manifest has no registry patches for dependencies such as `parley_engine`.
 
-`runtime::tests::row_baseline::system_text_scale_and_mixed_scripts_stay_baseline_aligned_and_secure_omits_tree_baseline`
-(upstream [#4621](https://github.com/anomalyco/rune/pull/4621), picked up by
-the `text_scale` filter), which failed on unpatched `9917f7d5` by comparing
-Latin and CJK baselines in the machine's installed fonts, also passes at
-`b3adba15`. Checking these tests needs an upstream checkout with the patches
-applied: alone, `vendor/rune/crates/rune/Cargo.toml` has no `[patch]` table and
-cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
-Close-only layout, one of these tests passed alone but failed in the set, even
-with one test thread, so keep the bus out.
+Pristine Rune passed 203 of 204. Only the desktop layout test failed:
+it saw no buttons instead of the expected three. Rex's GSettings guard
+skips the fallback read without a bus. The patched run also includes
+three extra `window::present` tests. With `runtime::input::help::` added,
+pristine passed 254 of 257 and patched passed 258 of 260. The HiDPI
+keycap and scaled tooltip fade assertions failed on both. For `a11y::`
+alone, both had 396 passes, six failures and one ignored test. All
+patched failures reproduced at the same locations on pristine Rune.
 
-Rex's [#271](https://github.com/shuv1337/rex-rune/issues/271) (rows a scroll
-brings into view stay missing from the accessibility tree) was not in this
-crate. A scrolled-only turn in `a11y_update` (`src/a11y/tree.rs`) goes to
-`scroll::scrolled`, which sends the scroll viewport's new transform and bounds
-and leaves its rows alone, as it should: rows are in the viewport's content
-space, so a scroll never changes one (a full walk sends the same rows, which
-is why a later commit, focus change or resize never helped). Rows under an
-`El::a11y_clip` viewport are not affected either: their clip is in the stamp's
-`clip_geometry`, so a scroll under one takes the full walk. The rows went
-missing in AccessKit's AT-SPI adapter, which re-filters only the nodes an
-update changed, while `common_filter` keeps a clipping node's child only when
-it is inside (or next to a visible sibling inside) the node's bounding box:
-rows a scroll brought in were listed as children but never registered on
-D-Bus. Rune's adapter at `b3adba15` is unchanged from `541435f0`. All five
-regressions still fail against upstream with only the test hunks and the
+Rex's [#271](https://github.com/shuv1337/rex-rune/issues/271) concerns
+rows that scroll into view but remain unreadable through AT-SPI. A viewport
+transform can change which rows are visible without changing every row's
+bounds in content space. AccessKit's AT-SPI adapter only re-filters changed
+nodes, so newly visible rows could appear in a child list without ever
+being registered on D-Bus. Rune's adapter at `8de8c1c3` is unchanged from
+`1830f3f9`. All five regressions still fail against upstream with only the
+test hunks and the
 `collect::<Vec<_>>()` annotation needed by the upstream spelling test.
 Rex carries the same fix.
+
+The patched Rune crate also checks for `wasm32-unknown-unknown` with and
+without default features.
 
 ## Local patches
 
 - **Newly scrolled-in rows on AT-SPI (#271), outside this crate:** this
   crate is unchanged for it; the fix is in
   [`vendor/rune-accesskit-atspi-common`](../rune-accesskit-atspi-common/REX-RUNE.md),
-  Rune's internal adapter at `b3adba15` plus a re-filter of a clipping node's
+  Rune's internal adapter at `8de8c1c3` plus a re-filter of a clipping node's
   children when its bounds or transform change. The root `Cargo.toml` patches
   the adapter in Rune's git source, so a Rune bump
   re-makes that copy from the new revision (or drops it once Rune's own copy
@@ -213,6 +224,8 @@ Rex carries the same fix.
   [#5561](https://github.com/anomalyco/rune/pull/5561).
   At `541435f0`, the same initializer keeps the new `wall_time_ns` reading
   from [#6337](https://github.com/anomalyco/rune/pull/6337).
+  At `8de8c1c3`, it also keeps `double_click_interval`
+  ([#6859](https://github.com/anomalyco/rune/pull/6859)).
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
   including paced overlays, and AutoVsync otherwise by default. Rune's
@@ -222,12 +235,25 @@ Rex carries the same fix.
   (`auto`, `fifo`, `fifo-relaxed`, `mailbox`, `immediate`) overrides that
   choice only for native top-level windows. Creation, recovery, reattachment
   and Windows CPU-to-GPU handover use the capabilities Rune already queried.
-  Embedded surfaces and overlays always keep upstream policy.
+  Embedded surfaces, overlays and Wayland popups ignore `RUNE_PRESENT_MODE`.
+  Drop this patch once Rex adopts Rune's handling of the variable
+  ([rex-rune #373](https://github.com/shuv1337/rex-rune/issues/373)).
+  At `8de8c1c3`, [#6915](https://github.com/anomalyco/rune/pull/6915)
+  reads the same variable for all these surfaces, rejects `auto`, accepts
+  extra aliases and silently falls back to AutoNoVsync for unsupported
+  Immediate or AutoVsync for other unsupported modes. Rex warns once and
+  keeps the surface's automatic choice, including Wayland Mailbox.
+  Use only Rex's reader. In `src/window/surface/policy.rs` the upstream
+  parser remains for its tests. Pass `None` for the upstream environment
+  mode and apply Rex's override after Rune resolves the builder, `RUNE_VSYNC`,
+  frame latency and optional Windows compositor clock. The embedding host's
+  `surface_config_with_latency` goes through `surface_config_with_present_mode`
+  to `surface_config_scoped` with `top_level = false`.
   The Rex-only `src/window/present.rs` implements the override;
   `src/window/surface.rs` and the `top_level` field of upstream's shared
   `SurfaceParams` in `src/window/surface/setup.rs` scope it: native windows set
   it in `src/window/host/create/{gpu,surface}.rs` and
-  `src/window/host/gpu_loss.rs`. In `src/overlay/surface.rs`, both a shared
+  `src/window/host/gpu_loss.rs`. In `src/overlay/surface/attach.rs`, both a shared
   GPU and its replacement use the same setup with `top_level: false`.
   `src/window/win32/handover.rs` imports `surface_config_scoped`; the
   CPU-to-GPU handover in `src/window/win32/handover/thread.rs` calls it
@@ -255,12 +281,10 @@ Rex carries the same fix.
   ([#4442](https://github.com/anomalyco/rune/pull/4442)) never touches the
   present mode.
   Upstream [#4710](https://github.com/anomalyco/rune/pull/4710) (`1eee23ec`)
-  adds `WideColorBlend` and moves the configuration body into
-  `surface_config_with_blend`, so that is now the wrapper passing
-  `top_level = false` and `surface_config_scoped` takes the blend beside
-  `top_level`; `surface_config_with` is upstream's own again, and the patched
-  imports in `setup.rs` and `handover.rs` name `surface_config_scoped` in its
-  place. Upstream [#4666](https://github.com/anomalyco/rune/pull/4666)
+  adds `WideColorBlend`. Today, `surface_config_with_blend` calls the same
+  latency wrapper as embedded hosts with Rune's default latency. The native
+  setup and Windows handover paths call `surface_config_scoped` directly.
+  Upstream [#4666](https://github.com/anomalyco/rune/pull/4666)
   (`186a1b87`) adds a second Windows handover setup, a plain HWND swap chain
   for WARP (`prepare_warp_hwnd`); it configures the same native window, so it
   also calls `surface_config_scoped` with `top_level = true`. Rune-owned
@@ -334,6 +358,12 @@ Rex carries the same fix.
 
 ## Retired patches
 
+- **Tooltip image uploads in release builds:** at `1830f3f9` Rex compared
+  `dirty_epoch()` around `update_help()` because `ImageAtlas::copies` was
+  debug-only ([#6829](https://github.com/anomalyco/rune/issues/6829)).
+  [#6836](https://github.com/anomalyco/rune/pull/6836) (`f325d3fdd`) keeps
+  that counter in optimized builds. At `8de8c1c3` the entire
+  `src/runtime/frame/idle_paint.rs` is upstream's again.
 - **Live text without reflow keeps off the layout store** (carried at
   `4d37ba9d` only): upstream [#4818](https://github.com/anomalyco/rune/pull/4818)
   made `FrameState::latch_live` (`src/runtime/motion/live_latch.rs`) read every

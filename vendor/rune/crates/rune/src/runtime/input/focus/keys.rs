@@ -266,6 +266,7 @@ impl RuntimeCore {
                 .any(|p| nodes[p].scroll.is_some())
         };
         cold.scroll_offsets.iter().any(|r| hits_ancestor_viewport(&r.key))
+            || cold.scroll_flings.iter().any(|(k, _)| hits_ancestor_viewport(k))
             || cold.scroll_bottom.iter().any(|(k, _)| hits_ancestor_viewport(k))
             || cold.scroll_pages.iter().any(|(k, ..)| hits_ancestor_viewport(k))
             || cold.scroll_stops.iter().any(|k| hits_ancestor_viewport(k))
@@ -393,6 +394,9 @@ impl RuntimeCore {
     /// `shown`: the focus highlight was visible before this key arrived.
     pub(in crate::runtime) fn focus_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, shown: bool, layer_scope: Option<usize>, tx: &mut Tx) -> FocusKeyOutcome {
         use FocusKeyOutcome::{Handled, Ignored};
+        if tx.key_modifier_state.hyper() || tx.key_modifier_state.xkb_meta() {
+            return Ignored;
+        }
         // WAI-ARIA Select-Only Combobox: Alt+Down opens a focused combobox popup.
         if ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo || ev.mods.shift) && ev.key == Key::Down {
             let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else { return Ignored; };

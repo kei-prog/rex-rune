@@ -409,7 +409,7 @@ impl RuntimeCore {
 
     /// The viewport keyed (or pathed) `key`, or the nearest one around it, that scrolls
     /// horizontally (`x`) or vertically (`y`).
-    fn scroll_viewport_on(&self, key: &str, x: bool, y: bool) -> Option<usize> {
+    pub(in crate::runtime) fn scroll_viewport_on(&self, key: &str, x: bool, y: bool) -> Option<usize> {
         let i = self.tree.nodes.iter().enumerate()
             .position(|(i, n)| n.named(key) && !self.subtree_exiting(i))
             .or_else(|| self.highlight_target_in(&self.tree.nodes, None, key).map(|(i, _)| i))?;
@@ -497,7 +497,7 @@ impl ScrollState {
     /// A hand, its momentum or a glide is moving the content this frame: what
     /// [`ElementInfo::scrolling`](crate::ElementInfo) reports for everything inside.
     pub(crate) fn moving(&self) -> bool {
-        self.scrolling() || self.glide().is_some() || self.mode.wheel().is_some() || self.x.carried()
+        self.scrolling() || self.glide().is_some() || self.mode.wheel().is_some() || self.x.carried() || self.coast_elastic[0] || self.coast_elastic[1]
     }
 
     /// It follows its content's bottom.
@@ -557,7 +557,7 @@ impl ScrollState {
     }
 
     /// A hand or an app put the offset where it is.
-    pub(in crate::runtime) fn moved(&mut self) { self.user_direct = true; let _ = mode::step(&mut self.mode, mode::Event::Moved); }
+    pub(in crate::runtime) fn moved(&mut self) { self.user_direct = true; self.frame_scroll_motion = true; let _ = mode::step(&mut self.mode, mode::Event::Moved); }
 
     /// A `keep_on_screen` / `scroll_anchor` / `give_way` follow adjusted the offset.
     pub(in crate::runtime) fn keep_moved(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Moved); }
@@ -573,7 +573,7 @@ impl ScrollState {
     }
 
     /// The viewport was concealed: nothing moved it, whatever a hand did before.
-    pub(in crate::runtime) fn still(&mut self) { self.user_direct = false; self.user_scrolling = false; let _ = mode::step(&mut self.mode, mode::Event::Still); }
+    pub(in crate::runtime) fn still(&mut self) { self.user_direct = false; self.user_scrolling = false; self.frame_scroll_motion = false; let _ = mode::step(&mut self.mode, mode::Event::Still); }
 
     /// Follow the bottom from here (a pinned viewport keeps how its end last stepped).
     pub(in crate::runtime) fn pin(&mut self) {
@@ -646,6 +646,7 @@ impl ScrollState {
     /// Records an anchor-preserving vertical offset shift (points) so stationary rows keep their
     /// sub-pixel snap phase across reflow, `keep_on_screen`, `scroll_anchor`, and fold adjustments.
     pub(in crate::runtime) fn note_anchor_shift(&mut self, delta: f64) {
+        self.frame_keep_y += delta;
         let _ = self.snap_phase.step(SnapEvent::AnchorShift(delta));
     }
 

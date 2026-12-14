@@ -41,7 +41,6 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
         .zip(&fresh_rt.tree.nodes)
         .enumerate()
     {
-        assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
@@ -77,7 +76,10 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
             a.path
         );
     }
-    assert_eq!(memo_rt.hit.hits, fresh_rt.hit.hits, "{step}: hit rects");
+    fn hit_paths<S: 'static>(rt: &Runtime<S>) -> Vec<(&str, [f32; 4])> {
+        rt.hit.hits.iter().map(|&(id, r)| (rt.tree.nodes[rt.tree.node_index[&id]].path.as_str(), r)).collect()
+    }
+    assert_eq!(hit_paths(memo_rt), hit_paths(fresh_rt), "{step}: hit rects");
     let bytes_a: &[u8] = bytemuck::cast_slice::<Instance, u8>(&memo_rt.instances);
     let bytes_b: &[u8] = bytemuck::cast_slice::<Instance, u8>(&fresh_rt.instances);
     assert_eq!(bytes_a, bytes_b, "{step}: paint instances must match");
@@ -358,6 +360,7 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
         },
     );
     assert_eq!(rt_m.commit.memo.parked.len(), 1);
+    let splices_before_inert = rt_m.commit.memo.parked.splice_count();
     step_both(
         &mut rt_m,
         &mut rt_f,
@@ -373,29 +376,56 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
     );
     assert_eq!(
         rt_m.commit.memo.parked.splice_count(),
-        0,
+        splices_before_inert,
         "inherited flatten mismatch must invalidate parked entry"
     );
 }
 
 #[test]
 fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
+    #[derive(Clone)]
+    struct MultiTabState {
+        active_tab: usize,
+        blocks_per_tab: usize,
+    }
+    fn multi_tab_view(s: &MultiTabState, _: &mut Cx<MultiTabState>) -> El {
+        let tab = s.active_tab;
+        let blocks = (0..s.blocks_per_tab).map(|b| {
+            memo(format!("cap-t{tab}-b{b}"), (tab, b), || {
+                col()
+                    .w_full()
+                    .children((0..15usize).map(|k| el().size(4.0, 4.0).key(format!("n-{k}"))))
+            })
+        });
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .children(blocks)
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!((MAX_PARKED_SUBTREES, MAX_PARKED_NODES, super::MAX_PARKED_BYTES), (1_024, 65_536, 12 << 20));
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!((MAX_PARKED_SUBTREES, MAX_PARKED_NODES, super::MAX_PARKED_BYTES), (16, 16_384, 2 << 20));
+
+    // Use 64 lightweight 16-node memos per tab on desktop (4 on mobile) so tab switches exceed
+    // `MAX_PARKED_SUBTREES` while staying under `COLD_GRACE_COMMITS`, `MAX_PARKED_NODES`, and `MAX_PARKED_BYTES`.
+    let blocks_per_tab = if MAX_PARKED_SUBTREES > 32 { 64 } else { 4 };
+    let total_tabs = MAX_PARKED_SUBTREES / blocks_per_tab + 2;
     let mut rt = Runtime::new(
-        TabState {
-            use_memo: true,
+        MultiTabState {
             active_tab: 0,
-            tab_outer_ver: 0,
-            tick: 0,
-            inert: false,
+            blocks_per_tab,
         },
-        tab_view,
+        multi_tab_view,
         (480.0, 360.0),
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
 
-    // Cycle across more tabs than `MAX_PARKED_SUBTREES`.
-    for tab in 1..=(MAX_PARKED_SUBTREES + 4) {
+    // Cycle across more subtrees than `MAX_PARKED_SUBTREES`.
+    for tab in 1..=total_tabs {
         rt.update(|s, tx| {
             tx.instant();
             s.active_tab = tab;
@@ -404,6 +434,8 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
         assert_eq!(rt.commit.layout.live_count(), rt.tree.nodes.len());
         assert!(rt.commit.memo.parked.len() <= MAX_PARKED_SUBTREES);
         assert!(rt.commit.memo.parked.total_nodes() <= MAX_PARKED_NODES);
+        assert!(rt.commit.memo.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
+        assert!(rt.commit.memo.parked.lease_bytes() <= super::MAX_PARKED_BYTES);
     }
     assert_eq!(rt.commit.memo.parked.len(), MAX_PARKED_SUBTREES);
     if procwatch::gauges_enabled() {
@@ -424,7 +456,7 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
         s.active_tab = 0;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.commit.memo.parked.len(), 1);
+    assert_eq!(rt.commit.memo.parked.len(), blocks_per_tab);
     rt.commit.clear_memo();
     assert_eq!(rt.commit.memo.parked.len(), 0);
     assert_eq!(rt.commit.memo.parked.total_nodes(), 0);
@@ -443,14 +475,14 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
             s.active_tab = 2;
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.commit.memo.parked.len(), 1);
+        assert_eq!(rt.commit.memo.parked.len(), blocks_per_tab);
         let now_s = rt.core().memo_cold_clock();
         rt.commit
             .memo
             .trim_unused(now_s + crate::memo::MemoCache::COLD_MAX_AGE_SECS - 1.0);
         assert_eq!(
             rt.commit.memo.parked.len(),
-            1,
+            blocks_per_tab,
             "entry younger than COLD_MAX_AGE_SECS stays parked"
         );
         rt.commit
@@ -832,8 +864,8 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.memo.parked.len(), 1);
-    let single_bytes = rt.commit.memo.parked.total_bytes();
-    assert!(single_bytes > 0);
+    let single_accounted = rt.commit.memo.parked.accounted_bytes();
+    assert!(single_accounted > rt.commit.memo.parked.total_bytes());
     rt.commit.evict_memo_prefix("tab-0");
     assert_eq!(
         rt.commit.memo.parked.len(),
@@ -841,18 +873,17 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
         "evict_prefix prunes parked snapshot"
     );
 
-    // Enforce tight byte budget: allows one tab, evicts oldest when second tab parks, and
-    // rejects snapshots exceeding the budget entirely.
-    rt.commit
-        .memo
-        .parked
-        .set_max_bytes_for_test(Some(single_bytes.saturating_add(256)));
+    // Enforce tight byte budget including deque capacity: allows one tab, evicts oldest when
+    // second tab parks, keeps lease_bytes() <= budget, and rejects oversized snapshots outright.
+    let tight_budget = single_accounted.saturating_add(256);
+    rt.commit.memo.parked.set_max_bytes_for_test(Some(tight_budget));
     rt.update(|s, tx| {
         tx.instant();
         s.active_tab = 2;
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.memo.parked.len(), 1);
+    assert!(rt.commit.memo.parked.lease_bytes() <= tight_budget);
     rt.update(|s, tx| {
         tx.instant();
         s.active_tab = 3;
@@ -863,7 +894,8 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
         1,
         "byte budget must evict oldest parked subtree"
     );
-    assert!(rt.commit.memo.parked.total_bytes() <= single_bytes.saturating_add(256));
+    assert!(rt.commit.memo.parked.accounted_bytes() <= tight_budget);
+    assert!(rt.commit.memo.parked.lease_bytes() <= tight_budget);
 
     // Direct `MemoCache::rest()` flushes parked subtrees even without calling `Runtime::rest()`.
     rt.commit.memo.rest();
@@ -906,4 +938,61 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
         0,
         "stale outgoing text_epoch coinciding with unmount must not park"
     );
+}
+#[test]
+fn warm_nine_tab_switching_drops_text_layouts_on_park_and_splices_cleanly() {
+    let init = |use_memo| TabState { use_memo, active_tab: 0, tab_outer_ver: 0, tick: 0, inert: false };
+    let mut rt_m = Runtime::new(init(true), tab_view, (480.0, 360.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(init(false), tab_view, (480.0, 360.0), Env::new(true, 1.0));
+    step_both(&mut rt_m, &mut rt_f, 0.0, "warm9-init-0", |_| {});
+
+    for tab in 1..9 {
+        step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, &format!("warm9-visit-{tab}"), |rt| {
+            rt.update(|s, tx| { tx.instant(); s.active_tab = tab; });
+        });
+    }
+    assert_eq!(rt_m.commit.memo.parked.len(), 8);
+    assert_eq!(
+        rt_m.commit.memo.parked.retained_text_layout_count(),
+        0,
+        "parked subtrees must drop Rc<Layout<Ink>> clones so TextSystem::trim_unused is never pinned"
+    );
+    assert!(rt_m.commit.memo.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
+    assert!(rt_m.commit.memo.parked.lease_bytes() <= super::MAX_PARKED_BYTES);
+    let splices0 = rt_m.commit.memo.parked.splice_count();
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "warm9-return-0", |rt| {
+        rt.update(|s, tx| { tx.instant(); s.active_tab = 0; });
+    });
+    assert!(rt_m.commit.memo.parked.splice_count() > splices0);
+
+    // Single-line `CustomTextLayout` also drops its layout on park while parking cleanly.
+    use crate::text::{CaretSide, CaretStop, LineEnd, MeasuredLine, MeasuredText, TextMeasureRequest, TextMeasurer, VisualCluster};
+    struct HeavyClusterMeasurer;
+    impl TextMeasurer for HeavyClusterMeasurer {
+        fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+            let clusters = (0..2500usize).map(|k| VisualCluster { bytes: 0..1, x: (k as f32)..(k as f32 + 1.0) }).collect();
+            let carets = (0..2500usize).map(|k| CaretStop { byte: 0, side: CaretSide::Downstream, x: k as f32 }).collect();
+            Some(MeasuredText {
+                lines: vec![MeasuredLine {
+                    bytes: 0..req.display.len(), end: LineEnd::EndOfText, top: 0.0, height: 16.0,
+                    baseline: 12.0, advance: 40.0, full_advance: 40.0, clusters, carets,
+                }],
+            })
+        }
+    }
+    let ts = crate::text::TextSystem::with_config(
+        crate::text::FontConfig::new().measurer(std::rc::Rc::new(HeavyClusterMeasurer)),
+    );
+    let view = |tab: &usize, _: &mut Cx<usize>| {
+        let t = *tab;
+        col().key("root").w_full().h_full().child(memo(format!("ct-{t}"), t, || {
+            col().w_full().child(text("x").key("heavy")).children((0..15usize).map(|k| el().size(4.0, 4.0).key(format!("p-{k}"))))
+        }))
+    };
+    let mut rt_c = Runtime::with_text(0usize, view, (240.0, 120.0), Env::new(true, 1.0), ts);
+    rt_c.frame(0.0);
+    rt_c.update(|t, tx| { tx.instant(); *t = 1; });
+    rt_c.frame(1.0 / 60.0);
+    assert_eq!(rt_c.commit.memo.parked.len(), 1, "subtree still parks after dropping oversized custom layout");
+    assert_eq!(rt_c.commit.memo.parked.retained_text_layout_count(), 0, "multi-cluster CustomTextLayout > 64 KiB must drop");
 }

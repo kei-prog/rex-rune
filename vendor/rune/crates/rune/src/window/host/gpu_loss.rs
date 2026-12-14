@@ -295,6 +295,7 @@ impl Host {
             wide_color_blend: self.wide_color_blend,
             wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
+            present_mode: self.present_mode,
             frame_latency: crate::window::window_frame_latency(self.frame_latency, &window),
             prewarm_effects: self.prewarm_effects,
             prewarm_shaders: &prewarm_shaders,
@@ -373,10 +374,13 @@ impl Host {
             }
             w.native.slot.reset();
             w.native.dxgi_present.reset();
+            if let Some((gpu, _)) = self.gpu.as_ref() {
+                w.configure_compositor_pace(gpu.backend());
+            }
             w.native.mode.rebind();
         }
         #[cfg(target_os = "macos")]
-        { w.native.present = present; w.native.prime.stop(); w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady; w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.note_surface_configured(); }
+        { w.native.present = present; w.native.prime.stop(); w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady; w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.native.metal_alpha.reset(); w.note_surface_configured(); }
         self.sync_window_backdrop(true);
         true
     }

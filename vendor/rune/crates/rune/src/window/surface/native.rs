@@ -53,6 +53,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
     /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.
     pub(in crate::window) copy_src: super::MetalCopySrc,
+    /// Dynamic `CompositeAlphaMode::PostMultiplied` state for `El::native_view_under` on opaque windows.
+    pub(in crate::window) metal_alpha: super::MetalAlpha,
     /// Coalesced, generation-scoped completion wake for native Metal GPU-slot backpressure.
     pub(in crate::window) slot_wake: super::MetalSlotWake,
     /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
@@ -188,6 +190,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) drag_sync: crate::platform::win32::DragHitSync,
     /// Whether other windows cover it whole, as the last frame that looked found (`look`).
     pub(in crate::window) look: crate::window::win32::look::Look,
+    /// Opt-in Win11 `DCompositionWaitForCompositorClock` pacer and `FlipSequentialGuard`.
+    pub(in crate::window) compositor_pace: crate::window::win32::compositor_pace::CompositorPace,
     /// Whether its swap chain can take the next frame (`slot`).
     pub(in crate::window) slot: crate::window::win32::slot::Slot,
     /// DXGI swap-chain presentation timestamp tracker for `App::on_frame_presented`.

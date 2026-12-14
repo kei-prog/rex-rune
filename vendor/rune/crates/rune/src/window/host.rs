@@ -117,6 +117,8 @@ pub(crate) struct Host {
     pub(in crate::window) wide_color_depth: crate::WideColorDepth,
     /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
+    /// Explicit swap-chain presentation mode override (`App::present_mode`, default `None`).
+    pub(in crate::window) present_mode: Option<wgpu::PresentMode>,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,
     pub(in crate::window) native_handle: WindowHandle,
@@ -131,6 +133,8 @@ pub(crate) struct Host {
     pub(in crate::window) pacing_config: PacingConfig,
     /// Shown, hidden or closed for good; `win` holds the window while it has one.
     pub(in crate::window) life: Life,
+    /// Index of this host in `Windows::hosts`.
+    pub(in crate::window) slot: usize,
     /// False for windows `App::window` added: they live as long as the loop, never keep it.
     pub(in crate::window) keeps_loop: bool,
     pub(in crate::window) geometry: SpecGeometry,
@@ -155,6 +159,8 @@ pub(crate) struct Host {
     pub(in crate::window) closed_for_quit_cleanup: bool,
     /// Whether a turn is inside `App::turn_scope` now.
     pub(in crate::window) turn: any_host::Turn,
+    /// Per-turn accessibility gating and `FrameStage::A11y` attribution state.
+    pub(in crate::window) a11y_turn: events::A11yTurnState,
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
     pub(in crate::window) _incoming: crate::open_url::incoming::Listeners,
     pub(in crate::window) release_gpu: bool,
@@ -162,7 +168,7 @@ pub(crate) struct Host {
     pub(in crate::window) cpu_first: crate::CpuFirst,
     pub(in crate::window) keyboard_dispatch: crate::KeyboardDispatch,
     pub(in crate::window) pointer_dispatch: crate::PointerDispatch,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(in crate::window) resize_sync: crate::ResizeSync,
     /// Per-window terminal GPU-loss state (`App::gpu_loss_policy`).
     pub(in crate::window) terminal_loss: crate::render::loss_latch::TerminalLoss,
@@ -227,6 +233,11 @@ pub(crate) struct Host {
     pub(in crate::window) started: bool,
     pub(in crate::window) clock: FrameClock,
     pub(in crate::window) idle: bool,
+    /// Re-entrancy guard held across `Host::draw_with`.
+    pub(in crate::window) in_draw: bool,
+    /// Re-entrancy guard held across macOS synchronous non-live-resize transaction draws.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) in_sync_resize_draw: bool,
     /// Non-blocking redraw hold armed by `Tx::hold_frame` while waiting for an off-thread reply.
     pub(in crate::window) frame_hold: super::state::FrameHoldState,
     /// Whether the renderer holds what it gives back at rest (`rest`).
@@ -265,7 +276,7 @@ pub(crate) struct Host {
     /// Present times of every window this host opens while tracing.
     #[cfg(target_os = "macos")]
     pub(in crate::window) present_log: Option<Arc<crate::frame::present_time::metal::Log>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(in crate::window) frame_wake: Waker,
 }
 

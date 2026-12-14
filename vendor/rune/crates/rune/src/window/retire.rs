@@ -213,14 +213,7 @@ impl Retire<Weak<Gpu>> {
         detail: ResidencyDetail,
     ) -> Option<LayerSurfacePools> {
         let wid = rt.residency_window_id();
-        let watch_resource_drop = !all
-            && !gpu.is_lost()
-            && crate::window::rest::should_poll_after_resource_drop(
-                gpu.backend(),
-                gpu.vendor(),
-                true,
-            );
-        let before = watch_resource_drop.then(|| renderer.gpu_resource_usage_for(wid));
+        let before = (!all && !gpu.is_lost()).then(|| renderer.gpu_resource_usage_for(wid));
         // Poll once (non-blocking) at idle rest on macOS (retiring completed Metal command
         // buffers, drawables, and `Keep` texture/buffer references at zero GPU-wait cost) or
         // when recyclable oversized chunks are in flight; ordinary Windows/Linux surfaces skip
@@ -229,6 +222,7 @@ impl Retire<Weak<Gpu>> {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+        renderer.core.sync_atlas_used_rows(&rt.text.atlas);
         let released_damage = renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
         let after = (!all).then(|| renderer.gpu_resource_usage_for(wid));
         let dropped_resources = before
@@ -240,22 +234,12 @@ impl Retire<Weak<Gpu>> {
             // trimming; what is still in flight retires on a later turn.
             self.retire_now(gpu, now);
             renderer.trim_uploads();
-        } else if released_damage {
-            // Dropping the full-window retained damage texture at visible idle rest schedules one
-            // non-blocking poll (and deferred retry if still in flight) so DX12/Vulkan/iOS release
-            // its VRAM while idle without polling on empty rests.
+        } else if released_damage || dropped_resources {
+            // Dropping retained damage, backdrop copies, blur pyramids, spare layers, or atlas
+            // textures at visible idle rest schedules one non-blocking poll (and deferred retry if
+            // still in flight) across all backends/vendors so DX12/Vulkan/Metal triage deferred
+            // destructions and return GPU memory to the OS while idle without polling empty rests.
             self.retire_now(gpu, now);
-        } else if !gpu.is_lost()
-            && crate::window::rest::should_poll_after_resource_drop(
-                gpu.backend(),
-                gpu.vendor(),
-                dropped_resources,
-            )
-        {
-            // Dropping spare layers, backdrops, staging chunks, or atlas textures on Intel DX12
-            // (where `EncoderPoll::Periodic` skips per-frame polling between ticks) runs one
-            // non-blocking poll so wgpu-core triages deferred destructions immediately.
-            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
         republish_residency(renderer, rt, detail, after)
     }
@@ -289,6 +273,41 @@ impl Retire<Weak<Gpu>> {
         }
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
+        let after = renderer.gpu_resource_usage_for(wid);
+        let dropped_resources = before
+            .as_ref()
+            .is_some_and(|b| gpu_resources_dropped(b, &after));
+        if !gpu.is_lost()
+            && crate::window::rest::should_poll_after_resource_drop(
+                gpu.backend(),
+                gpu.vendor(),
+                dropped_resources,
+            )
+        {
+            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+        }
+        republish_residency(renderer, rt, detail, Some(after))
+    }
+
+    /// Post-close spare layer trim (`Tx::request_cold_trim`): trims `Layers::spare` down to the
+    /// warm floor (`<= 1 MiB` SDR / `<= 2 MiB` HDR, `<= 4` targets discrete or `<= 2` on iGPUs),
+    /// polls once non-blockingly on Intel DX12 if GPU targets dropped, and republishes residency.
+    pub(crate) fn trim_spare_to_warm(
+        &mut self,
+        gpu: &Arc<Gpu>,
+        renderer: &mut Renderer,
+        rt: &mut RuntimeCore,
+        detail: ResidencyDetail,
+    ) -> Option<LayerSurfacePools> {
+        let wid = rt.residency_window_id();
+        let watch_resource_drop = !gpu.is_lost()
+            && crate::window::rest::should_poll_after_resource_drop(
+                gpu.backend(),
+                gpu.vendor(),
+                true,
+            );
+        let before = watch_resource_drop.then(|| renderer.gpu_resource_usage_for(wid));
+        renderer.trim_spare_to_warm();
         let after = renderer.gpu_resource_usage_for(wid);
         let dropped_resources = before
             .as_ref()

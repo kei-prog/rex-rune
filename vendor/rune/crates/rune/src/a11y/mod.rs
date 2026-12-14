@@ -28,6 +28,9 @@ mod aria_tests;
 mod auto_complete_tests;
 #[cfg(test)]
 mod checked_tests;
+pub(crate) mod covered;
+#[cfg(test)]
+mod covered_tests;
 #[cfg(test)]
 mod current_tests;
 #[cfg(test)]
@@ -83,188 +86,31 @@ pub(crate) fn install_macos_app_accessibility() {
 pub(crate) fn macos_assistive_client_active() -> bool { macos::assistive_client_active() }
 #[cfg(all(not(feature = "accessibility"), target_os = "macos"))]
 pub(crate) fn macos_assistive_client_active() -> bool { false }
+
+/// Whether the OS reports an active screen reader (VoiceOver / Switch Control /
+/// `AXEnhancedUserInterface` on macOS, `SPI_GETSCREENREADER` on Windows, or AT-SPI
+/// `ScreenReaderEnabled` on Linux); `AXManualAccessibility`-only tools return `false`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn system_screen_reader_active() -> bool {
+    #[cfg(all(feature = "accessibility", target_os = "macos"))]
+    return macos::screen_reader_active();
+    #[cfg(all(feature = "accessibility", target_os = "windows"))]
+    return crate::platform::win32::screen_reader();
+    #[cfg(all(feature = "accessibility", target_os = "linux"))]
+    return unix::screen_reader_active();
+    #[allow(unreachable_code)]
+    false
+}
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
 mod unix;
 #[cfg(all(feature = "accessibility", target_os = "windows"))]
 mod windows;
 
+mod announcement;
+pub(crate) use announcement::Announcement;
+#[cfg(test)]
+use announcement::MAX_QUEUED_PER_LANE;
 pub use roles::intern_role;
-
-/// Maximum pending announcements retained per politeness lane behind the active slot.
-/// Bounding each lane independently keeps memory `O(1)` under bursty handlers while ensuring
-/// polite traffic can never evict assertive alerts.
-const MAX_QUEUED_PER_LANE: usize = 8;
-
-/// `Tx::announce`'s window-scoped live-region state, which draws nothing.
-///
-/// Within an undelivered frame/delivery cycle, `LiveRegion::Assertive` preempts an undelivered
-/// `LiveRegion::Polite` slot (pushing the displaced message back to the front of its polite lane),
-/// and additional announcements queue in bounded per-politeness FIFO lanes (`Assertive` strictly
-/// ahead of `Polite`). Native `a11y_update` drains one announcement per update so asynchronous
-/// assistive clients (UIA, AT-SPI, TalkBack) can read the active node before it advances. `said`
-/// flips parity on each delivered transition so repeating the same words still changes the name.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Announcement {
-    text: String,
-    how: crate::LiveRegion,
-    said: u32,
-    at: Option<crate::time::Instant>,
-    delivered: bool,
-    frame_sealed: bool,
-    pending_assertive: std::collections::VecDeque<String>,
-    pending_polite: std::collections::VecDeque<String>,
-}
-
-impl Default for Announcement {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            how: crate::LiveRegion::Off,
-            said: 0,
-            at: None,
-            delivered: true,
-            frame_sealed: false,
-            pending_assertive: std::collections::VecDeque::new(),
-            pending_polite: std::collections::VecDeque::new(),
-        }
-    }
-}
-
-impl Announcement {
-    pub(crate) fn say(&mut self, text: String, how: crate::LiveRegion, consumer_active: bool) {
-        if how == crate::LiveRegion::Off || text.trim().is_empty() {
-            return;
-        }
-        let now = crate::time::now();
-        // When no accessibility consumer is active and a full frame has completed since the prior
-        // batch, start a fresh batch so headless `accessibility_tree()` snapshots reflect later
-        // frames instead of pinning an un-drained earlier announcement.
-        if !consumer_active && self.frame_sealed {
-            self.pending_assertive.clear();
-            self.pending_polite.clear();
-            self.install(text, how, now);
-            return;
-        }
-        self.frame_sealed = false;
-        if self.delivered {
-            if self.has_queued() {
-                self.enqueue(text, how);
-                self.at = Some(now);
-            } else {
-                self.install(text, how, now);
-            }
-            return;
-        }
-        if how == crate::LiveRegion::Assertive && self.how == crate::LiveRegion::Polite {
-            let displaced = std::mem::replace(&mut self.text, text);
-            if self.pending_polite.len() < MAX_QUEUED_PER_LANE {
-                self.pending_polite.push_front(displaced);
-            }
-            self.how = crate::LiveRegion::Assertive;
-            self.at = Some(now);
-            return;
-        }
-        self.enqueue(text, how);
-        self.at = Some(now);
-    }
-
-    fn install(&mut self, text: String, how: crate::LiveRegion, now: crate::time::Instant) {
-        self.text = text;
-        self.how = how;
-        self.said = self.said.wrapping_add(1);
-        self.at = Some(now);
-        self.delivered = false;
-        self.frame_sealed = false;
-    }
-
-    fn enqueue(&mut self, text: String, how: crate::LiveRegion) {
-        let lane = match how {
-            crate::LiveRegion::Assertive => &mut self.pending_assertive,
-            crate::LiveRegion::Polite => &mut self.pending_polite,
-            crate::LiveRegion::Off => return,
-        };
-        while lane.len() >= MAX_QUEUED_PER_LANE {
-            lane.pop_front();
-        }
-        lane.push_back(text);
-    }
-
-    pub(crate) fn said(&self) -> u32 { self.said }
-
-    pub(crate) fn has_queued(&self) -> bool {
-        !self.pending_assertive.is_empty() || !self.pending_polite.is_empty()
-    }
-
-    pub(crate) fn mark_delivered(&mut self) {
-        self.delivered = true;
-    }
-
-    pub(crate) fn seal_frame(&mut self) {
-        self.frame_sealed = true;
-    }
-
-    /// Promotes the next queued announcement (`Assertive` before `Polite`, FIFO within each lane)
-    /// once the active slot has been delivered. Returns `true` when promoted.
-    pub(crate) fn advance_if_delivered(&mut self) -> bool {
-        if !self.delivered {
-            return false;
-        }
-        let next = self
-            .pending_assertive
-            .pop_front()
-            .map(|text| (text, crate::LiveRegion::Assertive))
-            .or_else(|| {
-                self.pending_polite
-                    .pop_front()
-                    .map(|text| (text, crate::LiveRegion::Polite))
-            });
-        let Some((text, how)) = next else {
-            return false;
-        };
-        self.install(text, how, crate::time::now());
-        true
-    }
-
-    /// Drains unseen active and queued announcements in priority order (`Assertive` before
-    /// `Polite`) for hosts with independent per-politeness live regions (web DOM mirror).
-    #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn drain_pending_for_cursor(
-        &mut self,
-        cursor: &mut u32,
-    ) -> Vec<(String, crate::LiveRegion)> {
-        if self.said == *cursor && !self.has_queued() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        if self.said != *cursor {
-            if let Some(item) = self.words() {
-                out.push(item);
-            }
-            self.delivered = true;
-        }
-        while self.advance_if_delivered() {
-            if let Some(item) = self.words() {
-                out.push(item);
-            }
-            self.delivered = true;
-        }
-        *cursor = self.said;
-        out
-    }
-
-    /// Said in the last moments: a reader that attached as it was said should still hear it.
-    pub(crate) fn recent(&self) -> bool {
-        self.at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
-    }
-
-    /// The live region's name and politeness, if anything was said. Every other call ends in
-    /// a zero-width space, which readers don't speak, so a repeat still changes the name.
-    pub(crate) fn words(&self) -> Option<(String, crate::LiveRegion)> {
-        if self.text.trim().is_empty() { return None; }
-        let mark = if self.said.is_multiple_of(2) { "\u{200B}" } else { "" };
-        Some(([self.text.as_str(), mark].concat(), self.how))
-    }
-}
 
 /// An action queued by an adapter handler: a standard AccessKit [`ActionRequest`] or a per-axis
 /// scroll-offset update (`None` leaves that axis untouched at its live runtime offset).
@@ -592,40 +438,83 @@ impl AccessibilityLink {
     /// [`throttle::SYNC_INTERVAL`] (80 ms), while urgent changes (activation, held announcements,
     /// user input commits, live-text updates, focus/proxy-focus/caret moves, modal/`a11y_modal`
     /// toggles, live-region updates, `Tx::announce`) and motion/streaming settling flush at once.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(test)]
+    #[inline]
     pub(super) fn update_paced(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
         throttle: &mut throttle::State,
         now: crate::time::Instant,
     ) -> Option<TreeUpdate> {
+        self.update_paced_with_interval(rt, throttle, now, throttle::SYNC_INTERVAL)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn update_paced_with_interval(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        throttle: &mut throttle::State,
+        now: crate::time::Instant,
+        interval: std::time::Duration,
+    ) -> Option<TreeUpdate> {
         self.adopt(rt);
         if !rt.a11y_active() || self.has_pending_reset() {
             throttle.reset();
             return None;
         }
-        let motion = rt.a11y_motion_active();
-        let streaming = rt.a11y_streaming_active();
+        let live_visible = rt.live_visible();
+        if live_visible {
+            rt.reset_covered_a11y();
+        }
+        let dragging = rt.pointer_captured() || rt.is_app_dragging() || rt.has_active_drag_out();
         let view = rt.semantic_view();
+        let mut streaming = live_visible && tree::streaming_active(view);
+        let mut motion = live_visible && view.non_streaming_motion_active();
+        let commit_free_streaming = streaming
+            && !tree::has_pending_commit(view)
+            && !matches!(*throttle, throttle::State::Holding { .. });
+        let dirty = tree::dirty_state_for_turn(view, dragging);
+        if commit_free_streaming {
+            // Preserve an active post-commit streaming cooldown across interleaved commit-free
+            // frames (both quiet and urgent) so subsequent streaming commits still pace against
+            // `interval` instead of converting `Cooldown` into `Defer` and bypassing backoff.
+            if matches!(*throttle, throttle::State::Cooldown { last_sync } if now < last_sync + interval)
+                && !dirty.urgent_semantic_dirty
+            {
+                return None;
+            }
+            if !(dirty.urgent_semantic_dirty && matches!(*throttle, throttle::State::Cooldown { .. })) {
+                motion = true;
+                streaming = false;
+            }
+        }
         let settling_motion = !motion
             && !streaming
             && matches!(
                 *throttle,
-                throttle::State::Cooldown { .. } | throttle::State::Holding { .. }
+                throttle::State::Defer { .. }
+                    | throttle::State::Cooldown { .. }
+                    | throttle::State::Holding { .. }
             );
         let event = if !motion
             && !streaming
             && !settling_motion
             && tree::is_background_poll_commit(view)
         {
-            let urgent = tree::poll_commit_urgent(view);
-            throttle::Event::PollCommit { now, urgent }
+            throttle::Event::PollCommit {
+                now,
+                urgent: dirty.urgent_semantic_dirty,
+            }
         } else {
-            let urgent = *throttle != throttle::State::Rest && rt.a11y_urgent();
+            let urgent = if motion {
+                dirty.urgent_semantic_dirty
+            } else {
+                *throttle != throttle::State::Rest && tree::urgent_from_dirty(view, dirty)
+            };
             throttle::Event::Turn { now, motion, streaming, urgent }
         };
         let mut sync = false;
-        for throttle::Effect::SyncNow in throttle::step(throttle, event) {
+        for throttle::Effect::SyncNow in throttle::step_with_interval(throttle, event, interval) {
             sync = true;
         }
         if !sync {
@@ -633,12 +522,38 @@ impl AccessibilityLink {
         }
         self.update(rt)
     }
+
+    /// Runs paced tree building and `dispatch`, recording the full combined
+    /// `update_paced_with_interval + dispatch` duration into `last_sync_dur` so
+    /// [`throttle::adaptive_interval`] reflects total accessibility work.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn sync_paced_with(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        throttle: &mut throttle::State,
+        last_sync_dur: &mut std::time::Duration,
+        mut now_fn: impl FnMut() -> crate::time::Instant,
+        dispatch: impl FnOnce(&crate::runtime::RuntimeCore, TreeUpdate),
+    ) -> bool {
+        let interval = throttle::adaptive_interval(*last_sync_dur);
+        let sync_start = now_fn();
+        if let Some(update) = self.update_paced_with_interval(rt, throttle, sync_start, interval) {
+            dispatch(rt, update);
+            let finished_at = now_fn();
+            *last_sync_dur = finished_at.saturating_duration_since(sync_start);
+            throttle.record_sync_finished(finished_at);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// One surface's platform adapter.
 pub(crate) struct Adapter {
     link: AccessibilityLink,
     throttle: throttle::State,
+    last_sync_dur: std::time::Duration,
     #[cfg(all(feature = "accessibility", target_os = "windows"))]
     inner: windows::Adapter,
     #[cfg(all(feature = "accessibility", target_os = "macos"))]
@@ -655,10 +570,10 @@ impl Adapter {
         let link = AccessibilityLink::with_wake(wake);
         #[cfg(all(feature = "accessibility", target_os = "windows"))]
         return windows::Adapter::new(window, Activation(link.shared.clone()), Actions(link.shared.clone()))
-            .map(|inner| Adapter { link, throttle: throttle::State::default(), inner });
+            .map(|inner| Adapter { link, throttle: throttle::State::default(), last_sync_dur: std::time::Duration::ZERO, inner });
         #[cfg(all(feature = "accessibility", target_os = "macos"))]
         return macos::Adapter::new(window, Activation(link.shared.clone()), Actions(link.shared.clone()))
-            .map(|inner| Adapter { link, throttle: throttle::State::default(), inner });
+            .map(|inner| Adapter { link, throttle: throttle::State::default(), last_sync_dur: std::time::Duration::ZERO, inner });
         #[cfg(all(feature = "accessibility", target_os = "linux"))]
         return Self::surface(link);
         #[allow(unreachable_code)]
@@ -679,7 +594,7 @@ impl Adapter {
     fn surface(link: AccessibilityLink) -> Option<Self> {
         let shared = &link.shared;
         let inner = unix::Adapter::new(Activation(shared.clone()), Actions(shared.clone()), Deactivation(shared.clone()));
-        Some(Adapter { link, throttle: throttle::State::default(), inner })
+        Some(Adapter { link, throttle: throttle::State::default(), last_sync_dur: std::time::Duration::ZERO, inner })
     }
 
     #[allow(unused_variables)]
@@ -720,6 +635,9 @@ impl Adapter {
         let queued = self.link.receive(rt, name);
         if !rt.a11y_active() {
             self.throttle.reset();
+            self.last_sync_dur = std::time::Duration::ZERO;
+            #[cfg(all(feature = "accessibility", target_os = "windows"))]
+            self.inner.clear_pending_events();
             #[cfg(all(feature = "accessibility", target_os = "macos"))]
             self.inner.deactivate();
         } else {
@@ -734,47 +652,106 @@ impl Adapter {
     #[cfg(target_os = "windows")]
     pub(crate) fn notify_structure(&self) {
         #[cfg(all(feature = "accessibility", target_os = "windows"))]
-        self.inner.notify(tree::Changes { structure: true, moved: false });
+        self.inner.notify(tree::Changes { structure: true, moved: false }, false, crate::time::now());
     }
 
     /// Wake deadline for a deferred scroll/drag/poll tree update (or Windows/macOS idle
-    /// deactivation lease), so `Host::wake_deadline` flushes even when redraws stop arriving.
+    /// deactivation lease / debounced root WinEvent), so `Host::wake_deadline` flushes even when
+    /// redraws stop arriving.
     pub(crate) fn sync_deadline(&self) -> Option<crate::time::Instant> {
         let throttle = self.throttle.deadline();
         #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         {
-            match (throttle, self.inner.idle_deadline()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
+            let min_opt = |a: Option<crate::time::Instant>, b: Option<crate::time::Instant>| match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+            let due = min_opt(throttle, self.inner.idle_deadline());
+            #[cfg(target_os = "windows")]
+            return min_opt(due, self.inner.pending_win_event_deadline());
+            #[cfg(target_os = "macos")]
+            return due;
         }
         #[cfg(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos"))))]
         throttle
     }
 
-    /// Sends the tree's changes since the last update, pacing non-urgent updates during active
-    /// scroll, drag, streaming, or back-to-back poll commits to [`throttle::SYNC_INTERVAL`].
+    /// True while geometry-only updates are deferred in [`throttle::State::Defer`] waiting for
+    /// active motion to settle.
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.throttle.is_deferred()
+    }
+
+    /// Sends the tree's changes since the last update, deferring geometry-only updates while
+    /// non-streaming motion runs (bounded by [`throttle::MOTION_MAX_DEFER`]) and pacing
+    /// streaming / background poll commits using an adaptive post-sync cooldown measured over
+    /// the full tree-build + platform-dispatch duration.
     pub(crate) fn sync_core(&mut self, rt: &mut crate::runtime::RuntimeCore) {
+        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         let now = crate::time::now();
         #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         if self.inner.try_deactivate_idle(now) {
+            #[cfg(target_os = "windows")]
+            self.inner.clear_pending_events();
             self.throttle.reset();
+            self.last_sync_dur = std::time::Duration::ZERO;
             return;
         }
-        if let Some(update) = self.link.update_paced(rt, &mut self.throttle, now) {
-            self.dispatch(rt, update);
+        let synced = self.link.sync_paced_with(
+            rt,
+            &mut self.throttle,
+            &mut self.last_sync_dur,
+            crate::time::now,
+            |rt, update| {
+                #[cfg(all(
+                    feature = "accessibility",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                ))]
+                self.inner.update(update);
+                #[cfg(all(feature = "accessibility", target_os = "windows"))]
+                self.inner.notify(rt.a11y_changes(), rt.a11y_motion_active(), crate::time::now());
+                #[cfg(not(all(feature = "accessibility", target_os = "windows")))]
+                let _ = rt;
+                #[cfg(not(all(
+                    feature = "accessibility",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                )))]
+                let _ = update;
+            },
+        );
+        if !synced {
+            #[cfg(all(feature = "accessibility", target_os = "windows"))]
+            if rt.a11y_motion_active() {
+                self.inner.defer_pending_events_for_motion();
+            } else {
+                self.inner.flush_pending_events(now);
+            }
         }
     }
 
     fn sync_immediate(&mut self, rt: &mut crate::runtime::RuntimeCore) {
         #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
-        if self.inner.try_deactivate_idle(crate::time::now()) {
+        let now = crate::time::now();
+        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
+        if self.inner.try_deactivate_idle(now) {
+            #[cfg(target_os = "windows")]
+            self.inner.clear_pending_events();
             self.throttle.reset();
+            self.last_sync_dur = std::time::Duration::ZERO;
             return;
         }
         self.throttle.reset();
+        let sync_start = crate::time::now();
         if let Some(update) = self.link.update(rt) {
             self.dispatch(rt, update);
+            self.last_sync_dur = crate::time::now().saturating_duration_since(sync_start);
+        } else {
+            #[cfg(all(feature = "accessibility", target_os = "windows"))]
+            if rt.a11y_motion_active() {
+                self.inner.defer_pending_events_for_motion();
+            } else {
+                self.inner.flush_pending_events(now);
+            }
         }
     }
 
@@ -782,7 +759,7 @@ impl Adapter {
     fn dispatch(&mut self, rt: &crate::runtime::RuntimeCore, update: TreeUpdate) {
         self.send(update);
         #[cfg(all(feature = "accessibility", target_os = "windows"))]
-        self.inner.notify(rt.a11y_changes());
+        self.inner.notify(rt.a11y_changes(), rt.a11y_motion_active(), crate::time::now());
     }
 }
 

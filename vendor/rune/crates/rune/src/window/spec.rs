@@ -573,16 +573,21 @@ impl<S: 'static> WindowSpec<S> {
         /// .unfocused_fps(30.0);
         /// ```
         unfocused_fps(fps: f32);
-        /// Cap the swap chain's frame latency on desktop platforms — macOS, Windows, and desktop
-        /// Unix/Linux (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady
-        /// default `2` across all refresh rates, with explicit `.frame_latency(1)` opt-in for
-        /// auxiliary or rarely-presenting surfaces), like [`App::frame_latency`]. On Wayland
+        /// Cap the swap chain's frame latency on macOS, iOS, Windows, and desktop Unix/Linux
+        /// (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady default `2`
+        /// across all refresh rates, with explicit `.frame_latency(1)` opt-in for auxiliary or
+        /// rarely-presenting surfaces), like [`App::frame_latency`]. On Wayland
         /// frame-callback-paced surfaces with vsync enabled, `.frame_latency(1)` pairs with
-        /// `PresentMode::Fifo` instead of `Mailbox`. Ignored on mobile and the web.
+        /// `PresentMode::Fifo` instead of `Mailbox`. Ignored on Android and the web.
         ///
-        /// With two drawables a frame that runs late waits instead of overlapping the next; at
-        /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
-        /// animating window it is the right trade. Applied at surface creation rather than live.
+        /// On Apple `CAMetalLayer` (iOS and macOS), `.frame_latency(1)` configures double-buffering
+        /// (`maximumDrawableCount = 2`). Under sustained drawable contention during continuous
+        /// animation or scrolling, Core Animation holds the front drawable across display scanout
+        /// past the next vsync boundary, which can halve presentation rate (for example, 60 Hz on a
+        /// 120 Hz ProMotion display or 30 Hz on 60 Hz). Keep `.frame_latency(2)` (the default, 3
+        /// drawables) for smooth continuous animation or scrolling, and reserve `.frame_latency(1)`
+        /// for static or rarely-animating surfaces.
+        /// Applied at surface creation rather than live.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, el};
@@ -617,6 +622,9 @@ impl<S: 'static> WindowSpec<S> {
         /// .vsync(false);
         /// ```
         vsync(enabled: bool);
+        /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`), like
+        /// [`App::present_mode`].
+        present_mode(mode: wgpu::PresentMode);
         /// Keep this window's layout reads across launches, like `App::layout_seed`.
         layout_seed(seed: Option<crate::LayoutSeed>, keep: impl FnMut(crate::LayoutSeed) + 'static);
         /// Render this window on an app-owned `Gpu`, like [`App::with_gpu`].

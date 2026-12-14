@@ -52,7 +52,7 @@ pub(super) use api::IosApp;
 
 struct PendingApp<S: 'static> {
     spec: AppSpec<S>,
-    state: S,
+    state: Box<S>,
     runtime_config: RuntimeConfig<S>,
     observability: crate::frame::stage::WindowObservability,
 }
@@ -62,9 +62,7 @@ pub(super) struct BoxedApp<S: 'static> {
     pub(super) host: Option<LayerHost<S>>,
     shared: Arc<Shared<S>>,
     pub(super) color_scheme: ColorScheme,
-    wide_color: bool,
-    wide_color_blend: crate::WideColorBlend,
-    wide_color_depth: crate::WideColorDepth,
+    surface_config: super::host::IosSurfaceConfig,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
@@ -116,9 +114,7 @@ impl<S: 'static> BoxedApp<S> {
         let remote_notifications = RemoteNotificationHost::from_app(&mut app);
         let color_scheme = app.color_scheme;
         let system_chrome = app.system_chrome;
-        let wide_color = app.wide_color;
-        let wide_color_blend = app.wide_color_blend;
-        let wide_color_depth = app.wide_color_depth;
+        let surface_config = super::host::IosSurfaceConfig::from_app(&app);
         let compositor = app.compositor.take();
         let observability = app.observability.take();
         let on_window = app.on_window.take();
@@ -129,6 +125,7 @@ impl<S: 'static> BoxedApp<S> {
         let on_close = app.on_close;
         let on_quit = app.on_quit;
         let on_edr_headroom = app.on_edr_headroom;
+        let window_key = app.primary_window_key().to_owned();
         let inspect_socket = app.inspect_socket.take();
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         let inspect_deny_input = app.window_options.is_inspect_input_denied();
@@ -139,16 +136,14 @@ impl<S: 'static> BoxedApp<S> {
         Box::new(Self {
             pending: Some(PendingApp {
                 spec,
-                state: *state,
+                state,
                 runtime_config,
                 observability,
             }),
             host: None,
             shared,
             color_scheme,
-            wide_color,
-            wide_color_blend,
-            wide_color_depth,
+            surface_config,
             compositor,
             on_window,
             on_window_released,
@@ -158,7 +153,7 @@ impl<S: 'static> BoxedApp<S> {
             on_close,
             on_quit,
             on_edr_headroom,
-            handle: { let h = WindowHandle::new("main"); h.seed_system_chrome(system_chrome); h },
+            handle: { let h = WindowHandle::new(&window_key); h.seed_system_chrome(system_chrome); h },
             handle_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             system_chrome,
             pending_system_chrome: None,
@@ -309,21 +304,22 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 eff_dark,
                 wake,
                 Some(pending.runtime_config),
-                self.wide_color,
-                self.wide_color_blend,
-                self.wide_color_depth,
+                self.surface_config.wide_color,
+                self.surface_config.wide_color_blend,
+                self.surface_config.wide_color_depth,
+                self.surface_config.frame_latency,
             )
-        }?
-        .with_system_clipboard()
-        .with_observability(pending.observability, Some(self.handle.key()));
+        }?;
+        host.enable_system_clipboard();
+        host.set_observability(pending.observability, Some(self.handle.key()));
         if let Some(compositor) = self.compositor.take() {
-            host = host.with_boxed_compositor(compositor);
+            host.set_boxed_compositor(compositor);
         }
         {
             let rt = host.runtime_mut();
             rt.set_window_key(Some(self.handle.key()));
             rt.core_mut().seed_system_chrome(self.system_chrome);
-            rt.set_wide_color_depth(self.wide_color_depth);
+            rt.set_wide_color_depth(self.surface_config.wide_color_depth);
             picker::enable_host_file_dialogs(rt.core_mut());
             rt.core_mut().host.share_sheets = true;
             rt.set_live_visible(true);
@@ -634,6 +630,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn touch_handle_release(&mut self) { if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().touch_handle_release(); } }
     fn take_text_menu(&mut self) -> Option<PopupShow> { self.host.as_mut()?.runtime_mut().core_mut().take_text_menu() }
+    fn has_open_text_menu(&self) -> bool { self.host.as_ref().is_some_and(|h| h.runtime().core().front_is_text_menu()) }
     fn open_selection_text_menu(&mut self) -> bool { self.host.as_mut().is_some_and(|h| { let (c, mut a) = h.runtime_mut().split_mut(); c.open_selection_text_menu(&mut a) }) }
     fn resolve_text_menu(&mut self, picked: Option<&str>) { if let Some(h) = self.host.as_mut() { let _ = h.runtime_mut().resolve_popup(picked).ok(); h.flush_clipboard(); } }
     fn sample_text_session(&mut self) -> Option<SessionSnapshot> { Some(text_session::sample_runtime(self.host.as_mut()?.runtime_mut().core_mut())) }
@@ -748,6 +745,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown> { self.host.as_mut()?.runtime_mut().core_mut().take_share(waker) }
+    fn take_look_up(&mut self) -> Option<crate::LookUpRequest> { self.host.as_mut()?.runtime_mut().core_mut().host.take_look_up_requests().pop() }
     fn cancel_shares(&mut self) { if let Some(h) = &mut self.host { let (rt, mut app) = h.runtime_mut().split_mut(); rt.cancel_shares(&mut app); } }
     fn take_inspect_socket(&mut self) -> Option<String> { self.inspect_socket.take() }
     fn receive_frame_captures(&mut self) -> bool { self.host.as_mut().is_some_and(LayerHost::receive_frame_captures) }

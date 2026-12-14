@@ -127,10 +127,11 @@ pub(super) struct ScrollStep {
 
 #[inline]
 fn is_scroll_moving(st: &ScrollState, axes_x: bool, axes_y: bool) -> bool {
-    (axes_y && matches!(
+    (axes_y && (matches!(
         st.mode,
         scroll_mode::ScrollMode::Wheel { .. } | scroll_mode::ScrollMode::Glide { .. } | scroll_mode::ScrollMode::Momentum { .. }
-    )) || (axes_x && !matches!(st.x.motion, XMotion::Rest))
+    ) || st.coast_elastic[1]))
+        || (axes_x && (!matches!(st.x.motion, XMotion::Rest) || st.coast_elastic[0]))
 }
 
 #[inline]
@@ -260,6 +261,7 @@ impl RuntimeCore {
             let (axes_x, axes_y) = (vn.scroll_axes.x(), vn.scroll_axes.y());
             let Some(st) = self.scroll.scrolls.get(&vn.id) else { continue };
             if !is_scroll_moving(st, axes_x, axes_y) || st.slack.height() != 0.0 || st.nudge.due().is_some()
+                || st.coast_elastic != [false, false]
                 || !self.paint.seen.get(v).copied().unwrap_or(false)
             {
                 continue;
@@ -353,7 +355,7 @@ impl RuntimeCore {
                     || !m.live.is_empty() || m.handlers.get().is_some_and(|h| h.drawn_rect.is_some() || h.reveal_caret.is_some())
                     || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))
                     || (has_active_tracks && store.is_animating(m.id, rune_motion::prop::OPACITY))
-                    || self.paint.inh_scratch[j].snap_off() || !rec.keep
+                    || self.paint.inh_scratch[j].snap_off() || !rec.keep || sr.contain != 0
                 {
                     ok = false; break;
                 }
@@ -486,7 +488,7 @@ impl RuntimeCore {
         let lists = self.node_lists();
         let slots = &self.paint.keep.cycles.scrolls;
         let track_slots = &self.paint.keep.cycles.track_slots;
-        let scale_f64 = f64::from(self.env.scale * self.zoom());
+        let scale_f64 = f64::from(self.env.scale);
         let land_wheels = !self.wheel_glides();
         let commit_gen = self.commit.commit_gen();
         let mut steps = Vec::with_capacity(slots.len());
@@ -494,7 +496,7 @@ impl RuntimeCore {
             let vn = &self.tree.nodes[v];
             if vn.scroll.is_none() || self.subtree_exiting(v) { continue; }
             let Some(st) = self.scroll.scrolls.get(&vn.id) else { continue };
-            if st.nudge.due().is_some() || st.slack.height() != 0.0 { return Err("motion: a scroll"); }
+            if st.nudge.due().is_some() || st.slack.height() != 0.0 || st.coast_elastic != [false, false] { return Err("motion: a scroll"); }
             let (axes_x, axes_y) = (vn.scroll_axes.x(), vn.scroll_axes.y());
             if !is_scroll_moving(st, axes_x, axes_y) { continue; }
             let slot_idx = slots.iter().position(|sl| sl.node == v && sl.node_id == vn.id).ok_or("motion: a scroll")?;
@@ -562,6 +564,9 @@ impl RuntimeCore {
             }
             if !x_moving && !y_moving { return Err("motion: a scroll"); }
             let s = sl.s;
+            if self.scroll_slot_snap_mode_changed(sl.node_id, (axes_x, axes_y), next_x.motion, next_mode, sl.rigid_gliding, s) {
+                return Err("motion: a scroll");
+            }
             let (next_drawn_y64, next_hold) = if axes_y { st.drawn.draw(next_offset, next_offset, false, s) } else { (st.drawn.y(), st.drawn) };
             let next_drawn_y = next_drawn_y64 as f32;
             let next_drawn_x = if axes_x { grid(next_x.shift() as f32, s) } else { st.drawn_x };

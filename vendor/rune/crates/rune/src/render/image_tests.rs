@@ -69,7 +69,7 @@ fn gpu_emoji_in_text_draws_in_colour() {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
     target.copy(&mut enc);
-    gpu.queue.submit([enc.finish()]);
+    renderer.submit(&gpu.queue, enc);
     let out = target.read(&gpu.device);
     if let Some(path) = std::env::var_os("RUNE_EMOJI_PNG") {
         crate::render::write_png(std::path::Path::new(&path), w, h, &out).unwrap();
@@ -107,7 +107,7 @@ fn an_image_over_its_fill_fades_into_a_soft_edge_like_a_flat_fill() {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
     target.copy(&mut enc);
-    gpu.queue.submit([enc.finish()]);
+    renderer.submit(&gpu.queue, enc);
     let out = target.read(&gpu.device);
     let px = |x: usize, y: usize| out[(y * 100 + x) * 4];
     let (image, flat): (Vec<u8>, Vec<u8>) = (0..24).map(|y| (px(20, y), px(70, y))).unzip();
@@ -147,7 +147,7 @@ fn gpu_static_mips_alpha_clip_and_page_order_match_pixels() {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, [0.0, 0.0, 1.0, 1.0]);
         target.copy(&mut enc);
-        gpu.queue.submit([enc.finish()]);
+        renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
     let pixel = |out: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * 8 + x) * 4..(y * 8 + x + 1) * 4]).unwrap();
@@ -208,7 +208,7 @@ fn gpu_draws_pixels_texel_for_texel_and_follows_new_frames() {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
         target.copy(&mut enc);
-        gpu.queue.submit([enc.finish()]);
+        renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
     let out = draw(&mut rt);
@@ -301,7 +301,7 @@ fn gpu_pixels_fit_letterboxes_and_fill_crops() {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
         target.copy(&mut enc);
-        gpu.queue.submit([enc.finish()]);
+        renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
     let at = |out: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * 4 + x) * 4..(y * 4 + x + 1) * 4]).unwrap();
@@ -393,7 +393,8 @@ fn gpu_empty_middle_shelf_page_drops_texture_on_upload() {
     assert_eq!(renderer.images.len(), 3);
     assert!(renderer.images.iter().all(Option::is_some), "all three pages have GPU textures");
 
-    // Next frame draws only page 2: page 1 frees its CPU buffer and upload_images drops its GPU texture.
+    // Drop page 1's handles and draw only page 2: page 1 frees its CPU buffer and upload_images drops its GPU texture.
+    drop(p1);
     assert_eq!(images.place(&p2, [64.0; 2]), Some(p2_placed));
     images.end_frame();
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
@@ -590,8 +591,8 @@ fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
     assert_eq!(imgs.len(), 2);
     assert_eq!([imgs[0].uv[2], imgs[0].uv[3]], [16.0, 16.0], "Linear uses 16x16 mip");
     assert_eq!([imgs[1].uv[2], imgs[1].uv[3]], [64.0, 64.0], "Nearest requests 64x64 mip 0");
-    assert_eq!(imgs[0].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED);
-    assert_eq!(imgs[1].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_NEAREST);
+    assert_eq!(imgs[0].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_OPAQUE);
+    assert_eq!(imgs[1].params[2] as u32, sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_OPAQUE | sc::IMAGE_FLAG_NEAREST);
     assert!(rt.images.has_slot(big.pixels(), 0));
     assert!(rt.images.has_slot(big.pixels(), 2));
 }

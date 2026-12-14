@@ -9,7 +9,7 @@ mod request;
 #[cfg(test)]
 pub(in crate::window) use release::should_park_released_gpu;
 #[cfg(test)]
-pub(in crate::window) use request::quit_cleanup_hook_core;
+pub(in crate::window) use request::{quit_cleanup_hook_core, should_ask_quit_consent_on_last_window_close};
 pub(in crate::window) use request::should_defer_close_for_quit_cleanup;
 
 impl Host {
@@ -136,6 +136,7 @@ impl Host {
             self.app.user_presence_cancel();
             self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
             self.cancel_window_after_presented();
+            self.app.rt_mut().reset_window_focus();
             self.app.rt_mut().cancel_pointer();
             self.files = FileDrop::default();
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -281,6 +282,11 @@ impl Host {
             // Wayland has no hidden toplevel: unmap by destroying, recreate on open.
             self.notify_window_released();
             self.reset_frame_presented();
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            {
+                self.menus.detach_window();
+                self.app.rt_mut().set_has_native_menubar(false);
+            }
             self.win = None;
             self.clear_native_handle();
             let rt = self.app.rt_mut();
@@ -352,6 +358,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
         self.app.keys_lost();
+        self.app.rt_mut().reset_window_focus();
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]

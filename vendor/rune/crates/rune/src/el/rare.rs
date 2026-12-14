@@ -126,6 +126,14 @@ impl std::ops::DerefMut for ElCold {
     }
 }
 
+/// How a descendant follows the bottom of a growth row. Store the translation
+/// clamp as bits so memo and paint comparisons preserve exact float identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowBottom {
+    Move { min_top_bits: u32 },
+    Stretch,
+}
+
 /// Rarely set element fields (overlays, portals, virtualization, live bindings, scroll/help
 /// extras, native views, materials, custom data, and debug locations) allocated behind
 /// `ElCold::rare` only when populated.
@@ -135,7 +143,7 @@ pub(crate) struct ElRare {
     pub(crate) loop_times: Option<u32>,
     pub(crate) trace_name: Option<&'static str>,
     pub(crate) trace_namespace: Option<(&'static str, &'static str)>,
-    pub(crate) ride_bottom: Option<f32>,
+    pub(crate) ride_bottom: Option<RowBottom>,
     /// A role outside `RoleTag`'s table, read when the tag is `RoleTag::CUSTOM`.
     pub(crate) role: &'static str,
     pub(crate) live: Vec<crate::live::Bound>,
@@ -190,6 +198,8 @@ pub(crate) struct ElRare {
     pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>>,
     /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
     pub(crate) virtual_rows_version: Option<u64>,
+    /// [`El::virtual_rows_prefix_version`](crate::El::virtual_rows_prefix_version), hashed.
+    pub(crate) virtual_rows_prefix_version: Option<u64>,
     /// [`El::virtual_rows_append_only`](crate::El::virtual_rows_append_only).
     pub(crate) virtual_rows_append_only: bool,
     /// [`El::virtual_selection_skip_eager`](crate::El::virtual_selection_skip_eager).
@@ -298,7 +308,7 @@ impl Empty for ElRare {
         },
         growth: None, virtual_estimate: None, virtual_axis: None, virtual_grid: None,
         virtual_grid_full_rows: None,
-        virtual_rows: None, virtual_rows_version: None, virtual_rows_append_only: false,
+        virtual_rows: None, virtual_rows_version: None, virtual_rows_prefix_version: None, virtual_rows_append_only: false,
         virtual_selection_skip_eager: false, virtual_overscan: None, virtual_row_heights: None,
         virtual_row_heights_version: None, virtual_row_estimates: None,
         virtual_row_estimates_version: None, virtual_row_set_pos: None, virtual_row_labels: None,
@@ -429,9 +439,7 @@ impl ElColdSlot {
         let is_memo = match self.0.as_deref()? {
             ElColdSlotInner::Memo(_) => true,
             ElColdSlotInner::Cold(c) => {
-                if c.memo.is_none() {
-                    return None;
-                }
+                c.memo.as_ref()?;
                 false
             }
         };

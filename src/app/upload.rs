@@ -377,6 +377,7 @@ mod tests {
         let folder = scratch::Folder::new("upload");
         let path = folder.join("workspace.json");
         let mut ws = Workspace::new(options, settings, path, handle, None);
+        ws.window_focused = true;
         ws.test_folder = Some(folder);
 
         let (commands, host) = flume::unbounded();

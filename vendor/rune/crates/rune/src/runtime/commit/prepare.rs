@@ -119,6 +119,7 @@ impl RuntimeCore {
             app,
             a11y_active: false,
             a11y_view: None,
+            view_reads: None,
             viewport: size,
             window_size: size,
             viewport_metrics: self.host.viewport_state.resolve(size, self.host.zoom.k, self.keyboard_inset(), self.host.visual_viewport_y),
@@ -126,7 +127,7 @@ impl RuntimeCore {
             content_limits: (None, None),
             caret: None,
             caret_read: false,
-            window_size_read: false,
+            window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state,
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
@@ -134,6 +135,7 @@ impl RuntimeCore {
             edr_headroom_read: false,
             shader_status_reads: Vec::new(),
             network_status_read: false,
+            clock_generation_read: false,
             view_wall_wake: None,
             app_drag_pointer: None,
             app_drag_read: 0,
@@ -172,6 +174,8 @@ impl RuntimeCore {
             released_layouts: &mut released_layouts,
             panic: &mut panic,
             frozen_texts: None,
+            reflow_widths: None,
+            motion: None,
         });
         m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         drop(m.finish(&mut self.text, &Tx::default()));

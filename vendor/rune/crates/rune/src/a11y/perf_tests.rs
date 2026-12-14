@@ -14,7 +14,7 @@ use accesskit::Role;
 use super::AccessibilityLink;
 use super::key_index::Relations;
 use super::tests_support::ak_node;
-use super::throttle::{self, Effect, Event, SYNC_INTERVAL, State};
+use super::throttle::{self, Effect, Event, MOTION_MAX_DEFER, SYNC_INTERVAL, State};
 use crate::edit::TextEdit;
 use crate::{Align, Cx, El, Env, Link, LiveRegion, Runtime, ScrollSpec, Side, TextStyle, TouchPhase, Transition, col, el, rich, row, text, text_input};
 
@@ -427,54 +427,51 @@ fn desktop_throttle_state_machine_paces_motion_and_flushes_urgent_and_settle() {
     assert_eq!(state, State::Rest);
     assert_eq!(state.deadline(), None);
 
-    // First motion frame syncs immediately and enters Cooldown.
+    // First non-urgent motion frame defers without firing Frame-0 SyncNow or an 80 ms timer;
+    // deadline() exposes strictly the 1000 ms safety cap.
     let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t0, motion: true, streaming: false, urgent: false }).into_iter().collect();
-    assert_eq!(fx, [Effect::SyncNow]);
-    assert_eq!(state, State::Cooldown { last_sync: t0 });
-    assert_eq!(state.deadline(), None);
+    assert!(fx.is_empty());
+    assert_eq!(state, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(state.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
-    // Non-urgent frame inside cooldown enters Holding with deadline = t0 + SYNC_INTERVAL.
+    // Follow-up non-urgent frames past 80 ms stay in Defer with the original 1000 ms cap deadline.
     let t1 = t0 + Duration::from_millis(16);
-    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t1, motion: true, streaming: false, urgent: false }).into_iter().collect();
-    assert!(fx.is_empty());
-    assert_eq!(state.deadline(), Some(t0 + SYNC_INTERVAL));
+    assert!(throttle::step(&mut state, Event::Turn { now: t1, motion: true, streaming: false, urgent: false }).is_empty());
+    assert_eq!(state, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(state.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
-    // Another non-urgent frame inside cooldown stays Holding with the original deadline.
-    let t2 = t0 + Duration::from_millis(32);
-    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t2, motion: true, streaming: false, urgent: false }).into_iter().collect();
-    assert!(fx.is_empty());
-    assert_eq!(state.deadline(), Some(t0 + SYNC_INTERVAL));
+    let t2 = t0 + SYNC_INTERVAL + Duration::from_millis(20);
+    assert!(throttle::step(&mut state, Event::Turn { now: t2, motion: true, streaming: false, urgent: false }).is_empty());
+    assert_eq!(state, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(state.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
-    // Urgent frame inside cooldown flushes immediately and resets deadline to None.
-    let t3 = t0 + Duration::from_millis(40);
+    // Urgent frame inside Defer flushes immediately and pushes the 1000 ms cap forward.
+    let t3 = t0 + Duration::from_millis(120);
     let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t3, motion: true, streaming: false, urgent: true }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
-    assert_eq!(state, State::Cooldown { last_sync: t3 });
-    assert_eq!(state.deadline(), None);
+    assert_eq!(state, State::Defer { cap_due: t3 + MOTION_MAX_DEFER });
+    assert_eq!(state.deadline(), Some(t3 + MOTION_MAX_DEFER));
 
-    // Enter Holding again and reach deadline: flushes once, then deadline clears (no idle spin).
-    let t4 = t3 + Duration::from_millis(16);
+    // Perpetual motion stays deferred until MOTION_MAX_DEFER (1000 ms), then flushes once.
+    let t4 = t3 + Duration::from_millis(999);
     assert!(throttle::step(&mut state, Event::Turn { now: t4, motion: true, streaming: false, urgent: false }).is_empty());
-    let due = state.deadline().expect("holding deadline");
-    assert_eq!(due, t3 + SYNC_INTERVAL);
-    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: due, motion: true, streaming: false, urgent: false }).into_iter().collect();
+    let cap = t3 + MOTION_MAX_DEFER;
+    let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: cap, motion: true, streaming: false, urgent: false }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
-    assert_eq!(state, State::Cooldown { last_sync: due });
-    assert_eq!(state.deadline(), None);
+    assert_eq!(state, State::Defer { cap_due: cap + MOTION_MAX_DEFER });
+    assert_eq!(state.deadline(), Some(cap + MOTION_MAX_DEFER));
 
-    // Enter Holding and settle (`motion == false`): flushes immediately and returns to Rest.
-    let t5 = due + Duration::from_millis(10);
+    // Settling (`motion == false`) out of Defer flushes immediately and returns to Rest.
+    let t5 = cap + Duration::from_millis(10);
     assert!(throttle::step(&mut state, Event::Turn { now: t5, motion: true, streaming: false, urgent: false }).is_empty());
-    assert!(state.deadline().is_some());
     let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t5 + Duration::from_millis(8), motion: false, streaming: false, urgent: false }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
     assert_eq!(state, State::Rest);
     assert_eq!(state.deadline(), None);
 
-    // Reset clears Holding deadline cleanly.
-    assert!(!throttle::step(&mut state, Event::Turn { now: t5, motion: true, streaming: false, urgent: false }).is_empty());
-    assert!(throttle::step(&mut state, Event::Turn { now: t5 + Duration::from_millis(8), motion: true, streaming: false, urgent: false }).is_empty());
-    assert!(state.deadline().is_some());
+    // Reset clears Defer cleanly.
+    assert!(throttle::step(&mut state, Event::Turn { now: t5, motion: true, streaming: false, urgent: false }).is_empty());
+    assert!(state.is_deferred());
     state.reset();
     assert_eq!(state, State::Rest);
     assert_eq!(state.deadline(), None);
@@ -526,23 +523,27 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_scroll_active());
 
-    // First scroll frame syncs immediately (Rest -> Cooldown).
-    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
-    assert_eq!(throttle.deadline(), None);
+    // Geometry-only scroll frames hold in Defer without Frame-0 sync or an 80 ms wake timer;
+    // deadline() exposes strictly the 1000 ms safety cap.
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
-    // Second scroll frame 16 ms later is deferred (Cooldown -> Holding).
+    // Follow-up scroll frames past 80 ms stay deferred until MOTION_MAX_DEFER.
     rt.touch(1, TouchPhase::Moved, 150.0, 70.0, 0.032);
     rt.frame(1.0 / 60.0);
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(16)).is_none());
-    assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0 + SYNC_INTERVAL).is_none());
+    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
-    // Reaching the deadline flushes the deferred scroll update and clears the deadline.
-    let flushed = link.update_paced(rt.core_mut(), &mut throttle, t0 + SYNC_INTERVAL);
-    assert!(flushed.is_some(), "deadline must flush deferred scroll offset");
-    assert_eq!(throttle.deadline(), None);
+    // Reaching the 1000 ms perpetual-motion safety cap flushes the deferred scroll update.
+    let t_base = t0 + MOTION_MAX_DEFER;
+    let flushed = link.update_paced(rt.core_mut(), &mut throttle, t_base);
+    assert!(flushed.is_some(), "1000 ms safety cap must flush deferred scroll offset");
+    assert_eq!(throttle, State::Defer { cap_due: t_base + MOTION_MAX_DEFER });
+    assert_eq!(throttle.deadline(), Some(t_base + MOTION_MAX_DEFER));
 
-    // Defer another scroll frame, then move focus inside the cooldown window: must flush at once.
-    let t_base = t0 + SYNC_INTERVAL;
+    // Defer another scroll frame, then move focus during motion: must flush at once.
     rt.touch(1, TouchPhase::Moved, 150.0, 40.0, 0.096);
     rt.frame(1.0 / 60.0);
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t_base + Duration::from_millis(16)).is_none());
@@ -551,9 +552,9 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
     assert!(rt.core().a11y_scroll_active());
     let focus_flush = link.update_paced(rt.core_mut(), &mut throttle, t_base + Duration::from_millis(24));
     assert!(focus_flush.is_some(), "focus change must flush immediately during active scroll");
-    assert_eq!(throttle.deadline(), None);
+    assert_eq!(throttle.deadline(), Some(t_base + Duration::from_millis(24) + MOTION_MAX_DEFER));
 
-    // Live-region announcement inside cooldown must flush immediately (without a commit).
+    // Live-region announcement during active scroll must flush immediately (without a commit).
     let t_focus = t_base + Duration::from_millis(24);
     let _ = rt.update_if(|_, tx| { tx.announce("Loaded more items", LiveRegion::Polite); false });
     rt.frame(1.0 / 60.0);
@@ -562,17 +563,23 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
         "Tx::announce must flush immediately during active scroll",
     );
 
-    // Commit inside cooldown must flush immediately.
+    // Non-urgent commit stays deferred during active scroll until MOTION_MAX_DEFER or settle.
     let t_ann = t_focus + Duration::from_millis(10);
     rt.update(|s, _| s.tag += 1);
     rt.frame(1.0 / 60.0);
     assert!(
-        link.update_paced(rt.core_mut(), &mut throttle, t_ann + Duration::from_millis(10)).is_some(),
-        "commit must flush immediately during active scroll",
+        link.update_paced(rt.core_mut(), &mut throttle, t_ann + Duration::from_millis(10)).is_none(),
+        "non-urgent commit during active scroll must stay deferred",
     );
+    assert_eq!(throttle.deadline(), Some(t_ann + MOTION_MAX_DEFER));
+    let t_commit = t_ann + MOTION_MAX_DEFER;
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_commit).is_some(),
+        "1000 ms safety cap must flush deferred commit during active scroll",
+    );
+    assert_eq!(throttle.deadline(), Some(t_commit + MOTION_MAX_DEFER));
 
     // Headless `Runtime::a11y_update()` stays synchronous even while scroll is active.
-    let t_commit = t_ann + Duration::from_millis(10);
     rt.touch(1, TouchPhase::Moved, 150.0, 20.0, 0.14);
     rt.frame(1.0 / 60.0);
     assert!(rt.core().a11y_scroll_active());
@@ -584,11 +591,12 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
     // allow up to 360 frames (6 s) so even higher fling velocities settle naturally.
     for _ in 0..360 {
         rt.frame(1.0 / 60.0);
-        if !rt.core().a11y_scroll_active() {
+        if !rt.core().a11y_motion_active() {
             break;
         }
     }
     assert!(!rt.core().a11y_scroll_active());
+    assert!(!rt.core().a11y_motion_active());
     let _ = link.update_paced(rt.core_mut(), &mut throttle, t_commit + Duration::from_millis(16));
     assert_eq!(throttle, State::Rest);
     assert_eq!(throttle.deadline(), None);
@@ -623,15 +631,16 @@ fn paced_link_throttles_while_pointer_captured_and_flushes_on_release() {
     rt.frame(0.0);
     assert!(rt.pointer_captured());
 
-    // First turn enters Cooldown.
-    let _ = link.update_paced(rt.core_mut(), &mut throttle, t0);
-    assert_eq!(throttle, State::Cooldown { last_sync: t0 });
+    // First turn while pointer is captured defers without firing Frame-0 SyncNow or an 80 ms timer.
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
-    // A non-urgent scroll change 16 ms later while pointer stays captured is deferred.
+    // A non-urgent scroll change 16 ms later while pointer stays captured stays deferred.
     scroll_without_commit(&mut rt, "scroller", 0.0, 60.0);
     assert!(rt.pointer_captured());
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(16)).is_none());
-    assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
+    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
     // Releasing the pointer settles motion and flushes the deferred update immediately.
     rt.pointer_up(20.0, 140.0);
@@ -733,6 +742,7 @@ fn desktop_throttle_streaming_paces_to_80ms_and_flushes_urgent_input_modal_annou
                 text(s.content.clone())
                     .key("stream")
                     .w_full()
+                    .h(56.0)
                     .wrap()
                     .font(TextStyle::new(14.0, 400.0))
                     .reveal(0.25),
@@ -900,4 +910,75 @@ fn modal_signature_never_collides_with_zero_and_distinguishes_scoped_vs_window_m
     for id in 0u64..256 {
         assert_ne!(hash_modal_layers([(id, None)].into_iter()), 0, "NodeId({id}) collided with 0");
     }
+}
+
+#[test]
+fn active_streaming_commits_pace_at_80ms_and_backoff_to_200ms_on_25ms_sync() {
+    use std::cell::Cell;
+
+    struct S {
+        content: String,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("root").size(320.0, 200.0).child(
+            col().key("stack").growth(crate::GrowthSpec::default()).w_full().child(
+                text(s.content.clone())
+                    .key("stream")
+                    .w_full()
+                    .wrap()
+                    .font(TextStyle::new(14.0, 400.0))
+                    .reveal(0.35),
+            ),
+        )
+    }
+
+    let mut rt = Runtime::new(S { content: "start".to_owned() }, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    let mut throttle = State::default();
+    let mut last_dur = Duration::ZERO;
+    let base = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "StreamBackoff");
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, base).is_some());
+
+    // 1. Fast (< 8 ms) sync during GROWTH | REVEAL keeps 80 ms pacing even across commit-free frames.
+    rt.update(|s, _| s.content.push_str(" tok1"));
+    rt.frame(1.0 / 120.0);
+    assert!(rt.core().a11y_streaming_active());
+    let c1 = Cell::new(0u8);
+    assert!(link.sync_paced_with(
+        rt.core_mut(), &mut throttle, &mut last_dur,
+        || { let n = c1.get(); c1.set(n + 1); if n == 0 { base } else { base + Duration::from_millis(4) } },
+        |_, _| {},
+    ));
+    assert_eq!(throttle::adaptive_interval(last_dur), SYNC_INTERVAL);
+
+    // Interleaved commit-free 120 Hz frame preserves Cooldown without resetting pacing.
+    rt.frame(1.0 / 120.0);
+    assert!(!link.sync_paced_with(rt.core_mut(), &mut throttle, &mut last_dur, || base + Duration::from_millis(20), |_, _| {}));
+    rt.update(|s, _| s.content.push_str(" tok2"));
+    rt.frame(1.0 / 120.0);
+    assert!(!link.sync_paced_with(rt.core_mut(), &mut throttle, &mut last_dur, || base + Duration::from_millis(40), |_, _| {}));
+    assert_eq!(throttle.deadline(), Some(base + Duration::from_millis(4) + SYNC_INTERVAL));
+
+    // 2. At +80 ms, sync takes 25 ms -> adaptive_interval backs off to 200 ms.
+    let t2 = base + Duration::from_millis(84);
+    let c2 = Cell::new(0u8);
+    assert!(link.sync_paced_with(
+        rt.core_mut(), &mut throttle, &mut last_dur,
+        || { let n = c2.get(); c2.set(n + 1); if n == 0 { t2 } else { t2 + Duration::from_millis(25) } },
+        |_, _| {},
+    ));
+    assert_eq!(throttle::adaptive_interval(last_dur), Duration::from_millis(200));
+
+    // Interleaved commit-free frame + follow-up token stay held until +200 ms (t2 + 225 ms).
+    let t2_done = t2 + Duration::from_millis(25);
+    rt.frame(1.0 / 120.0);
+    assert!(!link.sync_paced_with(rt.core_mut(), &mut throttle, &mut last_dur, || t2_done + Duration::from_millis(16), |_, _| {}));
+    rt.update(|s, _| s.content.push_str(" tok3"));
+    rt.frame(1.0 / 120.0);
+    assert!(!link.sync_paced_with(rt.core_mut(), &mut throttle, &mut last_dur, || t2_done + Duration::from_millis(120), |_, _| {}));
+    assert_eq!(throttle.deadline(), Some(t2_done + Duration::from_millis(200)));
+    assert!(link.sync_paced_with(rt.core_mut(), &mut throttle, &mut last_dur, || t2_done + Duration::from_millis(200), |_, _| {}));
 }

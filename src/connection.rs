@@ -1657,9 +1657,16 @@ fn running_hosts() -> std::sync::MutexGuard<'static, Vec<usize>> {
 
 /// How to reach each running host worker thread, by the same address, so the app can end them
 /// all at exit without its workspace: a fast exit never drops it (`shut_down_hosts`).
-static HOST_COMMANDS: Mutex<Vec<(usize, flume::Sender<HostCommand>)>> = Mutex::new(Vec::new());
+struct HostExit {
+    commands: flume::Sender<HostCommand>,
+    // A command-free SSH forward has no remote cat to notice the client exiting.
+    // Wake its owner even if a handshake or RPC is blocking the command queue.
+    interrupt_ssh: Option<Arc<tokio::sync::Notify>>,
+}
 
-fn host_commands() -> std::sync::MutexGuard<'static, Vec<(usize, flume::Sender<HostCommand>)>> {
+static HOST_COMMANDS: Mutex<Vec<(usize, HostExit)>> = Mutex::new(Vec::new());
+
+fn host_commands() -> std::sync::MutexGuard<'static, Vec<(usize, HostExit)>> {
     HOST_COMMANDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1680,9 +1687,12 @@ pub fn shut_down_hosts() {
 }
 
 fn shut_down_hosts_where(chosen: impl Fn(usize) -> bool) {
-    for (host, commands) in host_commands().iter() {
+    for (host, exit) in host_commands().iter() {
         if chosen(*host) {
-            let _ = commands.send(HostCommand::Shutdown);
+            let _ = exit.commands.send(HostCommand::Shutdown);
+            if let Some(interrupt) = &exit.interrupt_ssh {
+                interrupt.notify_one();
+            }
         }
     }
 }
@@ -1849,7 +1859,16 @@ impl HostConnection {
         let sender = commands.clone();
         let alive = HostThread(Arc::as_ptr(&model) as usize);
         running_hosts().push(alive.0);
-        host_commands().push((alive.0, commands.clone()));
+        let interrupt_ssh = endpoint
+            .starts_with("ssh://")
+            .then(|| Arc::new(tokio::sync::Notify::new()));
+        host_commands().push((
+            alive.0,
+            HostExit {
+                commands: commands.clone(),
+                interrupt_ssh: interrupt_ssh.clone(),
+            },
+        ));
         std::thread::Builder::new()
             .name("rex-host".into())
             .spawn(move || {
@@ -1860,10 +1879,20 @@ impl HostConnection {
                     .build()
                     .map_err(anyhow::Error::from)
                     .and_then(|runtime| {
-                        tokio::task::LocalSet::new().block_on(
-                            &runtime,
-                            run_host(endpoint, startup, receiver, sender, &shared),
-                        )
+                        let worker = run_host(endpoint, startup, receiver, sender, &shared);
+                        let tasks = tokio::task::LocalSet::new();
+                        let Some(interrupt) = interrupt_ssh else {
+                            return tasks.block_on(&runtime, worker);
+                        };
+                        tasks.block_on(&runtime, async {
+                            // Give a ready worker its ordinary Shutdown first. If it is
+                            // stuck, dropping it also drops its Tunnel before fast exit.
+                            tokio::select! {
+                                biased;
+                                result = worker => result,
+                                () = interrupt.notified() => Ok(()),
+                            }
+                        })
                     });
                 if let Err(error) = result {
                     shared.status(format!("{error:#}"), false);

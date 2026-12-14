@@ -139,6 +139,23 @@ mod machine {
             )),
             allow(dead_code)
         )]
+        #[inline]
+        pub(crate) fn current_wake_deferred(&self) -> bool {
+            matches!(self.current_wake, FrameWakeKind::SelfDeferred { .. })
+        }
+
+        #[cfg_attr(
+            not(any(
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                ),
+            )),
+            allow(dead_code)
+        )]
         pub(crate) fn cached_grid(&self) -> Option<VSyncGrid> {
             self.grid
         }
@@ -519,7 +536,15 @@ impl WindowFrame<'_> {
             // input), and `Take::Draw` enters `SlotState::Ready` so `gate()` consumes it
             // cleanly without re-calling `WaitForSingleObject`.
             let cap_defers = l.frame_cap_would_defer(submitted);
-            let can_pre_arm = self.host.life.uncovered() && !l.minimized() && !cap_defers;
+            let uncovered = self.host.life.uncovered() && !l.minimized();
+            if l.native
+                .compositor_pace
+                .schedule_non_idle(cap_defers, uncovered)
+            {
+                l.note_settle_pace_idle();
+                return;
+            }
+            let can_pre_arm = uncovered && !cap_defers;
             let slot_waited = if can_pre_arm && let Some(surface) = l.surface.as_ref() {
                 l.native.slot.arm_after_present_surface(surface) == slot::Take::Later
             } else {
@@ -643,6 +668,18 @@ impl WindowFrame<'_> {
             ),
         ))]
         {
+            #[cfg(target_os = "windows")]
+            if !request_immediate_redraw {
+                let cap_defers = l.frame_cap_would_defer(now);
+                let uncovered = self.host.life.uncovered() && !l.minimized();
+                if l.native
+                    .compositor_pace
+                    .schedule_non_idle(cap_defers, uncovered)
+                {
+                    l.note_settle_pace_idle();
+                    return;
+                }
+            }
             if request_immediate_redraw || l.frame_cap_would_defer(now) {
                 l.note_settle_pace_idle();
                 l.request_redraw();

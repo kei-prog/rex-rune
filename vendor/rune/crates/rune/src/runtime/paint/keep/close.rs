@@ -56,6 +56,9 @@ impl RuntimeCore {
             NodeImage::None if img_insts == 0 => {}
             _ => ok = false,
         }
+        // Only non-clip unpainted omissions (waiting lazy paragraphs, landing text flights, omitted
+        // inline images) clear `keep`; clipped text lines outside `cull_rect_px` are tracked in
+        // `RetainedKeepState` without poisoning ancestor row/stack chains.
         if k.retained.take_node_unpainted() { ok = false; }
         k.recs[i].keep &= ok;
     }
@@ -123,6 +126,7 @@ impl RuntimeCore {
         k.moved.clear();
         if !k.recording {
             k.frame_misses = k.frame_misses.saturating_add(n.min(u32::MAX as usize) as u32);
+            k.commit_pass_telemetry();
             k.recs.clear();
             k.rec_extras.clear();
             k.cur_max_id = 0;
@@ -148,6 +152,7 @@ impl RuntimeCore {
         }
         k.frame_hits = k.frame_hits.saturating_add(k.kept.min(u32::MAX as usize) as u32);
         k.frame_misses = k.frame_misses.saturating_add(n.saturating_sub(k.kept).min(u32::MAX as usize) as u32);
+        k.commit_pass_telemetry();
         #[cfg(test)]
         {
             k.last_kept = k.kept;

@@ -186,6 +186,7 @@ pub(super) fn build_parts<T: 'static>(
         wide_color_blend,
         wide_color_depth,
         vsync,
+        present_mode,
         keyboard_dispatch,
         pointer_dispatch,
         on_materials,
@@ -193,6 +194,7 @@ pub(super) fn build_parts<T: 'static>(
         suspend_during_file_dialog,
         release_after,
         renderer,
+        pointer_edge,
         sizing,
         min_size,
         max_size,
@@ -259,6 +261,7 @@ pub(super) fn build_parts<T: 'static>(
         at,
         interactive,
         options,
+        pointer_edge,
         on_created,
         macos_level,
         macos_color_space,
@@ -273,6 +276,7 @@ pub(super) fn build_parts<T: 'static>(
     core.wide_color_depth = wide_color_depth;
     rt.core_mut().set_wide_color_depth(wide_color_depth);
     core.vsync = vsync;
+    core.present_mode = present_mode;
     core.keyboard_dispatch = keyboard_dispatch;
     core.pointer_dispatch = pointer_dispatch;
     core.on_materials = on_materials;

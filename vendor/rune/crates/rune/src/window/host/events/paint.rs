@@ -38,6 +38,11 @@ impl Host {
             clear_quiet_on_expose(l.redraw.get(), &mut l.timer_frame);
             l.timer_frame.drawn();
         }
+        #[cfg(target_os = "windows")]
+        let win32_satisfied = self.win.as_ref().is_some_and(|l| {
+            l.native.compositor_pace.is_enabled()
+                && l.redraw.get() == crate::window::surface::Redraw::Satisfied
+        });
         // AppKit paints off its own display link; elsewhere a paint holds what it asks for.
         #[cfg(not(target_os = "macos"))]
         if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Paint); }
@@ -84,7 +89,7 @@ impl Host {
                 rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
                 let has_contrast = rt.system_contrast().is_some();
                 rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
-                rt.double_click_interval = crate::platform::preferences::double_click_interval();
+                rt.set_system_double_click_interval(crate::platform::preferences::double_click_interval());
                 rt.set_system_caret_blink(crate::platform::caret_blink::current());
                 rt.sync_os_hour_cycle(crate::platform::hour_cycle::cached());
             }
@@ -110,6 +115,14 @@ impl Host {
         if satisfied && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission()) {
             let rt = self.app.rt();
             if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && !self.window_motion_pending() && !self.opacity_moving() {
+                return;
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if win32_satisfied && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission() && !crate::platform::win32::repaint_owed(&l.window)) {
+            let rt = self.app.rt();
+            if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && !self.window_motion_pending() && !self.opacity_moving() {
+                if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Painted); }
                 return;
             }
         }
@@ -144,7 +157,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.sync_windows_input_pane_focus();
         #[cfg(target_os = "windows")]
-        if dm_keep_polling && let Some(l) = &self.win && !l.waits_for_slot() {
+        if dm_keep_polling && let Some(l) = &self.win && !l.waits_for_slot() && !l.paced() {
             l.request_redraw();
         }
         // What asked for a frame while it painted waits for the turn's end.

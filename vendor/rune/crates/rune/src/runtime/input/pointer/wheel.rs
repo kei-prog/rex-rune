@@ -439,7 +439,12 @@ impl RuntimeCore {
         };
         let interrupted_motion = !mode_settled;
         if moved || interrupted_motion {
-            st.land(stick);
+            if stick && dy > 0.0 && st.offset >= st.max - 0.5 {
+                st.land(false);
+                st.let_down = true;
+            } else {
+                st.land(stick);
+            }
         }
         if moved && track_hand {
             self.note_hand_scroll_step(id, now);
@@ -470,6 +475,8 @@ impl RuntimeCore {
                 rune_motion::Vec2::new(0.0, -dy),
                 moved,
             );
+        } else if moved && self.paint.has_presenter() {
+            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 
@@ -653,8 +660,9 @@ impl RuntimeCore {
         };
         self.cancel_and_halt_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
-        // The ease's time follows the distance in device pixels, as Chromium measures it.
-        let scale = f64::from(self.env.scale * self.zoom());
+        // The ease's time follows the distance in device pixels (`env.scale = window_scale * zoom`),
+        // as Chromium measures it.
+        let scale = f64::from(self.env.scale);
         let curve_cfg = self.scroll.wheel_curve();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             self.wheel_input_begins();
@@ -706,7 +714,7 @@ impl RuntimeCore {
         }
         self.scroll
             .ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
-        if self.paint.has_active_retained_layers() {
+        if self.paint.has_active_retained_layers() || (moved && self.paint.has_presenter()) {
             let _ = self.route_wheel_notch_to_retained_pose(id, to, moved);
         }
     }
@@ -719,7 +727,10 @@ impl RuntimeCore {
             return;
         };
         self.cancel_glide_reveal_for(id);
+        self.interrupt_scroll_coast(Some((id, false)));
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.coast_elastic[1] = false;
+            st.fling_snap[1] = false;
             st.fold_slack();
         } else {
             return;
@@ -728,6 +739,20 @@ impl RuntimeCore {
             && let Some(st) = self.scroll.scrolls.get_mut(&id)
         {
             st.mode = st.mode.to_momentum(-velocity);
+        }
+        if velocity != 0.0
+            && let Some(bridge) = self.paint.present.as_deref_mut()
+            && bridge
+                .pose_state()
+                .armed_or_pending()
+                .is_some_and(|armed| armed.root_node != id)
+        {
+            bridge.clear_lazy_pose_arm();
+            let _ = bridge.invalidate_pose(
+                crate::present::PoseRejectReason::ScrollChainHandoff,
+                None,
+                rune_motion::Vec2::ZERO,
+            );
         }
         if velocity != 0.0 && self.tracks_hand_scroll_hover() {
             let now = self.now_clock();

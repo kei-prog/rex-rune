@@ -171,6 +171,7 @@ impl Running {
             has_element_shaders: !rt.paint.element_shaders().is_empty(),
             has_layer_masks: !rt.paint.layer_masks().is_empty(),
             has_materials: !rt.paint.materials().is_empty(),
+            has_continuous_pose_blocker: rt.has_continuous_pose_blocker(),
             has_pending_captures: rt.has_pending_frame_captures(),
             has_pending_input_or_stale: rt.has_pending_input()
                 || rt.stale()
@@ -179,18 +180,35 @@ impl Running {
             return false;
         }
         let (atlas_epoch, binding_epoch) = side.renderer.pose_epochs();
-        let mut deferred_for_rev = false;
+        let mut deferred_reason: Option<PoseRejectReason> = None;
         let arm_plan = rt.paint.present.as_deref().and_then(|bridge| {
             if !bridge.wants_lazy_pose_arm() || bridge.already_attempted_arm_for_current_rev() {
                 return None;
             }
             let frame = bridge.latest_frame()?;
-            let Ok((_, plan)) =
-                bridge.plan_arm_single_layer(&frame, [size.0, size.1], atlas_epoch, binding_epoch)
-            else {
-                deferred_for_rev = true;
-                return None;
+            let plan = match bridge.plan_arm_single_layer(
+                &frame,
+                [size.0, size.1],
+                atlas_epoch,
+                binding_epoch,
+            ) {
+                Ok((_, plan)) => plan,
+                Err(reason) => {
+                    deferred_reason = Some(reason);
+                    return None;
+                }
             };
+            if let Some(content) = bridge.contents.first() {
+                let z_slot = content.z_slot.min(bridge.base_instances.len());
+                if let Err(reason) = crate::compose::precheck_pose_arm_stream(
+                    &bridge.base_instances[..z_slot],
+                    &content.instances,
+                    &bridge.base_instances[z_slot..],
+                ) {
+                    deferred_reason = Some(reason);
+                    return None;
+                }
+            }
             let rev = bridge.base_stream_rev();
             if side
                 .renderer
@@ -202,7 +220,10 @@ impl Running {
             Some((plan, rev))
         });
         let Some((plan, base_stream_rev)) = arm_plan else {
-            if deferred_for_rev && let Some(bridge) = rt.paint.present.as_deref_mut() {
+            if let Some(reason) = deferred_reason
+                && let Some(bridge) = rt.paint.present.as_deref_mut()
+            {
+                bridge.record_pose_rejection(reason);
                 bridge.note_arm_deferred_for_current_rev();
             }
             return false;
@@ -247,9 +268,19 @@ impl Running {
         reason: PoseRejectReason,
     ) {
         self.disarm_gpu_pose();
+        let transient_rearm = pose_only
+            && matches!(
+                reason,
+                PoseRejectReason::SubmitFailed | PoseRejectReason::AtlasOrBindingChanged
+            );
         if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
             if pose_only {
                 bridge.note_pose_submit_failed(encoded_frame_id, reason);
+                if transient_rearm {
+                    bridge.request_same_gesture_rearm();
+                } else {
+                    bridge.clear_lazy_pose_arm();
+                }
             } else {
                 let _ = bridge.mark_discarded(encoded_frame_id);
                 bridge.retire_gpu_frame(encoded_frame_id);
@@ -343,9 +374,10 @@ impl Running {
         touch: super::web_math::present::WebFrameTouch,
     ) -> super::web_math::present::WebFrameDecision {
         use super::web_math::present::{
-            WebFrameDecision, WebFrameTouch, WebPoseGate, decide_web_frame_path,
+            WebFrameDecision, WebFrameTouch, WebPoseGate, decide_web_frame_path_with_loop,
         };
         let has_active_retained = self.app.rt().has_active_retained_layers();
+        let has_busy_retained = self.app.rt().has_busy_retained_layers();
         let (checking_gpu, srgb_matches) = match &self.draw {
             Draw::Gpu(side) => (
                 side.renderer.checking_gpu(),
@@ -363,17 +395,22 @@ impl Running {
         let in_canvas_dirty = self.in_canvas.wants_redraw()
             || self.in_canvas.manager.needs_composite_redraw()
             || self.in_canvas.has_live_pending();
-        let decision = decide_web_frame_path(WebPoseGate {
-            draw: self.draw.kind(),
-            touch,
-            has_active_retained,
-            runtime_allows_pose: runtime_pose.is_ok(),
-            checking_gpu,
-            compositor_draws_own,
-            compositor_animating,
-            srgb_matches,
-            in_canvas_dirty,
-        });
+        let has_pending_native_view_focus = self.native_views.has_pending_focus_events();
+        let decision = decide_web_frame_path_with_loop(
+            WebPoseGate {
+                draw: self.draw.kind(),
+                touch,
+                has_active_retained,
+                runtime_allows_pose: runtime_pose.is_ok(),
+                checking_gpu,
+                compositor_draws_own,
+                compositor_animating,
+                srgb_matches,
+                in_canvas_dirty,
+            },
+            has_busy_retained,
+            has_pending_native_view_focus,
+        );
         if has_active_retained && decision != WebFrameDecision::PoseOnly {
             self.app.rt_mut().record_pose_gate_rejection(
                 touch.is_scroll_only(),

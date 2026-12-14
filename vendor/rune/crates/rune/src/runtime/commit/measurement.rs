@@ -8,6 +8,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) app: &'a dyn ViewDriver,
     pub(in crate::runtime) a11y_active: bool,
     pub(in crate::runtime) a11y_view: Option<&'a mut Option<bool>>,
+    pub(in crate::runtime) view_reads: Option<&'a mut Option<crate::memo::Reads>>,
     pub(in crate::runtime) env: Env,
     pub(in crate::runtime) window_key: Option<Rc<str>>,
     pub(in crate::runtime) current_url: Option<Rc<str>>,
@@ -17,6 +18,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) content_sizing: crate::ContentSizing,
     pub(in crate::runtime) content_limits: crate::overlay::sizing::SizeLimits,
     pub(in crate::runtime) system_reduced_motion: bool,
+    pub(in crate::runtime) double_click_interval: f64,
     pub(in crate::runtime) pointer_locked: bool,
     pub(in crate::runtime) pointer_mode: crate::PointerMode,
     pub(in crate::runtime) titlebar_inset: f32,
@@ -108,9 +110,11 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) windowed: HashMap<String, measure::Window>,
     /// Lists kept with their memo this pass, and which of their mounted rows mount quietly.
     pub(in crate::runtime) kept_lists: Vec<(String, Vec<bool>)>,
+    /// Active `RetainedRegion` splice rollback journal (`None` outside virtual splices).
+    pub(in crate::runtime::commit) splice_undo: Option<retained::VirtualSpliceCheckpoint>,
     pub(in crate::runtime) caret: Option<(String, [f32; 4])>,
     pub(in crate::runtime) caret_read: bool,
-    pub(in crate::runtime) window_size_read: bool,
+    pub(in crate::runtime) window_size_read: cx::WindowSizeRead,
     pub(in crate::runtime) wm_state: crate::WindowManagerState,
     pub(in crate::runtime) wm_state_read: bool,
     pub(in crate::runtime) primary_pointer: cx::PrimaryPointer,
@@ -118,6 +122,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) edr_headroom_read: bool,
     pub(in crate::runtime) shader_status_reads: Vec<u64>,
     pub(in crate::runtime) network_status_read: bool,
+    pub(in crate::runtime) clock_generation_read: bool,
     pub(in crate::runtime) view_wall_wake: Option<i128>,
     pub(in crate::runtime) app_drag_pointer: Option<[f32; 2]>,
     pub(in crate::runtime) app_drag_read: u8,
@@ -129,7 +134,35 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) released_layouts: &'a mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
     pub(in crate::runtime) panic: &'a mut panic_recovery::PanicRecovery,
     pub(in crate::runtime) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
+    pub(in crate::runtime) reflow_widths: Option<&'a HashMap<NodeId, tracks::ReflowState>>,
+    pub(in crate::runtime) motion: Option<&'a tracks::MotionState>,
     pub(in crate::runtime) keyboard_cues: bool,
     pub(in crate::runtime) clock: f64,
     pub(in crate::runtime) live_clock: &'a Arc<()>,
+}
+
+impl Measurement<'_> {
+    /// Runs `f` inside a memo/tracked read-recording scope when root `view_reads` recording is
+    /// enabled for this committing pass, storing the captured reads into `CommitState::view_reads`.
+    #[inline]
+    pub(super) fn with_view_reads<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.view_reads.is_some() {
+            let (out, reads) = crate::memo::recording(|| f(self));
+            if let Some(slot) = self.view_reads.as_deref_mut() {
+                *slot = Some(reads);
+            }
+            out
+        } else {
+            f(self)
+        }
+    }
+
+    /// Clears recorded root `view_reads` (used when falling back to a panic recovery view so
+    /// subsequent updates never skip recovery rebuilds).
+    #[inline]
+    pub(super) fn clear_view_reads(&mut self) {
+        if let Some(slot) = self.view_reads.as_deref_mut() {
+            *slot = None;
+        }
+    }
 }

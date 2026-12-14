@@ -14,7 +14,91 @@ use crate::present::{CapturedLayer, ScrollChromeDriver};
 use crate::runtime::RuntimeCore;
 use crate::runtime::scroll_mode::{self, Event as ModeEvent};
 
+/// Pre-paint structural and ancestor facts shared by `scroll_chrome_blocks_open` and
+/// `try_build_armed_scroll_chrome`.
+pub(super) struct ScrollChromePrecheck {
+    s: f32,
+    arm_logical_scroll_y: f32,
+    outer_origin: [f64; 2],
+    track_idx: usize,
+    track_end: usize,
+    slot_idx: usize,
+    thumb_idx: usize,
+    strip_idx: Option<usize>,
+    hover_strip_idx: Option<usize>,
+}
+
 impl RuntimeCore {
+    /// Pre-commit check run inside `take_retained_fallback_retry` (after all nodes and sibling
+    /// scrollbars have painted on the first pass): if any stationary idle scrollport fails
+    /// post-paint scroll-chrome certification, requests a clean same-frame ordinary paint retry
+    /// rather than splicing instances back with stale auxiliary indices.
+    pub(super) fn request_retry_for_uncertified_scroll_chrome(&mut self) {
+        if self.paint.is_snapshot() {
+            return;
+        }
+        let n_captures = self
+            .paint
+            .present
+            .as_deref()
+            .map_or(0, |p| p.frame_captures.len());
+        let mut retry_ids = Vec::new();
+        for idx in 0..n_captures {
+            let Some((layer_id, root_node)) = self.paint.present.as_deref().and_then(|p| {
+                match p.frame_captures.get(idx)? {
+                    CapturedLayer::Eligible { spec, content }
+                        if content.painted_coverage.fixed_viewport_box
+                            && spec.scroll.is_some()
+                            && spec.scroll_impulse.is_none()
+                            && !p.fallback_pose_for(spec).has_active_motion =>
+                    {
+                        Some((spec.id, content.root_node))
+                    }
+                    _ => None,
+                }
+            }) else {
+                continue;
+            };
+            let Some(&vp_idx) = self.tree.node_index.get(&root_node) else {
+                continue;
+            };
+            let Some(driver) = self.tree.nodes[vp_idx]
+                .cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .and_then(|r| r.scroll_chrome.clone())
+            else {
+                continue;
+            };
+            let certified = self.paint.present.as_deref().and_then(|bridge| {
+                match bridge.frame_captures.get(idx)? {
+                    CapturedLayer::Eligible { content, .. } => self.try_build_armed_scroll_chrome(
+                        vp_idx,
+                        driver.as_ref(),
+                        content,
+                        &bridge.chrome_paint_spans,
+                    ),
+                    CapturedLayer::Fallback { .. } => None,
+                }
+            });
+            if certified.is_none() {
+                retry_ids.push(layer_id);
+            }
+        }
+        if !retry_ids.is_empty()
+            && let Some(bridge) = self.paint.present.as_deref_mut()
+        {
+            for id in retry_ids {
+                if !bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == id) {
+                    bridge
+                        .fallback_fresh_ids
+                        .push((id, crate::present::FallbackReason::StickyOverlap));
+                }
+            }
+            bridge.retry_fallback_build = true;
+        }
+    }
+
     /// Certifies or rejects fail-closed every eligible captured retained layer that owns a
     /// declarative [`ScrollChromeDriver`] right before `PresentBridge::commit_captures` runs
     /// (while `self.instances` holds the exact non-retained base stream).
@@ -61,17 +145,24 @@ impl RuntimeCore {
                 }
             };
 
-            if let Some(CapturedLayer::Eligible { content, .. }) = self
-                .paint
-                .present
-                .as_deref_mut()
-                .and_then(|p| p.frame_captures.get_mut(idx))
-            {
-                match certified {
-                    Some(armed) => {
+            match certified {
+                Some(armed) => {
+                    if let Some(CapturedLayer::Eligible { content, .. }) = self
+                        .paint
+                        .present
+                        .as_deref_mut()
+                        .and_then(|p| p.frame_captures.get_mut(idx))
+                    {
                         content.scroll_chrome = Some(armed);
                     }
-                    None => {
+                }
+                None => {
+                    if let Some(CapturedLayer::Eligible { content, .. }) = self
+                        .paint
+                        .present
+                        .as_deref_mut()
+                        .and_then(|p| p.frame_captures.get_mut(idx))
+                    {
                         // Fail-closed: never scroll a viewport in `PoseOnly` while leaving an
                         // attached scrollbar frozen, uncertified, or hidden with no GPU slot.
                         content.scroll_chrome = None;
@@ -82,13 +173,15 @@ impl RuntimeCore {
         }
     }
 
-    fn try_build_armed_scroll_chrome(
+    /// Shared pre-paint structural and ancestor check for declarative vertical native scrollbars.
+    /// Used both at capture open (`retained/passthrough.rs`) to skip overscan capture up front on
+    /// uncertifiable bars, and at arm certification (`try_build_armed_scroll_chrome`) to keep both
+    /// gates bit-for-bit aligned.
+    pub(super) fn precheck_scroll_chrome_open(
         &self,
         vp_idx: usize,
         driver: &dyn ScrollChromeDriver,
-        content: &RetainedLayerContent,
-        fallback_spans: &[(NodeId, u32, u32, bool)],
-    ) -> Option<ArmedScrollChrome> {
+    ) -> Option<(crate::present::VerticalNativeBarSnapshot, ScrollChromePrecheck)> {
         let vp_node = &self.tree.nodes[vp_idx];
         if vp_node.hidden()
             || vp_node.inert()
@@ -210,8 +303,43 @@ impl RuntimeCore {
                 _ => {}
             }
         }
-        let slot_idx = slot_idx?;
-        let thumb_idx = thumb_idx?;
+        Some((
+            snap,
+            ScrollChromePrecheck {
+                s,
+                arm_logical_scroll_y: st.offset as f32,
+                outer_origin: [outer_origin_x, outer_origin_y],
+                track_idx,
+                track_end,
+                slot_idx: slot_idx?,
+                thumb_idx: thumb_idx?,
+                strip_idx,
+                hover_strip_idx,
+            },
+        ))
+    }
+
+    fn try_build_armed_scroll_chrome(
+        &self,
+        vp_idx: usize,
+        driver: &dyn ScrollChromeDriver,
+        content: &RetainedLayerContent,
+        fallback_spans: &[(NodeId, u32, u32, bool)],
+    ) -> Option<ArmedScrollChrome> {
+        let (
+            snap,
+            ScrollChromePrecheck {
+                s,
+                arm_logical_scroll_y,
+                outer_origin,
+                track_idx,
+                track_end,
+                slot_idx,
+                thumb_idx,
+                strip_idx,
+                hover_strip_idx,
+            },
+        ) = self.precheck_scroll_chrome_open(vp_idx, driver)?;
         let hit_start = content.hit_slot.min(self.hit.hits.len());
         let press_idx = if let Some(hsi) = hover_strip_idx
             && self.hit.hits[hit_start..]
@@ -299,11 +427,10 @@ impl RuntimeCore {
             .and_then(|p| self.paint.inh_scratch.get(p))
             .map_or(NO_CLIP, |h| self.paint.inh_clip_of(h));
         let hit_clip_pt = press_clip_px.map(|v| v / s);
-        let arm_logical_scroll_y = st.offset as f32;
 
         let armed = ArmedScrollChrome {
             spec: snap.spec,
-            outer_origin: [outer_origin_x, outer_origin_y],
+            outer_origin,
             pinh_dxy: [slot_inh.dx, slot_inh.dy],
             pinh_rigid: slot_inh.rigid,
             hit_clip_pt,

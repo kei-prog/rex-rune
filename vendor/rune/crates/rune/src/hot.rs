@@ -282,12 +282,21 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn publish_snapshot(png: &Path, pixels: &[u8], tree: &Value, (w, h): (u32, u32)) -> Result<(), String> {
     let temp = png.with_extension("tmp.png");
     if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| path_error(parent, &e))?; }
-    let file = std::fs::File::create(&temp).map_err(|e| path_error(&temp, &e))?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fastest);
-    encoder.write_header().map_err(|e| path_error(&temp, &e))?.write_image_data(pixels).map_err(|e| path_error(&temp, &e))?;
+    #[cfg(feature = "png")]
+    {
+        let file = std::fs::File::create(&temp).map_err(|e| path_error(&temp, &e))?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fastest);
+        encoder.write_header().map_err(|e| path_error(&temp, &e))?.write_image_data(pixels).map_err(|e| path_error(&temp, &e))?;
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        let bytes = rune_transfer::drag_out::encode_png_stored(w, h, pixels)
+            .ok_or_else(|| path_error(&temp, &"invalid PNG dimensions or RGBA buffer"))?;
+        std::fs::write(&temp, bytes).map_err(|e| path_error(&temp, &e))?;
+    }
     std::fs::rename(&temp, png).map_err(|e| path_error(png, &e))?;
     let json = serde_json::to_vec_pretty(tree).map_err(|e| path_error(png, &e))?;
     let json_path = png.with_extension("json");
@@ -411,6 +420,7 @@ fn headless_core(
             renderer.set_layer_motion_blurs(core.layer_motion_blurs());
             renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
             renderer.set_layer_drop_shadows(core.layer_drop_shadows());
+            renderer.set_presence_blur_cohort(core.presence_blur_cohort());
             renderer.set_backdrop_filters(core.backdrop_filters());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());

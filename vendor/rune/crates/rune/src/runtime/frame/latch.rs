@@ -14,6 +14,19 @@ impl RuntimeCore {
         self.shell_request.take()
     }
 
+    /// Takes and clears a pending consent-gated quit, relaunch, or cancel request.
+    #[inline]
+    pub(crate) fn take_quit_consent(&mut self) -> Option<crate::quit::QuitConsentTx> {
+        self.quit_consent.take()
+    }
+
+    /// Whether a consent-gated quit, relaunch, or cancel request is pending.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_quit_consent(&self) -> bool {
+        self.quit_consent.is_some()
+    }
+
     /// Starts an [`Runtime::update`] transaction with the clock reading now and begins its
     /// stall timer right before the app callback runs.
     pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
@@ -218,6 +231,12 @@ impl RuntimeCore {
         }
         self.latch_drop_finishes(tx);
         self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
+        if let Some(next) = tx.take_cold(|cold| &mut cold.quit_consent) {
+            self.quit_consent = Some(match self.quit_consent {
+                Some(prev) => prev.merge(next),
+                None => next,
+            });
+        }
         self.host.user_close_request |= tx.take_cold(|cold| &mut cold.user_close_request);
         self.host.urgent_frame |= tx.take_cold(|cold| &mut cold.urgent_frame);
         if let Some(max) = tx.take_cold(|cold| &mut cold.hold_frame) {
@@ -244,6 +263,8 @@ impl RuntimeCore {
         if !history_urls.is_empty() { self.apply_history_urls(history_urls); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
         if !open_paths.is_empty() { self.open_paths(open_paths); }
+        let look_ups = tx.take_cold(|cold| &mut cold.look_ups);
+        if !look_ups.is_empty() { self.queue_look_ups(look_ups); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
         if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
         if tx.take_cold(|cold| &mut cold.register_remote_notifications) {
@@ -301,55 +322,93 @@ impl RuntimeCore {
         if let Some(provider) = primary { self.offer_primary(app, provider); }
         #[cfg(not(any(target_os = "linux", test)))]
         let _ = primary;
-        for read in tx.take_cold(|cold| &mut cold.clipboard_reads).into_iter().filter_map(|read| read.take()) {
-            self.edit.next_clipboard_read += 1;
-            self.edit.clipboard_reads.push((self.edit.next_clipboard_read, read));
-            self.edit.read_requests.push(self.edit.next_clipboard_read);
-        }
-        for read in tx.take_cold(|cold| &mut cold.clipboard_formats_reads).into_iter().filter_map(|read| read.take()) {
-            self.edit.next_clipboard_read += 1;
-            self.edit.clipboard_formats_reads.push((self.edit.next_clipboard_read, read));
-            self.edit.format_list_requests.push(self.edit.next_clipboard_read);
-        }
-        for (mime, read) in tx.take_cold(|cold| &mut cold.clipboard_format_reads) {
-            if let Some(read) = read.take() {
-                self.edit.next_clipboard_read += 1;
-                let id = self.edit.next_clipboard_read;
-                self.edit.clipboard_format_reads.push((id, read));
-                self.edit.format_read_requests.push((id, mime));
-            }
-        }
-        let primary_reads: Vec<_> = tx.take_cold(|cold| &mut cold.primary_selection_reads)
-            .into_iter().filter_map(|read| read.take()).collect();
-        let primary_format_reads: Vec<_> = tx.take_cold(|cold| &mut cold.primary_format_reads)
-            .into_iter().filter_map(|(mime, read)| read.take().map(|r| (mime, r))).collect();
-        if !primary_reads.is_empty() || !primary_format_reads.is_empty() {
+        let clipboard_reads = tx.take_cold(|cold| &mut cold.clipboard_reads);
+        if !clipboard_reads.is_empty() {
             #[cfg(any(target_os = "linux", test))]
-            let own_primary = self.owns_in_process_primary().then(|| self.owned_primary_text(app));
+            let mut own_primary: Option<Option<Option<String>>> = None;
             #[cfg(not(any(target_os = "linux", test)))]
             let own_primary: Option<Option<String>> = None;
-            for read in primary_reads {
-                self.edit.next_clipboard_read += 1;
-                let id = self.edit.next_clipboard_read;
-                self.edit.primary_reads.push((id, read));
-                if let Some(text) = &own_primary {
-                    self.primary_read_result(id, text.clone());
-                } else {
-                    self.edit.primary_read_requests.push(id);
-                }
-            }
-            for (mime, read) in primary_format_reads {
-                self.edit.next_clipboard_read += 1;
-                let id = self.edit.next_clipboard_read;
-                self.edit.clipboard_format_reads.push((id, read));
-                if let Some(text) = &own_primary {
-                    let bytes = (crate::clipboard::is_valid_mime(&mime)
-                        && crate::clipboard::is_plain_text_mime(&mime))
-                        .then(|| text.as_ref().map(|t| t.as_bytes().to_vec()))
-                        .flatten();
-                    self.format_read_result(id, bytes);
-                } else {
-                    self.edit.primary_format_read_requests.push((id, mime));
+            for pending in clipboard_reads {
+                match pending {
+                    crate::el::PendingClipboardRead::Content(read) => {
+                        if let Some(read) = read.take() {
+                            self.edit.next_clipboard_read += 1;
+                            let id = self.edit.next_clipboard_read;
+                            self.edit.clipboard_reads.push((id, false, read));
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
+                                id,
+                                kind: crate::ClipboardReadKind::Content,
+                            });
+                        }
+                    }
+                    crate::el::PendingClipboardRead::Formats(read) => {
+                        if let Some(read) = read.take() {
+                            self.edit.next_clipboard_read += 1;
+                            let id = self.edit.next_clipboard_read;
+                            self.edit.clipboard_formats_reads.push((id, false, read));
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
+                                id,
+                                kind: crate::ClipboardReadKind::Formats,
+                            });
+                        }
+                    }
+                    crate::el::PendingClipboardRead::Format { mime, cb } => {
+                        if let Some(read) = cb.take() {
+                            self.edit.next_clipboard_read += 1;
+                            let id = self.edit.next_clipboard_read;
+                            self.edit.clipboard_format_reads.push((id, false, read));
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
+                                id,
+                                kind: crate::ClipboardReadKind::Format { mime },
+                            });
+                        }
+                    }
+                    crate::el::PendingClipboardRead::PrimarySelection(read) => {
+                        if let Some(read) = read.take() {
+                            self.edit.next_clipboard_read += 1;
+                            let id = self.edit.next_clipboard_read;
+                            self.edit.primary_reads.push((id, false, read));
+                            #[cfg(any(target_os = "linux", test))]
+                            let own = own_primary.get_or_insert_with(|| {
+                                self.owns_in_process_primary().then(|| self.owned_primary_text(app))
+                            });
+                            #[cfg(not(any(target_os = "linux", test)))]
+                            let own = &own_primary;
+                            if let Some(text) = own {
+                                let _ = self.primary_read_result(id, text.clone());
+                            } else {
+                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
+                                    id,
+                                    kind: crate::ClipboardReadKind::PrimarySelection,
+                                });
+                            }
+                        }
+                    }
+                    crate::el::PendingClipboardRead::PrimarySelectionFormat { mime, cb } => {
+                        if let Some(read) = cb.take() {
+                            self.edit.next_clipboard_read += 1;
+                            let id = self.edit.next_clipboard_read;
+                            self.edit.clipboard_format_reads.push((id, false, read));
+                            #[cfg(any(target_os = "linux", test))]
+                            let own = own_primary.get_or_insert_with(|| {
+                                self.owns_in_process_primary().then(|| self.owned_primary_text(app))
+                            });
+                            #[cfg(not(any(target_os = "linux", test)))]
+                            let own = &own_primary;
+                            if let Some(text) = own {
+                                let bytes = (crate::clipboard::is_valid_mime(&mime)
+                                    && crate::clipboard::is_plain_text_mime(&mime))
+                                    .then(|| text.as_ref().map(|t| t.as_bytes().to_vec()))
+                                    .flatten();
+                                let _ = self.format_read_result(id, bytes);
+                            } else {
+                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
+                                    id,
+                                    kind: crate::ClipboardReadKind::PrimarySelectionFormat { mime },
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -377,6 +436,9 @@ impl RuntimeCore {
         }
         if tx.take_cold(|cold| &mut cold.release_damage_copy) {
             self.host.companion.request_release_damage_copy();
+        }
+        if tx.take_cold(|cold| &mut cold.cold_trim) {
+            self.host.companion.request_cold_trim();
         }
         let gpu_reads = tx.take_cold(|cold| &mut cold.gpu_resource_reads);
         if !gpu_reads.is_empty() {
@@ -500,7 +562,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
         let (selection, virtual_selection) = self.selection_state_snapshot(app);
         let mut tx = Tx { system_dark: Some(self.env.system_dark), mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, key_platform: Some(self.kbd.key_platform), selection,
-            input_time: crate::input::time::current(), clock: self.polled_at(), wall_time_ns: Some(self.frame.wall_now_ns(self.polled_at())), t: self.t, scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
+            input_time: crate::input::time::current(), clock: self.polled_at(), wall_time_ns: Some(self.frame.wall_now_ns(self.polled_at())), t: self.t, scale: self.env.scale, double_click_interval: self.double_click_interval, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
             hover: self.hover_snapshot(),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
         self.refresh_tx_focus(&mut tx);

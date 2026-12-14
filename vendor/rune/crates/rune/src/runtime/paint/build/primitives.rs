@@ -44,6 +44,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) hit_clip: [f32; 4],
     pub(super) fade: [f32; 4],
     pub(super) fade_origin: [f32; 4],
+    pub(super) rounded: Option<([f32; 4], [f32; 4])>,
     pub(super) vp: [f32; 4],
     pub(super) pressed: f32,
     pub(super) press_to: Option<Color>,
@@ -81,7 +82,7 @@ impl RuntimeCore {
     pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>) {
         let NodePaint {
             i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
-            radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
+            radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin, rounded,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer,
             loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
@@ -171,19 +172,39 @@ impl RuntimeCore {
             let c = m.as_slice();
             c[15] == 0.0 && c[16] == 0.0 && c[17] == 0.0 && c[18].is_finite() && c[19].is_finite() && c[18] + c[19] >= 1.0
         });
-        let has_rounded_clip = pcold.rounded.is_some() || n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some();
+        let box_rect = [r[0], r[1], w, h];
+        let box_shape = if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii };
+        let round_opaque = shadow_paint::own_round_preserves_opaque_caster(box_rect, box_shape, pcold.rounded, rounded);
         let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && !n.vis.has_surface()
-            && fade == [0.0; 4] && !has_rounded_clip && matrix_opaque;
+            && fade == [0.0; 4] && round_opaque && matrix_opaque;
         let see_through = casts && fill_a < 1.0 && (fill_a > 0.0 || n.vis.shadow_outside);
         let dim_hole = (slant == 0.0 && ((solid && o < 1.0) || see_through)).then(|| crate::system_material::clamp_radius(radii, w, h) * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 });
         let cast = shadow_paint::Caster {
-            rect: [r[0], r[1], w, h], radii, shape: if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii },
+            rect: box_rect, radii, shape: box_shape,
             k_px, opacity: o, srgb, clip, fade, hole: native_material.or(wayland_blur_hole).or(windows_blur_hole).or(blur_hole).or(dim_hole), opaque,
         };
         shadow_paint::push_node_outer_shadows(&mut self.instances, &self.scene, &self.motion, self.reduced_motion, n, stuck_shadows, focus_flat, &cast);
         // Shadows keep circular corners; the element's own shapes take the sign, and
         // negative radii draw continuous corners (shader.wgsl `sd_rounded`).
         let radii = if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii };
+        let content_clip = if n.collapsing() && !n.clips_both_axes() {
+            intersect(clip, r)
+        } else {
+            clip
+        };
+        let has_native_view = n.cold.get().is_some_and(|c| c.native_view.is_some());
+        let under_punched = if has_native_view {
+            let in_isolated_layer = in_open_layer || isolate || in_cache || turn_index != 0;
+            let turned_clip = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)).map(|t| (t.bbox(r), t.outer_clip));
+            self.record_native_view_draw(i, r, radii, effective_opacity, pinh_clip, content_clip, fade, fade_origin, vp, turned_clip, in_isolated_layer)
+        } else {
+            false
+        };
+        let n = &self.tree.nodes[i];
+        let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
+            Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
+            _ => (0.0, &[]),
+        };
         let mut overlay = [0.0f32; 4];
         if let Some(c) = n.focus.highlight && self.highlight_visible(i) {
             overlay = over(premul(c, 1.0, srgb), overlay);
@@ -199,7 +220,7 @@ impl RuntimeCore {
         }
         let layered = n.vis.gradient.is_some() || n.vis.radial.is_some() || n.vis.has_surface();
         let base_color = |c: Color| blend::flat_base(c, srgb, !layered && n.vis.border_width() == 0.0 && c.a * o < 1.0);
-        let base = if native_material.is_some() { [0.0; 4] } else { base_color(resolved_fill) };
+        let base = if native_material.is_some() || under_punched { [0.0; 4] } else { base_color(resolved_fill) };
         let fill = if layered { base } else { over(overlay, base) }.map(|c| c * o);
         let bw = pixel_snap::line_width(n.vis.border_width() * target_s) * stroke_user_sc;
         let focus_border = n.focus.border.filter(|_| self.focus_ring_visible(i));
@@ -522,13 +543,7 @@ impl RuntimeCore {
                 });
             }
         }
-        let content_clip = if n.collapsing() && !n.clips_both_axes() {
-            intersect(clip, r)
-        } else {
-            clip
-        };
         let has_web_image = n.vis.cold.get().is_some_and(|c| c.web_image.is_some());
-        let has_native_view = n.cold.get().is_some_and(|c| c.native_view.is_some());
         let web_border_inset = if border_a > 0.0005 || dashed.is_some() { padding } else { [0.0; 4] };
         let rot_has_children = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
         let rot_in_layer = !rot_has_children && (isolate || in_cache || skip_paint || turned);
@@ -660,7 +675,7 @@ impl RuntimeCore {
         let icon_start = self.paint.keep.cycles.icons.len();
         let leaf_cycle_eligible = !recorded_plain_rect && !rot_has_children && !isolate && !in_cache
             && !skip_paint && loop_vis && !turned && cover.is_none() && !layered && !apart
-            && focus_ring.is_none() && overlay == [0.0; 4];
+            && focus_ring.is_none() && overlay == [0.0; 4] && !has_native_view;
         let rotated = turn_index
             .checked_sub(1)
             .and_then(|k| self.paint.turn_scratch.get(k as usize))
@@ -683,7 +698,7 @@ impl RuntimeCore {
                 rotated,
                 rigid,
                 rigid_shift: eff_shift,
-                rigid_gliding: pcold.rigid_gliding[0] || pcold.rigid_gliding[1],
+                rigid_gliding: pcold.rigid_gliding,
                 snaps,
                 radii,
                 sc, stroke_sc,
@@ -737,10 +752,6 @@ impl RuntimeCore {
         }
         if has_web_image {
             self.record_web_image(i, r, radii, web_border_inset, effective_opacity, pinh_clip, content_clip, turn_index);
-        }
-        if has_native_view {
-            let turned_clip = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)).map(|t| (t.bbox(r), t.outer_clip));
-            self.record_native_view_draw(i, r, radii, effective_opacity, pinh_clip, content_clip, vp, turned_clip);
         }
         if self.paint.paint_rank.is_some() && !in_cache && !skip_paint && unscaled && (scale_motion == ScaleMotion::Still || moving_to_one) && !turned && cover.is_none() && self.tree.nodes[i].vis.cold.get().is_none_or(|c| c.growth_card.is_none()) { self.record_pixel_probe(i, raw_edges.map(|v| v * s), r, content_start); }
         (faded_slot, text_start)

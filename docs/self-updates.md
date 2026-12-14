@@ -14,6 +14,19 @@ keep running. If re-exec fails after the window closes, Rex sends a critical des
 notification through the session notification service, logs the error (and any delivery
 failure) to stderr and exits with status 1; reopen Rex or repair the installation.
 
+If `install.sh` upgrades Rex while it is running, opening Settings → Updates
+checks the local receipt even when network checks are off. If the receipt's
+path and SHA-256 match the installed binary and its version is newer than the
+running client, the page shows that version and offers **Restart to finish**.
+Clicking a stale **Update now** also finds the installed version without
+downloading it again. A replacement without a matching receipt gets the
+appropriate package or standalone instructions instead.
+
+A desktop launcher can start a custom install under `~/.local` without the
+original `XDG_BIN_HOME`. The verified install still gets restart detection.
+For new installs, run `install.sh` with the original `XDG_BIN_HOME` in that
+case. Rex only writes updates to the configured location.
+
 ## Eligibility and trust
 
 - Only a release install whose schema-1 receipt matches the running binary and

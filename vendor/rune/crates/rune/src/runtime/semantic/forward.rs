@@ -66,14 +66,27 @@ impl RuntimeCore {
     }
 
     /// Whether continuous scroll or drag motion is active (used to pace desktop AccessKit turns).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(any(test, all(feature = "accessibility", target_os = "windows"))), allow(dead_code))]
     #[inline]
     pub(crate) fn a11y_motion_active(&self) -> bool {
         self.semantic_view().motion_active()
     }
 
-    /// Whether streaming text growth/reveal (`AnimSource::GROWTH | AnimSource::REVEAL`) is active.
+    /// Whether non-streaming motion (scroll, drag, layout springs, window move, or non-streaming
+    /// animation tracks) is active.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn a11y_non_streaming_motion_active(&self) -> bool {
+        self.semantic_view().non_streaming_motion_active()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_size_springs(&self) -> bool {
+        self.frame.live_size_springs
+    }
+
+    /// Whether streaming text growth/reveal (`AnimSource::GROWTH | AnimSource::REVEAL`) is active.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn a11y_streaming_active(&self) -> bool {
         crate::a11y::tree::streaming_active(self.semantic_view())

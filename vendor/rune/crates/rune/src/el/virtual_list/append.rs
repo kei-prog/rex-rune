@@ -7,34 +7,35 @@ impl VirtualList {
     /// `self.keys` is non-empty: checks the existing prefix with [`Self::mismatch_before_append`]
     /// (warning once in debug builds on a broken promise), reads only `self.keys.len()..count`,
     /// and delegates to [`Self::append_row_keys`]. Returns `None` to fall back to the full path.
-    pub(crate) fn try_append_rows<'a>(
+    pub(crate) fn try_append_rows(
         &mut self,
         path: &str,
-        count: usize,
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
         commit: u64,
         offset: Option<f64>,
-        mut key_at: impl FnMut(usize) -> std::borrow::Cow<'a, str>,
     ) -> Option<Option<(String, f64)>> {
-        if self.keys.is_empty() || count <= self.keys.len() {
+        if self.keys.is_empty() || rows.count <= self.keys.len() {
             return None;
         }
-        if let Some((i, got)) = self.mismatch_before_append(&mut key_at) {
+        if let Some((i, got)) = self.mismatch_before_append(rows, state) {
             #[cfg(debug_assertions)]
             crate::tooling::perf_warn::virtual_rows_append_broken(path, self.append_source, i, &self.keys[i], &got);
             let _ = (path, i, got);
             return None;
         }
-        let new = (self.keys.len()..count).map(|i| RowKey::from(key_at(i))).collect();
+        let new = rows.collect_keys_range(state, self.keys.len()..rows.count);
         self.append_row_keys(new, commit, offset)
     }
 
-    /// Checks whether the existing rows still match `key_at` before taking the append-only fast
+    /// Checks whether the existing rows still match `rows` before taking the append-only fast
     /// path. Always probes the start, midpoint and end of `self.keys` (at most 3 calls, O(1));
     /// debug builds also check the currently mounted window (`self.range`). Returns the first
     /// mismatched `(index, actual_key)`, or `None` when every checked row matches.
-    pub(crate) fn mismatch_before_append<'a>(
+    pub(crate) fn mismatch_before_append(
         &self,
-        mut key_at: impl FnMut(usize) -> std::borrow::Cow<'a, str>,
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
     ) -> Option<(usize, String)> {
         let len = self.keys.len();
         if len == 0 {
@@ -44,9 +45,8 @@ impl VirtualList {
         for i in [0, len / 2, len - 1] {
             if i == prev { continue; }
             prev = i;
-            let got = key_at(i);
-            if got.as_ref() != self.keys[i] {
-                return Some((i, got.into_owned()));
+            if let Some(got) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
+                return Some((i, got));
             }
         }
         #[cfg(debug_assertions)]
@@ -55,9 +55,8 @@ impl VirtualList {
             let end = self.range.end.min(len);
             for i in start..end {
                 if i == 0 || i == len / 2 || i == len - 1 { continue; }
-                let got = key_at(i);
-                if got.as_ref() != self.keys[i] {
-                    return Some((i, got.into_owned()));
+                if let Some(got) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
+                    return Some((i, got));
                 }
             }
         }
@@ -181,30 +180,31 @@ impl VirtualList {
     /// Debug-only: warns once if a newly mounted existing row's key no longer matches what the
     /// list recorded before an `El::virtual_rows_append_only` fast path.
     #[cfg(debug_assertions)]
-    pub(crate) fn check_append_row_key<'a>(
+    pub(crate) fn check_append_row_key(
         &self,
         path: &str,
         i: usize,
         commit: u64,
-        key_at: impl FnOnce(usize) -> std::borrow::Cow<'a, str>,
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
     ) {
         if !self.append_only_fast || self.born[i] >= commit || self.shown.contains(self.keys[i].as_str()) {
             return;
         }
-        let actual = key_at(i);
-        if actual.as_ref() != self.keys[i] {
+        if let Some(actual) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
             crate::tooling::perf_warn::virtual_rows_append_broken(
-                path, self.append_source, i, &self.keys[i], actual.as_ref(),
+                path, self.append_source, i, &self.keys[i], &actual,
             );
         }
     }
 
     /// The list's own scroll offset, and whether its window is pinned to its end, for its
-    /// viewport scrolled to `scroll` (`pinned`: the viewport holds its end). A nested list
+    /// viewport scrolled to `scroll` (`pinned`: the viewport holds its end). A nested list, or a
+    /// shared-viewport list with trailing content below it (`!sole_scroll_child && tail > 0.0`),
     /// is never pinned itself: it stands where the viewport's end leaves it.
     pub fn at(&self, scroll: f64, pinned: bool) -> (f64, bool) {
         let top = f64::from(self.top);
-        if !self.nested {
+        if !self.nested && (self.sole_scroll_child || self.tail <= 0.0) {
             return ((scroll - top).max(0.0), pinned);
         }
         let offset = if pinned {
@@ -215,18 +215,24 @@ impl VirtualList {
         (offset.max(0.0), false)
     }
 
-    /// [`VirtualList::at`], noting whether a nested list lies wholly above the viewport's top
-    /// and so anchors nothing (`select`, `hold` and the commits that anchor the reader).
+    /// [`VirtualList::at`], noting whether a nested or shared-viewport list lies wholly above the
+    /// viewport's top and so anchors nothing (`select`, `hold` and the commits that anchor the
+    /// reader).
     pub fn locate(&mut self, scroll: f64, pinned: bool) -> (f64, bool) {
         let at = self.at(scroll, pinned);
-        self.passed = self.nested && at.0 >= self.extent();
+        self.passed = !at.1 && (self.nested || !self.sole_scroll_child) && at.0 >= self.extent();
         at
     }
 
-    /// Whether the list is nested and wholly above the viewport's top, so it anchors nothing
-    /// ([`VirtualList::locate`]).
+    /// Whether the list is nested or shares its viewport and lies wholly above the viewport's top,
+    /// so it anchors nothing and unmounts once scrolled past overscan ([`VirtualList::locate`]).
     pub fn passed(&self) -> bool {
         self.passed
+    }
+
+    #[inline]
+    pub(crate) fn set_passed(&mut self, passed: bool) {
+        self.passed = passed;
     }
 
     /// Row `row`'s `(start, end)` bounds (including `pad_start`, excluding trailing gap) relative

@@ -446,7 +446,7 @@ impl Workspace {
                     session: session.to_owned(),
                     key: format!("slot-tab:{}:{id}", slot.id.0),
                     ordinal: index,
-                    viewport: slot.rail.viewport,
+                    viewport: slot.rail.viewport[2],
                     numbers: options.tab_numbers,
                     icons: options.tab_icon_count,
                     fill: options.tabs_fill_available_space,

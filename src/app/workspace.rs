@@ -290,9 +290,14 @@ pub struct Workspace {
 #[derive(Clone, Debug)]
 pub struct TabStrip {
     pub room: f32,
-    pub viewport: f32,
+    pub viewport: [f32; 4],
+    /// The selected tab as its strip last saw it (`tab_rail::follow_selected`).
+    pub followed: Option<super::tab_rail::Followed>,
     pub content: f32,
     pub pos: rune::Live<[f32; 2]>,
+    /// The viewport's width as the scroller reported it the time before last and last;
+    /// `tab_rail::follow_selected` levels the two once it has read them.
+    pub told: rune::Live<[f32; 2]>,
     pub fade: [rune::Live<f32>; 2],
 }
 
@@ -300,9 +305,11 @@ impl Default for TabStrip {
     fn default() -> Self {
         Self {
             room: 0.,
-            viewport: 0.,
+            viewport: [0.; 4],
+            followed: None,
             content: 0.,
             pos: rune::Live::new([0.; 2]),
+            told: rune::Live::new([0.; 2]),
             fade: [rune::Live::new(0.35), rune::Live::new(1.)],
         }
     }
@@ -454,7 +461,9 @@ impl Workspace {
             next_fetch_id: 0,
             claimed: HashSet::new(),
             handle,
-            window_focused: true,
+            // Rune reports an already focused window at creation, but a background
+            // window can receive no focus event at all until it comes forward.
+            window_focused: false,
             own_frame: cfg!(test) || super::platform::chrome::OWN_FRAME,
             window_buttons: Default::default(),
             window_state: Default::default(),
@@ -1223,6 +1232,9 @@ impl Workspace {
             self.pane_follow.forget();
         }
         if !focused {
+            if self.panel.as_ref().is_some_and(Panel::is_context_menu) {
+                self.cancel_panel_quiet();
+            }
             self.cancel_layer_drag();
             self.cancel_slot_drag();
             self.cancel_rearrange();

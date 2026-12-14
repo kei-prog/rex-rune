@@ -1,25 +1,31 @@
-//! Bounded spatial clustering for dense primitive changes (`> MANY` instances).
+//! Bounded spatial clustering for dense or reordered primitive changes (`Area::Many` and
+//! reordered `Area::All` fallbacks).
 //!
-//! When dense charts, sparklines, or perf dashboards (`Shape`, `Kind::Triangle`, `Kind::Segment`,
-//! `Kind::Rect`, plus mixed `Kind::Glyph` readouts) change more than `MANY` primitives across
-//! disjoint screen regions (for example a live performance overlay and a timeline indicator),
-//! folding the differing middle slice into a single bounding box can span more than `MOST` of the
-//! target and force a full-window redraw.
+//! When dense charts, sparklines, perf dashboards (`Shape`, `Kind::Triangle`, `Kind::Segment`,
+//! `Kind::Rect`, plus mixed `Kind::Glyph` readouts), or reordered/length-shifted streaming panes
+//! change across disjoint screen regions (for example a live performance overlay and a timeline
+//! indicator), folding the differing middle slice into a single bounding box can span more than
+//! `MOST` of the target and force a full-window redraw.
 //!
-//! This module runs only on the `Area::Many` middle-union fallback after `prefix_layer_clip` has
-//! validated any open enclosing `Kind::Layer` scopes. It tracks an inline clip stack across
-//! balanced pointwise (`layer_is_in_place`) `Kind::Layer .. Kind::LayerEnd` markers, bins every
-//! changed old and new record into a fixed `8x8` stack grid under a strict work cap, and merges
-//! clusters into at most `RECTS` strictly non-overlapping dirty rectangles. Any non-pointwise
-//! layer (blur, rotation, custom shader, transform, filter), unbalanced or overflowing layer
-//! depth, effect, backdrop blur, unknown kind, non-finite geometry, work-cap overrun, or `> MOST`
-//! coverage fails closed cleanly.
+//! This module runs on both `Area::Many` and reordered `Area::All` middle-union fallbacks after
+//! `prefix_layer_clip` has validated any open enclosing `Kind::Layer` scopes. It tracks an inline
+//! clip stack across balanced pointwise (`layer_is_in_place`) `Kind::Layer .. Kind::LayerEnd`
+//! markers, skips synced byte-identical interior runs on both equal-length and unequal-length
+//! slices (monotonic two-pointer alignment), bins every changed or reordered old and new record
+//! into a fixed `8x8` stack grid under a strict work cap, and merges clusters into at most
+//! `RECTS` strictly non-overlapping dirty rectangles. Any non-pointwise layer (blur, rotation,
+//! affine/perspective transform, custom shader, drop shadow, motion blur, scroll-fade blur),
+//! unbalanced or overflowing layer depth, effect, backdrop blur, unknown kind, non-finite
+//! geometry, work-cap overrun, or `> MOST` coverage fails closed cleanly.
 
 use crate::render::{Instance, Kind};
 
-use super::super::{MANY, RECTS};
+use super::super::{InlineArea, MANY, RECTS};
+use super::flat_rect::{MAX_SYM_HOLES, finalize_with_holes_inline, push_hole, push_rect_diff};
+use super::many_flat::{ManySymPair, extract_many_sym_pairs};
 use super::{
-    area_u64, bounds_from_quad, clip_bounds, intersect_rect, join, layer_is_in_place, push_near,
+    area_u64, bounds, bounds_from_quad, clip_bounds, intersect_rect, join, layer_is_in_place,
+    push_near,
 };
 
 /// Coarse spatial grid dimension (`GRID * GRID = 64` stack buckets; bounded `O(1)` merge).
@@ -28,12 +34,95 @@ const GRID: usize = 8;
 const MAX_CLUSTER_INSTANCES: usize = 32_768;
 /// Maximum balanced `Kind::Layer` nesting depth tracked inline inside `try_cluster_middle`.
 const MAX_LAYER_DEPTH: usize = 8;
+/// Maximum local shift probed on either side when resyncing unequal-length middle slices.
+const SYNC_WINDOW: usize = 32;
+/// Total probe budget per frame for unequal-length interior resync so worst-case work stays O(N).
+pub(super) const SYNC_PROBE_BUDGET: usize = 4_096;
+/// Direction and offset to advance one side to lock onto an unchanged interior run.
+#[derive(Clone, Copy)]
+pub(super) enum SyncShift {
+    AdvanceNew(usize),
+    AdvanceOld(usize),
+}
 
-/// Outcome of attempting to spatially cluster a `> MANY` middle slice.
+#[inline]
+pub(super) fn fast_same_inst(a: &Instance, b: &Instance) -> bool {
+    a.params[1].to_bits() == b.params[1].to_bits()
+        && a.rect[0].to_bits() == b.rect[0].to_bits()
+        && bytemuck::bytes_of(a) == bytemuck::bytes_of(b)
+}
+
+#[inline]
+fn anchor_matches(old_mid: &[Instance], oi: usize, new_mid: &[Instance], ni: usize) -> bool {
+    if !fast_same_inst(&old_mid[oi], &new_mid[ni]) {
+        return false;
+    }
+    if oi + 1 < old_mid.len() && ni + 1 < new_mid.len() {
+        fast_same_inst(&old_mid[oi + 1], &new_mid[ni + 1])
+    } else {
+        true
+    }
+}
+
+/// Searches for a monotonic shift `(oi, ni + d)` or `(oi + d, ni)` locking onto a shared
+/// unchanged interior run, probing the exact remaining length delta in `O(1)` first before a
+/// bounded `SYNC_WINDOW` scan.
+pub(super) fn find_sync_shift(
+    old_mid: &[Instance],
+    oi: usize,
+    new_mid: &[Instance],
+    ni: usize,
+    budget: &mut usize,
+) -> Option<SyncShift> {
+    if *budget == 0 || oi >= old_mid.len() || ni >= new_mid.len() {
+        return None;
+    }
+    let old_rem = old_mid.len() - oi;
+    let new_rem = new_mid.len() - ni;
+    if new_rem > old_rem {
+        let d = new_rem - old_rem;
+        *budget = budget.saturating_sub(1);
+        if anchor_matches(old_mid, oi, new_mid, ni + d) {
+            return Some(SyncShift::AdvanceNew(d));
+        }
+    } else if old_rem > new_rem {
+        let d = old_rem - new_rem;
+        *budget = budget.saturating_sub(1);
+        if anchor_matches(old_mid, oi + d, new_mid, ni) {
+            return Some(SyncShift::AdvanceOld(d));
+        }
+    }
+    let max_new = SYNC_WINDOW.min(new_rem.saturating_sub(1));
+    let max_old = SYNC_WINDOW.min(old_rem.saturating_sub(1));
+    let limit = max_new.max(max_old);
+    for d in 1..=limit {
+        if d <= max_new {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            if anchor_matches(old_mid, oi, new_mid, ni + d) {
+                return Some(SyncShift::AdvanceNew(d));
+            }
+        }
+        if d <= max_old {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            if anchor_matches(old_mid, oi + d, new_mid, ni) {
+                return Some(SyncShift::AdvanceOld(d));
+            }
+        }
+    }
+    None
+}
+
+/// Outcome of attempting to spatially cluster a `> MANY` or reordered middle slice.
 pub(super) enum ClusterOutcome {
     /// Strictly non-overlapping dirty rectangles (`<= RECTS`) whose total area is `<= MOST`.
     Clustered(Vec<[u32; 4]>),
-    /// Total dirty area exceeds `MOST` of the target; escalate directly to `Area::Many`.
+    /// Total dirty area exceeds `MOST` of the target; escalate directly to the caller's fallback.
     Many,
     /// Encountered a non-local hazard (non-pointwise `Kind::Layer`, `Kind::Effect`,
     /// `Kind::BackdropBlur`, unknown kind, or non-finite geometry); fail closed directly to
@@ -98,7 +187,7 @@ impl ClipStack {
 struct BinCtx {
     w2: u64,
     h2: u64,
-    max_area: f32,
+    max_area: u64,
     check_max: bool,
 }
 
@@ -184,7 +273,7 @@ fn bin_rect(
         .min((GRID - 1) as u64) as usize;
     let slot = &mut buckets[by * GRID + bx];
     let next = slot.map_or(r, |b| join(b, r));
-    if bin.check_max && area_u64(next) as f32 > bin.max_area {
+    if bin.check_max && area_u64(next) > bin.max_area {
         return false;
     }
     *slot = Some(next);
@@ -224,6 +313,32 @@ fn apply_step(
 }
 
 #[inline]
+fn step_synced_skip(
+    inst: &Instance,
+    size: (u32, u32),
+    old_stack: &mut ClipStack,
+    new_stack: &mut ClipStack,
+    synced_depth: &mut usize,
+) -> Option<ClusterOutcome> {
+    match step_instance(inst, size, old_stack) {
+        Step::Layer(_) => {
+            new_stack.clips[new_stack.depth] = old_stack.clips[old_stack.depth - 1];
+            new_stack.depth += 1;
+            *synced_depth += 1;
+            None
+        }
+        Step::LayerEnd => {
+            new_stack.pop();
+            *synced_depth -= 1;
+            None
+        }
+        Step::Plain { .. } => None,
+        Step::Fallback => Some(ClusterOutcome::Fallback),
+        Step::Unsafe => Some(ClusterOutcome::Unsafe),
+    }
+}
+
+#[inline]
 fn rects_overlap(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
@@ -256,17 +371,144 @@ pub(super) struct ClusterCtx {
     pub size: (u32, u32),
     pub prefix_clip: Option<[u32; 4]>,
     pub prefix_depth: usize,
-    pub max_area: f32,
+    pub max_area: u64,
+    pub is_reordered: bool,
+}
+
+struct WalkState {
+    buckets: [Option<[u32; 4]>; GRID * GRID],
+    old_stack: ClipStack,
+    new_stack: ClipStack,
+    synced_depth: usize,
+    geom_count: usize,
+    other_count: usize,
+    skipped_unchanged: usize,
+    probe_budget: usize,
+}
+
+fn walk_cluster_segment(
+    old_seg: &[Instance],
+    new_seg: &[Instance],
+    size: (u32, u32),
+    bin: BinCtx,
+    w: &mut WalkState,
+) -> Option<ClusterOutcome> {
+    if old_seg.len() == new_seg.len() {
+        for (o, n) in old_seg.iter().zip(new_seg) {
+            if w.old_stack.depth == w.synced_depth
+                && w.new_stack.depth == w.synced_depth
+                && fast_same_inst(o, n)
+            {
+                if let Some(stop) =
+                    step_synced_skip(o, size, &mut w.old_stack, &mut w.new_stack, &mut w.synced_depth)
+                {
+                    return Some(stop);
+                }
+                w.skipped_unchanged += 1;
+                continue;
+            }
+            let o_step = step_instance(o, size, &mut w.old_stack);
+            w.synced_depth = w.synced_depth.min(w.old_stack.depth);
+            if let Some(stop) = apply_step(o_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+                return Some(stop);
+            }
+            let n_step = step_instance(n, size, &mut w.new_stack);
+            w.synced_depth = w.synced_depth.min(w.new_stack.depth);
+            if let Some(stop) = apply_step(n_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+                return Some(stop);
+            }
+        }
+        return None;
+    }
+    let (mut oi, mut ni) = (0usize, 0usize);
+    while oi < old_seg.len() && ni < new_seg.len() {
+        let synced = w.old_stack.depth == w.synced_depth && w.new_stack.depth == w.synced_depth;
+        if synced && fast_same_inst(&old_seg[oi], &new_seg[ni]) {
+            if let Some(stop) = step_synced_skip(
+                &old_seg[oi],
+                size,
+                &mut w.old_stack,
+                &mut w.new_stack,
+                &mut w.synced_depth,
+            ) {
+                return Some(stop);
+            }
+            w.skipped_unchanged += 1;
+            oi += 1;
+            ni += 1;
+            continue;
+        }
+        if synced
+            && let Some(shift) = find_sync_shift(old_seg, oi, new_seg, ni, &mut w.probe_budget)
+        {
+            match shift {
+                SyncShift::AdvanceNew(d) => {
+                    for inst in &new_seg[ni..ni + d] {
+                        let step = step_instance(inst, size, &mut w.new_stack);
+                        w.synced_depth = w.synced_depth.min(w.new_stack.depth);
+                        if let Some(stop) =
+                            apply_step(step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin)
+                        {
+                            return Some(stop);
+                        }
+                    }
+                    ni += d;
+                    continue;
+                }
+                SyncShift::AdvanceOld(d) => {
+                    for inst in &old_seg[oi..oi + d] {
+                        let step = step_instance(inst, size, &mut w.old_stack);
+                        w.synced_depth = w.synced_depth.min(w.old_stack.depth);
+                        if let Some(stop) =
+                            apply_step(step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin)
+                        {
+                            return Some(stop);
+                        }
+                    }
+                    oi += d;
+                    continue;
+                }
+            }
+        }
+        let o_step = step_instance(&old_seg[oi], size, &mut w.old_stack);
+        w.synced_depth = w.synced_depth.min(w.old_stack.depth);
+        if let Some(stop) = apply_step(o_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+            return Some(stop);
+        }
+        let n_step = step_instance(&new_seg[ni], size, &mut w.new_stack);
+        w.synced_depth = w.synced_depth.min(w.new_stack.depth);
+        if let Some(stop) = apply_step(n_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+            return Some(stop);
+        }
+        oi += 1;
+        ni += 1;
+    }
+    for inst in &old_seg[oi..] {
+        let step = step_instance(inst, size, &mut w.old_stack);
+        w.synced_depth = w.synced_depth.min(w.old_stack.depth);
+        if let Some(stop) = apply_step(step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+            return Some(stop);
+        }
+    }
+    for inst in &new_seg[ni..] {
+        let step = step_instance(inst, size, &mut w.new_stack);
+        w.synced_depth = w.synced_depth.min(w.new_stack.depth);
+        if let Some(stop) = apply_step(step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+            return Some(stop);
+        }
+    }
+    None
 }
 
 /// Attempts to cluster the differing middle slices `old_mid` and `new_mid` (plus any matching
-/// closing tail in `suffix`) into at most `RECTS` strictly non-overlapping dirty rectangles whose
-/// total area stays within `ctx.max_area`.
+/// closing tail in `suffix`) into at most `RECTS` dirty rectangles whose total area stays within
+/// `ctx.max_area`.
 ///
-/// Caller must have already verified `fallback == Area::Many` and validated any open enclosing
-/// prefix `Kind::Layer` scopes via `prefix_layer_clip`, passing their intersected
-/// `ctx.prefix_clip` and nesting count `ctx.prefix_depth`.
+/// Caller must have validated any open enclosing prefix `Kind::Layer` scopes via
+/// `prefix_layer_clip`, passing their intersected `ctx.prefix_clip` and nesting count
+/// `ctx.prefix_depth`.
 pub(super) fn try_cluster_middle(
+    prefix: &[Instance],
     old_mid: &[Instance],
     new_mid: &[Instance],
     suffix: &[Instance],
@@ -289,62 +531,67 @@ pub(super) fn try_cluster_middle(
         max_area: ctx.max_area,
         check_max,
     };
-    let mut buckets: [Option<[u32; 4]>; GRID * GRID] = [None; GRID * GRID];
-    let (mut geom_count, mut other_count) = (0usize, 0usize);
-    let mut old_stack = ClipStack::new(ctx.prefix_clip);
-    let mut new_stack = ClipStack::new(ctx.prefix_clip);
-    let mut synced_depth = 0usize;
+    let mut sym_pairs: [Option<ManySymPair>; MAX_SYM_HOLES] = [None; MAX_SYM_HOLES];
+    let sym_count = extract_many_sym_pairs(prefix, old_mid, new_mid, ctx.size, &mut sym_pairs);
+    let mut holes: Vec<[u32; 4]> = Vec::new();
+    let mut sym_strips: Vec<[u32; 4]> = Vec::new();
+    let mut w = WalkState {
+        buckets: [None; GRID * GRID],
+        old_stack: ClipStack::new(ctx.prefix_clip),
+        new_stack: ClipStack::new(ctx.prefix_clip),
+        synced_depth: 0,
+        geom_count: 0,
+        other_count: 0,
+        skipped_unchanged: 0,
+        probe_budget: SYNC_PROBE_BUDGET,
+    };
     let same_len = old_mid.len() == new_mid.len();
 
-    if same_len {
-        for (o, n) in old_mid.iter().zip(new_mid) {
-            if old_stack.depth == synced_depth
-                && new_stack.depth == synced_depth
-                && bytemuck::bytes_of(o) == bytemuck::bytes_of(n)
-            {
-                match step_instance(o, ctx.size, &mut old_stack) {
-                    Step::Layer(_) => {
-                        new_stack.clips[new_stack.depth] = old_stack.clips[old_stack.depth - 1];
-                        new_stack.depth += 1;
-                        synced_depth += 1;
+    let (mut seg_o, mut seg_n) = (0usize, 0usize);
+    for pair in sym_pairs[..sym_count].iter().flatten() {
+        if let Some(stop) = walk_cluster_segment(
+            &old_mid[seg_o..pair.old_idx],
+            &new_mid[seg_n..pair.new_idx],
+            ctx.size,
+            bin,
+            &mut w,
+        ) {
+            return stop;
+        }
+        if w.old_stack.depth != w.new_stack.depth
+            || w.old_stack.clips[..w.old_stack.depth] != w.new_stack.clips[..w.new_stack.depth]
+        {
+            return ClusterOutcome::Unsafe;
+        }
+        w.synced_depth = w.old_stack.depth;
+        let active = w.old_stack.active();
+        let eff_inter = active.map_or(Some(pair.inter), |c| intersect_rect(pair.inter, c));
+        if let Some(hi) = eff_inter {
+            push_hole(&mut holes, hi);
+        }
+        if !pair.identical {
+            for inst in [&old_mid[pair.old_idx], &new_mid[pair.new_idx]] {
+                if let Some(r) = bounds(inst, ctx.size)
+                    .and_then(|r| active.map_or(Some(r), |c| intersect_rect(r, c)))
+                {
+                    match eff_inter {
+                        Some(hi) => push_rect_diff(r, hi, &mut sym_strips),
+                        None => sym_strips.push(r),
                     }
-                    Step::LayerEnd => {
-                        new_stack.pop();
-                        synced_depth -= 1;
-                    }
-                    Step::Plain { .. } => {}
-                    Step::Fallback => return ClusterOutcome::Fallback,
-                    Step::Unsafe => return ClusterOutcome::Unsafe,
                 }
-                continue;
             }
-            let o_step = step_instance(o, ctx.size, &mut old_stack);
-            synced_depth = synced_depth.min(old_stack.depth);
-            if let Some(stop) = apply_step(o_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
-                return stop;
-            }
-            let n_step = step_instance(n, ctx.size, &mut new_stack);
-            synced_depth = synced_depth.min(new_stack.depth);
-            if let Some(stop) = apply_step(n_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
-                return stop;
-            }
+            w.geom_count += 2;
         }
-    } else {
-        for inst in old_mid {
-            let step = step_instance(inst, ctx.size, &mut old_stack);
-            if let Some(stop) = apply_step(step, &mut buckets, &mut geom_count, &mut other_count, bin) {
-                return stop;
-            }
-        }
-        for inst in new_mid {
-            let step = step_instance(inst, ctx.size, &mut new_stack);
-            if let Some(stop) = apply_step(step, &mut buckets, &mut geom_count, &mut other_count, bin) {
-                return stop;
-            }
-        }
+        seg_o = pair.old_idx + 1;
+        seg_n = pair.new_idx + 1;
+    }
+    if let Some(stop) =
+        walk_cluster_segment(&old_mid[seg_o..], &new_mid[seg_n..], ctx.size, bin, &mut w)
+    {
+        return stop;
     }
 
-    if old_stack.depth != new_stack.depth {
+    if w.old_stack.depth != w.new_stack.depth {
         return ClusterOutcome::Unsafe;
     }
 
@@ -352,7 +599,7 @@ pub(super) fn try_cluster_middle(
     // (for example a panel whose `Kind::Layer` sits in `old_mid`/`new_mid` while its matching
     // `Kind::LayerEnd` was trimmed into the common suffix).
     let mut suffix_idx = 0usize;
-    while old_stack.depth > 0 {
+    while w.old_stack.depth > 0 {
         let Some(inst) = suffix.get(suffix_idx) else {
             return ClusterOutcome::Unsafe;
         };
@@ -360,30 +607,29 @@ pub(super) fn try_cluster_middle(
         if scanned > MAX_CLUSTER_INSTANCES {
             return ClusterOutcome::Fallback;
         }
-        if same_len && old_stack.depth == synced_depth && new_stack.depth == synced_depth {
-            match step_instance(inst, ctx.size, &mut old_stack) {
-                Step::Layer(_) => {
-                    new_stack.clips[new_stack.depth] = old_stack.clips[old_stack.depth - 1];
-                    new_stack.depth += 1;
-                    synced_depth += 1;
-                }
-                Step::LayerEnd => {
-                    new_stack.pop();
-                    synced_depth -= 1;
-                }
-                Step::Plain { .. } => {}
-                Step::Fallback => return ClusterOutcome::Fallback,
-                Step::Unsafe => return ClusterOutcome::Unsafe,
-            }
-        } else {
-            let o_step = step_instance(inst, ctx.size, &mut old_stack);
-            synced_depth = synced_depth.min(old_stack.depth);
-            if let Some(stop) = apply_step(o_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+        if w.old_stack.depth == w.synced_depth && w.new_stack.depth == w.synced_depth {
+            if let Some(stop) = step_synced_skip(
+                inst,
+                ctx.size,
+                &mut w.old_stack,
+                &mut w.new_stack,
+                &mut w.synced_depth,
+            ) {
                 return stop;
             }
-            let n_step = step_instance(inst, ctx.size, &mut new_stack);
-            synced_depth = synced_depth.min(new_stack.depth);
-            if let Some(stop) = apply_step(n_step, &mut buckets, &mut geom_count, &mut other_count, bin) {
+        } else {
+            let o_step = step_instance(inst, ctx.size, &mut w.old_stack);
+            w.synced_depth = w.synced_depth.min(w.old_stack.depth);
+            if let Some(stop) =
+                apply_step(o_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin)
+            {
+                return stop;
+            }
+            let n_step = step_instance(inst, ctx.size, &mut w.new_stack);
+            w.synced_depth = w.synced_depth.min(w.new_stack.depth);
+            if let Some(stop) =
+                apply_step(n_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin)
+            {
                 return stop;
             }
         }
@@ -417,23 +663,56 @@ pub(super) fn try_cluster_middle(
         }
     }
 
-    if !(geom_count > MANY / 4
-        || (geom_count > 0 && geom_count >= other_count)
-        || (geom_count >= 16 && geom_count.saturating_mul(8) >= other_count))
-    {
-        return ClusterOutcome::Fallback;
+    if sym_count > 0 {
+        let mut combined = Vec::with_capacity(sym_strips.len() + GRID * GRID);
+        combined.extend_from_slice(&sym_strips);
+        combined.extend(w.buckets.into_iter().flatten());
+        let InlineArea::Rects(list) = finalize_with_holes_inline(&mut combined, &holes, ctx.size)
+        else {
+            return ClusterOutcome::Many;
+        };
+        let mut rects = list.to_vec();
+        if !suffix_occluders.is_empty() {
+            rects = super::super::occlude::subtract_occluders(rects, suffix_occluders, sub_scratch);
+        }
+        let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
+        if total > ctx.max_area {
+            return ClusterOutcome::Many;
+        }
+        rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
+        return ClusterOutcome::Clustered(rects);
     }
 
+    let admit_geom = if ctx.is_reordered {
+        (!same_len && (w.geom_count > 0 || w.other_count > 0))
+            || (w.skipped_unchanged >= 16 && (w.geom_count > 0 || w.other_count > 0))
+            || (w.geom_count >= 16
+                && (w.geom_count > MANY / 4
+                    || w.geom_count >= w.other_count
+                    || w.geom_count.saturating_mul(8) >= w.other_count))
+    } else {
+        w.geom_count > MANY / 4
+            || (w.geom_count > 0 && w.geom_count >= w.other_count)
+            || (w.geom_count >= 16 && w.geom_count.saturating_mul(8) >= w.other_count)
+            || (!same_len && w.skipped_unchanged >= 16 && (w.geom_count > 0 || w.other_count > 0))
+    };
+    let tight_glyph_only = !ctx.is_reordered
+        && !old_mid.is_empty()
+        && !new_mid.is_empty()
+        && w.other_count > w.geom_count.saturating_mul(8);
+    if !admit_geom && !tight_glyph_only {
+        return ClusterOutcome::Fallback;
+    }
     let mut rects = Vec::with_capacity(RECTS.max(8));
-    for b in buckets.into_iter().flatten() {
+    for b in w.buckets.into_iter().flatten() {
         push_near(&mut rects, b);
     }
 
     while rects.len() > RECTS {
         if check_max {
             let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-            if total as f32 > ctx.max_area {
-                return ClusterOutcome::Many;
+            if total > ctx.max_area {
+                return if admit_geom { ClusterOutcome::Many } else { ClusterOutcome::Fallback };
             }
         }
         let mut best = (u64::MAX, u64::MAX, 0usize, 1usize);
@@ -463,9 +742,13 @@ pub(super) fn try_cluster_middle(
     }
 
     let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
-    if total as f32 > ctx.max_area {
-        return ClusterOutcome::Many;
+    if total > ctx.max_area {
+        return if admit_geom { ClusterOutcome::Many } else { ClusterOutcome::Fallback };
     }
     rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
     ClusterOutcome::Clustered(rects)
 }
+
+#[cfg(test)]
+#[path = "primitive_clusters_reorder_tests.rs"]
+mod reorder_tests;
