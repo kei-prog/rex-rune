@@ -17,9 +17,9 @@ jobs:
     runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
-      - name: Manifest and throwaway-key signing tests
+      - name: Install release test tools
+        run: sudo apt-get update && sudo apt-get install -y minisign dpkg
+      - name: Manifest, package payload and throwaway-key signing tests
         run: python3 scripts/test-release.py
 
   install-script:
@@ -91,9 +91,26 @@ jobs:
           cargo test --manifest-path vendor/rexrs/Cargo.toml --all-features
       - name: Build
         run: cargo build --locked --release --bin rex-rune
+      - name: Fetch pinned nFPM
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          version=2.49.2
+          case "$ARCH" in
+            x86_64) nfpm_arch=x86_64; digest=494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15 ;;
+            aarch64) nfpm_arch=arm64; digest=c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde ;;
+            *) exit 1 ;;
+          esac
+          archive="nfpm_${version}_Linux_${nfpm_arch}.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 --retry 5 -fsSLO "https://github.com/goreleaser/nfpm/releases/download/v$version/$archive"
+          echo "$digest  $archive" | sha256sum --check --strict
+          mkdir nfpm-bin
+          tar -xzf "$archive" -C nfpm-bin nfpm
+          echo "$RUNNER_TEMP/nfpm-bin" >> "$GITHUB_PATH"
       - name: Package
         run: |
-          python3 scripts/package-release.py --deb
+          python3 scripts/package-release.py --deb --rpm
           desktop-file-validate resources/dev.shuv.rex-rune.desktop
           # The second tarball is for the updater inside 0.7.x clients, which knows the client
           # as rex-linux: check it against that updater's rules.
@@ -167,6 +184,55 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.deb
+            dist/*.rpm
+          if-no-files-found: error
+
+  rpm-tests:
+    name: rpm-tests (${{ matrix.distro }})
+    needs: build
+    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: fedora
+            image: 'fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c'
+          - distro: alma10
+            image: 'almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375'
+          - distro: leap16
+            image: 'opensuse/leap:16.0@sha256:d6beaafc1474b65014958cc519a5cecaa4807e7c392cd147a7884375e6d29fff'
+          - distro: opensuse
+            image: 'opensuse/tumbleweed:latest@sha256:db1bb244ccae8f833e5c7b97cce0e910e6dd4a535c530eeebfc0414a13ba7bd0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+      - name: Stage a signed RPM repository with a throwaway Ed25519 subkey
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gnupg rpm createrepo-c
+          mkdir rpm-evidence
+          python3 scripts/test-rpm-repo.py --site "$RUNNER_TEMP/site"
+      - name: Inspect RPMs and test package-manager install and removal
+        env:
+          TEST_DISTRO: ${{ matrix.distro }}
+          TEST_IMAGE: ${{ matrix.image }}
+        shell: bash
+        run: |
+          if [[ "$TEST_DISTRO" == fedora || "$TEST_DISTRO" == opensuse ]]; then
+            bash scripts/test-rpm.sh "$TEST_DISTRO" "$TEST_IMAGE" 2>&1 | tee "rpm-evidence/$TEST_DISTRO.txt"
+          fi
+          bash scripts/test-rpm-repo.sh "$RUNNER_TEMP/site" "$TEST_IMAGE" 2>&1 | tee "rpm-evidence/$TEST_DISTRO-repo.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rpm-evidence-${{ matrix.distro }}
+          path: rpm-evidence/
           if-no-files-found: error
 
   arch-package:
@@ -196,7 +262,7 @@ jobs:
 
   attest:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [build, arch-package]
+    needs: [build, arch-package, rpm-tests]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -219,12 +285,13 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/*.deb
+            dist/*.rpm
             dist/install.sh
             dist/*.pkg.tar.zst
 
   manual-signing-test:
     if: github.event_name == 'workflow_dispatch'
-    needs: [build, arch-package, arch-tests, release-tools, install-script]
+    needs: [build, arch-package, arch-tests, rpm-tests, release-tools, install-script]
     runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
     permissions:
       contents: read
@@ -241,7 +308,7 @@ jobs:
         id: metadata
         run: |
           cp packaging/install/install.sh dist/install.sh
-          (cd dist && sha256sum -- *.tar.gz *.deb *.pkg.tar.zst > SHA256SUMS)
+          (cd dist && sha256sum -- *.tar.gz *.deb *.rpm *.pkg.tar.zst > SHA256SUMS)
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           python3 scripts/release-manifest.py --version "$version" --update-from 0.4.2
@@ -285,7 +352,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [build, arch-package, arch-tests, release-tools, install-script, attest]
+    needs: [build, arch-package, arch-tests, rpm-tests, release-tools, install-script, attest]
     runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
     # Default for plan question 6 (key custody): one reviewed job holds the signing secrets. See docs/releases.md.
     environment: release
@@ -304,13 +371,13 @@ jobs:
           pattern: linux-*
           path: dist
           merge-multiple: true
-      - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Install signing and repository tools
+        run: sudo apt-get update && sudo apt-get install -y minisign gnupg rpm createrepo-c
       - name: Checksums and manifest
         id: metadata
         run: |
           cp packaging/install/install.sh dist/install.sh
-          (cd dist && sha256sum -- *.tar.gz *.deb *.pkg.tar.zst > SHA256SUMS)
+          (cd dist && sha256sum -- *.tar.gz *.deb *.rpm *.pkg.tar.zst > SHA256SUMS)
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           # Oldest compatible tarball layout; raise only for an incompatible install change.
@@ -369,6 +436,9 @@ jobs:
 
           **Downloads:** `x86_64` / `amd64` for Intel/AMD; `aarch64` / `arm64` for ARM64.
           - **Debian/Ubuntu:** `sudo apt install ./rex-rune_*.deb` (choose your architecture).
+          - **Signed RPM repository:** [Set up dnf or zypper](https://github.com/shuv1337/rex-rune/blob/master/docs/install.md#signed-rpm-repository) for package-manager updates. The RPM downloads below are separate release assets.
+          - **Fedora:** `sudo dnf install ./rex-rune-*.rpm` (choose your architecture and verify the signed checksums first).
+          - **openSUSE:** `sudo zypper install --allow-unsigned-rpm ./rex-rune-*.rpm` (choose your architecture and verify the signed checksums first).
           - **User install/upgrade:** `curl --proto '=https' --tlsv1.2 -fsSL https://github.com/shuv1337/rex-rune/releases/latest/download/install.sh | sh`. Verifies the release before installing; needs `desktop-file-utils` and minisign or OpenSSL 3+.
           - **Manual tarball:** extract the matching `rex-rune-*.tar.gz` and run `bash install.sh` inside it. No root needed; requires `desktop-file-utils`.
           - **`rex-linux-*.tar.gz` is not for installing by hand.** Rex Rune was Rex Linux through 0.7.x; these two archives are this release in the layout the updater inside those clients expects, so **Update now** in 0.7.x still works.
@@ -378,10 +448,10 @@ jobs:
 
           Built natively on Ubuntu 24.04; requires glibc 2.39 or newer, graphics drivers, fontconfig, xkbcommon, and Wayland/X11 libraries. These are dynamically linked builds, not self-contained AppImages. See the bundled README for dependencies and installation.
 
-          Requires an existing Rex server with API revisions 0 through 37. Installing the client does not start, stop, or modify a Rex server.
+          Requires an existing Rex server with API revisions 0 through 41. Installing the client does not start, stop, or modify a Rex server.
           EOF
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Rex Rune ${GITHUB_REF_NAME#v}" --notes-file RELEASE-NOTES.md
-          gh release upload "$GITHUB_REF_NAME" ./*.tar.gz ./*.deb ./*.pkg.tar.zst ./*.pkg.tar.zst.sig SHA256SUMS SHA256SUMS.minisig latest.json latest.json.minisig install.sh install.sh.minisig
+          gh release upload "$GITHUB_REF_NAME" ./*.tar.gz ./*.deb ./*.rpm ./*.pkg.tar.zst ./*.pkg.tar.zst.sig SHA256SUMS SHA256SUMS.minisig latest.json latest.json.minisig install.sh install.sh.minisig
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
       - name: Rebuild signed repository from immutable releases
         env:

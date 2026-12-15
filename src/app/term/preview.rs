@@ -1,6 +1,7 @@
 //! A few lines of terminal content drawn by the pane's own row and cursor code, for the
 //! previews in Settings: what they show is what a terminal shows, selection colours, rounded
-//! corners and cursor shapes included. Like a terminal, a preview never animates.
+//! corners and cursor shapes included. Like a terminal, a preview never animates; its cursor
+//! blinks with the panes' when Blink speed is on.
 use super::{
     Marks, Metrics, RowBg, RowPass, RunStyle, TermColors, cursor_el, glyph_run, row_pass,
     selection_corners,
@@ -52,6 +53,8 @@ pub struct Sample<'a> {
     /// The terminal's default text and cursor colours.
     pub text: u32,
     pub cursor_color: u32,
+    /// The off half of a blink: the cursor is left out of this frame.
+    pub blink_off: bool,
 }
 
 impl Sample<'_> {
@@ -147,7 +150,9 @@ pub fn sample(key: &str, sample: &Sample<'_>, m: &Metrics, colors: &TermColors) 
             .key(format!("{key}/r{y}")),
         );
     }
-    if let Some(((col, line), shape)) = sample.cursor {
+    if let Some(((col, line), shape)) = sample.cursor
+        && !sample.blink_off
+    {
         let at = (col as f32 * m.cell.0, line as f32 * m.cell.1);
         grid = grid.child(
             cursor_el(shape, at, m.cell, rgb(sample.cursor_color)).key(format!("{key}/cursor")),

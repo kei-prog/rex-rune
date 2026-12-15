@@ -132,13 +132,116 @@ fn the_font_style_is_the_face_of_ordinary_text_and_bold_and_italic_can_be_left_u
             );
             for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
                 let actual = face(&m, bold, italic);
+                // A saved Bold style is ordinary text at 700; its bold is 300 heavier, or
+                // as heavy as weights go.
+                let ordinary = if style.bold() { 700. } else { 400. };
+                let heavier = if style.bold() { 900. } else { 700. };
                 assert_eq!(
-                    actual.weight == 700.,
-                    style.bold() || bold && drawing.bold()
+                    actual.weight,
+                    if bold && drawing.bold() {
+                        heavier
+                    } else {
+                        ordinary
+                    }
                 );
                 assert_eq!(actual.italic, style.italic() || italic && drawing.italic());
             }
         }
+    }
+}
+
+#[test]
+fn ordinary_and_bold_text_are_drawn_in_the_chosen_weights() {
+    // A weight of its own for ordinary text, slanted or not.
+    let medium = metrics_in(15., &font(|f| f.set_weight(500)), &[400, 500, 700, 800]);
+    assert_eq!((medium.style.weight, medium.style.italic), (500., false));
+    let slanted = metrics_for(
+        15.,
+        &font(|f| {
+            f.set_weight(300);
+            f.set_italic(true);
+        }),
+    );
+    assert_eq!((slanted.style.weight, slanted.style.italic), (300., true));
+
+    // Automatic bold is 300 heavier, at the nearest heavier weight the family has.
+    assert_eq!(medium.bold_weight, 800.);
+    assert_eq!(face(&medium, true, false).weight, 800.);
+    assert_eq!(face(&medium, false, false).weight, 500.);
+    let two = metrics_in(15., &font(|f| f.set_weight(500)), &[400, 700]);
+    assert_eq!(two.bold_weight, 700.);
+    // A family with one weight, or one whose weights aren't known: the request itself.
+    for weights in [&[400][..], &[]] {
+        assert_eq!(
+            metrics_in(15., &Typography::default(), weights).bold_weight,
+            700.
+        );
+    }
+    // A chosen bold weight is used as given, lighter than Automatic's or heavier.
+    let chosen = metrics_in(
+        15.,
+        &font(|f| f.set_bold_weight(Some(600))),
+        &[400, 600, 700],
+    );
+    assert_eq!(face(&chosen, true, true).weight, 600.);
+    assert!(face(&chosen, true, true).italic);
+    // Bold that isn't drawn stays in the ordinary weight whatever is chosen.
+    let undrawn = metrics_for(
+        15.,
+        &font(|f| {
+            f.set_bold_weight(Some(900));
+            f.bold_italic = BoldItalic::ItalicOnly;
+        }),
+    );
+    assert_eq!(face(&undrawn, true, false).weight, 400.);
+}
+
+#[test]
+fn the_fit_cache_measures_a_bold_character_again_in_another_bold_weight() {
+    // Variable Inter: its M is wider at 900 than at 400, and the cell is its M at 400.
+    let _fonts = rune::text::with_fonts(rune_theme_opencode::FONTS, ("Inter", "Inter"));
+    let same = metrics_in(15., &font(|f| f.set_bold_weight(Some(400))), &[]);
+    let heavy = Metrics {
+        bold_weight: 900.,
+        ..same
+    };
+    // Bold weight is all that differs. A cache keyed without it would answer the second
+    // question with the first one's answer.
+    assert!(fits_cell('M', true, false, &same), "M at 400 is the cell");
+    assert!(!fits_cell('M', true, false, &heavy), "M at 900 is wider");
+    assert!(fits_cell('M', true, false, &same));
+    // Text that isn't bold is the same question whatever the bold weight.
+    assert!(fits_cell('M', false, false, &heavy));
+}
+
+#[test]
+fn a_bold_run_carries_the_bold_weight_in_its_row() {
+    let run = |bold: bool| RunStyle {
+        fg: 0xffffff,
+        bold,
+        italic: false,
+        faint: false,
+        underline: Underline::None,
+        underline_color: None,
+        overline: false,
+        strike: false,
+    };
+    for (font, weight) in [
+        (Typography::default(), 700.),
+        (font(|f| f.set_bold_weight(Some(500))), 500.),
+        (font(|f| f.set_weight(500)), 800.),
+    ] {
+        let m = metrics_in(15., &font, &[400, 500, 700, 800]);
+        let mut segment = Segment::new(0, false, m.bold_weight);
+        segment.push("ab", run(false));
+        segment.push("cd", run(true));
+        segment.close_span();
+        let weights: Vec<Option<f32>> = segment.spans.iter().map(|span| span.weight).collect();
+        assert_eq!(
+            weights,
+            [None, Some(weight)],
+            "the bold span alone, in the bold weight"
+        );
     }
 }
 

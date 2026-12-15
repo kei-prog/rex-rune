@@ -263,6 +263,7 @@ impl TerminalStream {
             if self.cursor_style != CursorShape::Block {
                 set_default_cursor(&mut terminal, self.cursor_style)?;
             }
+            read_steady_requests(&mut terminal)?;
             self.terminal = Some(terminal);
             self.snapshot_count += 1;
             tail = rest;
@@ -388,6 +389,17 @@ pub fn set_default_cursor(terminal: &mut Terminal, shape: CursorShape) -> Result
     Ok(())
 }
 
+/// Make this client's copy of a terminal tell a program's request for a steady cursor from
+/// no request at all. Ghostty's cursor does not blink by default, so mode 12 alone reads the
+/// same either way; with blinking as the copy's default, mode 12 is off only after a steady
+/// DECSCUSR shape (2, 4 or 6), which a snapshot restores too, or a mode 12 reset on the live
+/// stream. [`Frame::cursor_steady`] is that reading. A local choice, like
+/// [`set_default_cursor`]: nothing on the server changes.
+pub fn read_steady_requests(terminal: &mut Terminal) -> Result<()> {
+    terminal.set_default_cursor_blink(Some(true))?;
+    Ok(())
+}
+
 /// The cursor shape a program asked for with DECSCUSR (or Ghostty's hollow block).
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum CursorShape {
@@ -443,6 +455,9 @@ pub struct Frame {
     pub prompt_anchor: bool,
     pub cursor_color: u32,
     pub cursor_shape: CursorShape,
+    /// The program asked for a cursor that does not blink (see [`read_steady_requests`]).
+    /// Whether an unasked cursor blinks is this client's Blink speed setting.
+    pub cursor_steady: bool,
     /// The program asked for mouse reports (DEC 9, 1000, 1002 or 1003).
     pub mouse_tracking: bool,
     /// The terminal is using its alternate screen.
@@ -700,13 +715,13 @@ impl Renderer {
             cursor_at,
             prompt_anchor: false,
             cursor_color: snapshot.cursor_color()?.map(rgb).unwrap_or(fg),
-            // Blinking is ignored: terminal content never animates.
             cursor_shape: match snapshot.cursor_visual_style()? {
                 CursorVisualStyle::Bar => CursorShape::Bar,
                 CursorVisualStyle::Underline => CursorShape::Underline,
                 CursorVisualStyle::BlockHollow => CursorShape::Hollow,
                 _ => CursorShape::Block,
             },
+            cursor_steady: !snapshot.cursor_blinking()?,
             mouse_tracking: terminal.is_mouse_tracking()?,
             alt_screen: terminal.active_screen()? == ghostty_vt::screen::Screen::Alternate,
             alternate_scroll: terminal.mode(Mode::ALT_SCROLL)?,

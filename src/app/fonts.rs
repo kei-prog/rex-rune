@@ -3,7 +3,10 @@
 //! families, for the font pickers in Settings. Where families are found is
 //! [`super::platform::fonts`].
 use super::platform::fonts as system;
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Mutex, OnceLock},
+};
 
 pub struct Fonts {
     pub files: &'static [&'static [u8]],
@@ -13,7 +16,24 @@ pub struct Fonts {
     /// The platform's monospaced family the grid uses when the primary family is not
     /// installed ([`system::STAND_INS`]); None leaves bundled IBM Plex Mono.
     pub stand_in: Option<&'static str>,
+    /// The weights of the family the grid is drawn in (the primary, its stand-in or
+    /// bundled IBM Plex Mono), lightest first; empty when the platform does not say.
+    pub weights: &'static [u16],
 }
+
+/// A family as [`load`] found it: the name Settings shows, the name Rune takes in the
+/// terminal stack, and the weights it has (empty when they are not known).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub name: &'static str,
+    pub stack: &'static str,
+    pub weights: &'static [u16],
+}
+
+/// The weights of the faces compiled into the app: Inter is a variable font, IBM Plex Mono
+/// is its Regular and Medium, and the symbols font has one face.
+pub const PLEX_WEIGHTS: &[u16] = &[400, 500];
+pub const EVERY_HUNDRED: &[u16] = &[100, 200, 300, 400, 500, 600, 700, 800, 900];
 
 /// Nerd Fonts' symbols (Powerline, Font Awesome, Devicons, Codicons, Material Design and
 /// more), so a prompt drawn for a Nerd Font has its glyphs whatever the terminal family.
@@ -33,8 +53,19 @@ fn files() -> &'static [&'static [u8]] {
     })
 }
 
-fn leak(s: String) -> &'static str {
-    Box::leak(s.into_boxed_str())
+/// `value` for the life of the process, kept once however often it is asked for: Rune's
+/// styles hold static names, and a stack is built again on every font change in Settings.
+fn intern(value: &str) -> &'static str {
+    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut names = NAMES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(known) = names.get(value) {
+        return known;
+    }
+    let name: &'static str = Box::leak(value.to_owned().into_boxed_str());
+    names.insert(name);
+    name
 }
 
 fn css_family(family: &str) -> String {
@@ -55,6 +86,34 @@ fn bundled(family: &str) -> Option<&'static str> {
     ]
     .into_iter()
     .find(|name| name.eq_ignore_ascii_case(family))
+}
+
+/// A family compiled into the app, which is drawn from those faces whatever is installed.
+pub fn found_bundled(family: &str) -> Option<Found> {
+    let name = bundled(family)?;
+    let weights = if name == rune_theme_opencode::FAMILIES.0 {
+        EVERY_HUNDRED
+    } else if name == rune_theme_opencode::FAMILIES.1 {
+        PLEX_WEIGHTS
+    } else {
+        &[400]
+    };
+    Some(Found {
+        name,
+        stack: name,
+        weights,
+    })
+}
+
+/// A bundled family, else one the platform has installed.
+fn find(family: &str) -> Option<Found> {
+    found_bundled(family).or_else(|| {
+        system::resolve(family).map(|(name, stack)| Found {
+            name,
+            stack,
+            weights: system::weights(name),
+        })
+    })
 }
 
 fn add_name(names: &mut Vec<String>, name: &str) {
@@ -152,17 +211,7 @@ pub fn named(family: &str) -> rune::Family {
     if system::uses_system_mono(family) {
         return rune::Family::SystemMono;
     }
-    thread_local! {
-        static NAMES: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
-            Default::default();
-    }
-    NAMES.with_borrow_mut(|names| {
-        rune::Family::Named(bundled(family).unwrap_or_else(|| {
-            names
-                .entry(family.to_owned())
-                .or_insert_with(|| leak(family.to_owned()))
-        }))
-    })
+    rune::Family::Named(bundled(family).unwrap_or_else(|| intern(family)))
 }
 
 /// What the grid uses when the terminal family is not installed, for Settings.
@@ -210,34 +259,42 @@ pub fn primary_covers_ascii(family: Option<&'static str>, style: rune::TextStyle
     })
 }
 
+/// The terminal stack for `terminal_family` and `fallbacks` as this machine has them: at
+/// launch, and again whenever Settings changes either.
 pub fn load(terminal_family: &str, fallbacks: &[String]) -> Fonts {
+    load_with(terminal_family, fallbacks, find)
+}
+
+/// [`load`] with the families `resolve` finds, so a test names what is installed.
+pub fn load_with(
+    terminal_family: &str,
+    fallbacks: &[String],
+    resolve: impl Fn(&str) -> Option<Found>,
+) -> Fonts {
     let mut names = Vec::new();
     let mut terminal = None;
     let mut stand_in = None;
-    let resolve = |family: &str| {
-        if let Some(name) = bundled(family) {
-            return Some((name, name));
-        }
-        system::resolve(family)
-    };
+    let mut weights = PLEX_WEIGHTS;
     for (index, family) in std::iter::once(terminal_family)
         .chain(fallbacks.iter().map(String::as_str))
         .enumerate()
     {
         match resolve(family) {
-            Some((name, stack)) => {
+            Some(found) => {
                 if index == 0 {
-                    terminal = Some(name);
+                    terminal = Some(found.name);
+                    weights = found.weights;
                 }
-                add_name(&mut names, stack);
+                add_name(&mut names, found.stack);
             }
             None if index == 0 => {
                 let found = system::STAND_INS.iter().find_map(|family| resolve(family));
                 let using = match found {
-                    Some((name, stack)) => {
-                        add_name(&mut names, stack);
-                        stand_in = Some(name);
-                        name
+                    Some(found) => {
+                        add_name(&mut names, found.stack);
+                        stand_in = Some(found.name);
+                        weights = found.weights;
+                        found.name
                     }
                     None => {
                         add_name(&mut names, "IBM Plex Mono");
@@ -258,9 +315,10 @@ pub fn load(terminal_family: &str, fallbacks: &[String]) -> Fonts {
         .join(", ");
     Fonts {
         files: files(),
-        families: (rune_theme_opencode::FAMILIES.0, leak(mono)),
+        families: (rune_theme_opencode::FAMILIES.0, intern(&mono)),
         terminal,
         stand_in,
+        weights,
     }
 }
 
@@ -321,6 +379,83 @@ mod tests {
             &fonts.files[..fonts.files.len() - 1],
             rune_theme_opencode::FONTS
         );
+    }
+
+    #[test]
+    fn the_weights_are_those_of_the_family_the_grid_is_drawn_in() {
+        // Bundled faces: IBM Plex Mono's Regular and Medium, variable Inter, one symbols
+        // face. A fallback's weights are never the grid's.
+        assert_eq!(load("ibm plex mono", &["Inter".into()]).weights, [400, 500]);
+        assert_eq!(load("Inter", &[]).weights, EVERY_HUNDRED);
+        assert_eq!(load(SYMBOLS_FAMILY, &[]).weights, [400]);
+        // An installed family's own, a generic family's unknown, and the stand-in's (here
+        // bundled IBM Plex Mono's) for one that isn't installed.
+        let installed = |family: &str| {
+            let (name, weights): (&'static str, &'static [u16]) = match family {
+                "Two Weights" | "two weights" => ("Two Weights", &[400, 700]),
+                "monospace" => ("monospace", &[]),
+                _ => return None,
+            };
+            Some(Found {
+                name,
+                stack: name,
+                weights,
+            })
+        };
+        let two = load_with("two weights", &[], installed);
+        assert_eq!(
+            (two.terminal, two.weights),
+            (Some("Two Weights"), &[400, 700][..])
+        );
+        assert!(load_with("monospace", &[], installed).weights.is_empty());
+        let missing = load_with("Gone Mono", &["Two Weights".into()], installed);
+        assert_eq!((missing.terminal, missing.stand_in), (None, None));
+        assert_eq!(missing.weights, PLEX_WEIGHTS);
+        assert_eq!(
+            missing.families.1,
+            "'IBM Plex Mono', 'Two Weights', 'Symbols Nerd Font'"
+        );
+    }
+
+    #[test]
+    fn a_stack_found_again_is_the_same_name_kept_once() {
+        let stack = || load("Inter", &["IBM Plex Mono".into()]).families.1;
+        let launch = std::thread::spawn(stack).join().unwrap();
+        assert!(
+            std::ptr::eq(launch, stack()),
+            "a font change leaks no second copy"
+        );
+    }
+
+    #[test]
+    fn a_fallback_follows_the_weight_asked_of_the_grid_where_it_has_it() {
+        // IBM Plex Mono has no Greek; variable Inter, the fallback here, does.
+        let fonts = load("IBM Plex Mono", &["Inter".into()]);
+        let _families = rune::text::with_families("Inter", fonts.families.1);
+        let mut ts = rune::text::TextSystem::new(fonts.files, fonts.families);
+        let mut weight_of = |text: &str, weight: f32| {
+            let run = rune::text::Run::new(text);
+            let layout = ts.run_layout(&run, rune::TextStyle::new(15., weight).mono(), 1.);
+            let line = layout.layout.lines().next().expect("a line");
+            let run = line.runs().next().expect("a run");
+            let wght = run
+                .synthesis()
+                .variation_settings()
+                .iter()
+                .find(|(tag, _)| tag == "wght")
+                .map(|(_, value)| *value);
+            (run.font().data.as_ref().len(), wght)
+        };
+        let plex = weight_of("a", 400.).0;
+        let (inter, regular) = weight_of("λ", 400.);
+        assert_ne!(inter, plex, "the Greek letter comes from the fallback");
+        // The variable fallback is set to the weight the grid asks for, ordinary or bold.
+        for weight in [300., 500., 700.] {
+            let (font, wght) = weight_of("λ", weight);
+            assert_eq!(font, inter);
+            assert_eq!(wght, Some(weight), "λ at {weight}");
+        }
+        assert!(regular.is_none() || regular == Some(400.));
     }
 
     #[test]

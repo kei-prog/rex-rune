@@ -68,7 +68,7 @@ upgrade commands above.
 - The vendored crates (`vendor/rune`, `vendor/rexrs`, `vendor/ghostty-vt`) are path dependencies and are built from the checkout.
 - The Ghostty source archive is pinned to the same `83fb95624b0439ee660c2679b43b38c8b63769cd` revision and SHA-256 as `ghostty-vt-sys` 0.8.0's `GHOSTTY.lock`.
 - Ghostty's sources and all lazy Zig dependencies are fetched before the main build, and Zig's cached archives are extracted into the layout `--system` expects. Cargo's build script receives `GHOSTTY_SOURCE_DIR`, `GHOSTTY_ZIG_SYSTEM_DIR` and `ZIG`, so the build needs no network access inside the sandbox.
-- When updating `ghostty-vt`, update the archive pin and the Zig dependency hash together. When updating Rune, update the `rune-kit` git dependency hash and review the vendored patches. The flat vendor tree keeps each git crate apart from its siblings, so `postPatch` copies the six WGSL shaders `rune-paint`'s build script reads from `../rune/src/shaders/` into its `shaders/`; a Rune update that changes that list needs the same change there.
+- When updating `ghostty-vt`, update the archive pin and the Zig dependency hash together. When updating Rune, update the `rune-kit` git dependency hash and review the vendored patches. Since [Rune #6989](https://github.com/anomalyco/rune/pull/6989), `rune-paint` ships its own WGSL shaders. Check that it still builds without a sibling `rune-render` directory in the flat vendor tree.
 
 ## Session safety
 

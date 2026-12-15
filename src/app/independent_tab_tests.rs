@@ -227,8 +227,8 @@ fn next_tab_during_a_navigation_to_another_session_steps_that_session_or_nothing
 fn next_tab_during_a_navigation_to_another_host_sends_nothing_to_the_old_one() {
     let mut tx = rune::Tx::default();
     let mut ws = workspace_hosts(2);
-    for index in 0..2 {
-        ws.hosts[index].model = drifted("single", "single").0.hosts[0].model.clone();
+    for host in &mut ws.hosts[..2] {
+        host.model = drifted("single", "single").0.hosts[0].model.clone();
     }
     let old = capture_host(&mut ws, 0);
     let new = capture_host(&mut ws, 1);

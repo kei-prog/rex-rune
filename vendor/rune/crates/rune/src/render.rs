@@ -12,6 +12,8 @@ use crate::text::Atlas;
 mod device;
 mod facade;
 mod gpu_loss;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use gpu_loss::DIAGNOSTIC_TEST_LOCK;
 pub(crate) mod loss_latch;
 mod offscreen;
 #[cfg(target_os = "macos")]
@@ -180,7 +182,10 @@ pub(crate) use rune_render::backdrop_blur_visible;
 pub use rune_render::builtin_wgsl_hash;
 pub(crate) use rune_render::corner_extent;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use rune_render::{CopyRingTarget, ScrollBlit, damage_restore_via_copy, scroll_blit_fits};
+pub(crate) use rune_render::{
+    CopyRingTarget, ScrollBlit, damage_restore_via_copy, damage_supports_scroll_blit,
+    scroll_blit_fits,
+};
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
 pub(crate) use rune_render::PaintSurfaceDraw;

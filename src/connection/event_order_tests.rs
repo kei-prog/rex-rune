@@ -587,7 +587,7 @@ impl Host {
             &mut HashMap::new(),
             &mut self.state,
             &mut self.sweep,
-            None,
+            &keymap::Declared::default(),
             &mut Default::default(),
             &mut Default::default(),
         )

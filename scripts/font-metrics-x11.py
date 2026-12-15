@@ -3,8 +3,13 @@
 
 Requires rex (API 13), Xvfb, openbox, xdotool and ImageMagick import. REX_BIN selects
 an already-built client. No inherited server, display, clipboard, HOME or XDG state
-is used. Creates one disposable session; artifacts stay in ~/.cache/agent-ws.
+is used. Creates one disposable session; artifacts stay under TMPDIR, or in
+~/.cache/agent-ws without one.
 Reuses the private-desktop and observable control helpers, not their test runs.
+
+A terminal font chosen in Settings reaches the open pane without a relaunch (#358): the
+grid the server and the PTY are told is the one a launch with that family gets. Bundled
+Inter is always tried; an installed monospaced family too where fc-list finds one.
 """
 import importlib.util
 import json
@@ -17,7 +22,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = os.environ.get("REX_BIN", str(ROOT / "target/release/rex-rune"))
-work = Path(tempfile.mkdtemp(prefix="rex-m26-x11-", dir=Path.home() / ".cache/agent-ws"))
+work = Path(tempfile.mkdtemp(prefix="rex-m26-x11-", dir=os.environ.get("TMPDIR") or Path.home() / ".cache/agent-ws")).resolve()
 for tool in ("rex", "Xvfb", "openbox", "xdotool", "import"):
     assert shutil.which(tool), f"{tool} required"
 for name in ("home", "config", "state", "runtime", "cache", "captures"):
@@ -66,6 +71,73 @@ def size():
     return accept.api("com.superlogical.terminal.size", session_id=sid, block_id=block)
 
 
+def grid():
+    reply = size()
+    return reply["columns"], reply["rows"]
+
+
+def launch_grid(family):
+    """The grid a launch with `family` saved gives the session's pane."""
+    saved = accept.pin_layout(work / "launch.json", sidebar_open=False, font_family=family)
+    previous = size().get("owner")
+    with (work / "launch.log").open("a") as out:
+        launched, _ = desk.launch(sid, saved, size="1024x700", log=out)
+    try:
+        wait(lambda: size().get("owner") not in (None, previous), f"a launch with {family} did not size the pane")
+        told, settled = grid(), time.monotonic() + 1
+        while time.monotonic() < settled:
+            time.sleep(.2)
+            if grid() != told:
+                told, settled = grid(), time.monotonic() + 1
+        return told
+    finally:
+        accept.stop_owned(launched)
+        desk.apps.remove(launched)
+
+
+def choose_font(family):
+    """Choose the terminal font in Settings by keyboard, from All fonts, and close Settings."""
+    desk.key("ctrl+comma")
+    click(210, 92)  # Search Settings, in the pinned 1024×700 window.
+    desk.key("ctrl+a")
+    desk.type("Terminal font")
+    desk.key("Return")
+    time.sleep(.3)
+    click(851, 252)  # Choose…, on the Terminal font row at the top of its page.
+    desk.key("Tab")  # All fonts: Inter is not monospaced.
+    desk.type(family)
+    time.sleep(.3)
+    desk.capture(window, "font-picker-" + family.replace(" ", "-"))
+    desk.key("Return")
+    wait(lambda: json.loads(config.read_text())["font_family"] == family, f"{family} was not saved")
+    desk.key("Escape", "Escape")  # The search, then Settings: a third would reach the shell.
+
+
+def pty_grid():
+    """What the pane's own PTY says its size is, asked of the shell in it."""
+    answer = work / "stty-size"
+    answer.unlink(missing_ok=True)
+    desk.key("ctrl+c")  # A clean prompt, whatever was typed at it.
+    accept.api("block.event", session_id=sid, block_id=block,
+               event={"type": "paste", "payload": {"text": f"stty size > {answer}.tmp && mv {answer}.tmp {answer}"}})
+    desk.key("Return")
+    wait(answer.exists, "the shell did not report its PTY size")
+    rows, columns = map(int, answer.read_text().split())
+    return columns, rows
+
+
+def installed_mono():
+    """An installed monospaced family that is not the launch font, if fc-list knows one."""
+    if not shutil.which("fc-list"):
+        return None
+    listed = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True).stdout
+    names = {name.strip() for line in listed.splitlines() for name in line.split(",")}
+    for family in ("DejaVu Sans Mono", "CaskaydiaMono Nerd Font Mono", "Liberation Mono", "Noto Sans Mono"):
+        if family in names:
+            return family
+    return None
+
+
 def advanced():
     desk.key("ctrl+comma")
     click(210, 92)  # Search Settings, in the pinned 1024×700 window.
@@ -83,6 +155,10 @@ try:
     wait(lambda: (work / "rex.sock").exists(), "private server did not start")
     sid, block = accept.session("M2.6 private metrics")
     desk = accept.Desktop()
+    # What a launch with each family tells the server, before the window under test opens.
+    families = [family for family in ("Inter", installed_mono()) if family]
+    launched = {family: launch_grid(family) for family in families}
+    print("Launch grids:", launched, flush=True)
     config = accept.pin_layout(work / "workspace.json", sidebar_open=False, font_family="IBM Plex Mono",
                               terminal={"cursor_style": "bar", "cursor_force": True})
     log = (work / "client.log").open("w")
@@ -91,6 +167,20 @@ try:
     plain = size()
     assert plain["rows"] == 30, plain
     print("PASS default grid", plain, flush=True)
+    assert pty_grid() == (112, 30), pty_grid()
+    for family in families:
+        assert launched[family] != (112, 30), f"{family} has IBM Plex Mono's grid: nothing to tell apart"
+        choose_font(family)
+        wait(lambda: grid() == launched[family],
+             f"the open pane was not told the grid a launch with {family} gets: {grid()} for {launched[family]}")
+        assert size()["owner"] == plain["owner"], "the font change moved size ownership"
+        assert pty_grid() == launched[family], (pty_grid(), launched[family])
+        desk.capture(window, "live-family-" + family.replace(" ", "-"))
+        print("PASS live font change reaches the open pane and its PTY", family, launched[family], flush=True)
+        choose_font("IBM Plex Mono")
+        wait(lambda: grid() == (112, 30), f"returning to IBM Plex Mono left {grid()}")
+        assert pty_grid() == (112, 30), pty_grid()
+    print("PASS live font change back to IBM Plex Mono restores the launch grid", flush=True)
     advanced()
     desk.capture(window, "advanced-before")
     click(876, 246)  # Line height +; Return keeps using the focused control as it moves.
@@ -100,9 +190,8 @@ try:
     tall = size()
     assert tall["columns"] == plain["columns"], tall
     print("PASS live +20% height changes owned rows only", tall, flush=True)
-    # Open the unit popup, now 15 pt lower because the preview has taller rows.
-    click(858, 359)
-    desk.key("Down", "Return")
+    # The % segment beside the spacing value, 15 pt lower because the preview has taller rows.
+    click(743, 310)
     wait(lambda: pref().get("spacing_unit") == "percent", "spacing unit did not become Percent")
     click(876, 310)
     desk.key("Return", "Return", "Return")

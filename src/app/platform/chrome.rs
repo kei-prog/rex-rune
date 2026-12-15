@@ -17,6 +17,54 @@ pub mod buttons;
 /// edge resize on macOS).
 pub const OWN_FRAME: bool = !cfg!(target_os = "macos");
 
+/// Whether Rex can round the corners of its window (Rounded window corners, #368): only on
+/// Linux, where the window is a borderless surface whose shape is the app's to draw. macOS
+/// and Windows shape their own windows, so the setting is not offered there.
+pub const ROUND_WINDOW: bool = cfg!(target_os = "linux");
+
+/// The radius of a rounded window's corners, in window points at every interface zoom: the
+/// design system's radius for pane cards and popovers.
+pub const WINDOW_RADIUS: f32 = 12.;
+
+/// Whether the desktop shows what is behind the window where the window draws nothing, so
+/// a rounded corner shows the desktop instead of black: always on Wayland, and on X11 only
+/// while a compositing manager runs. Asked when the setting is switched on, at launch and
+/// each time the window comes forward, never per frame.
+pub fn composited() -> bool {
+    // Tests never open a display connection.
+    cfg!(test) || desktop_composites()
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_composites() -> bool {
+    // winit's own order: Wayland when the session names a compositor, else X11.
+    let named = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    named("WAYLAND_DISPLAY") || named("WAYLAND_SOCKET") || x11_compositing_manager()
+}
+
+/// Only Linux asks ([`ROUND_WINDOW`]).
+#[cfg(not(target_os = "linux"))]
+fn desktop_composites() -> bool {
+    false
+}
+
+/// Whether a compositing manager owns this X11 screen's `_NET_WM_CM_Sn` selection (EWMH).
+/// False when the display cannot be asked.
+#[cfg(target_os = "linux")]
+fn x11_compositing_manager() -> bool {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let owner = || {
+        let (connection, screen) = x11rb::connect(None).ok()?;
+        let name = format!("_NET_WM_CM_S{screen}");
+        let atom = connection.intern_atom(false, name.as_bytes()).ok()?;
+        let owner = connection
+            .get_selection_owner(atom.reply().ok()?.atom)
+            .ok()?;
+        Some(owner.reply().ok()?.owner)
+    };
+    owner().is_some_and(|window| window != x11rb::NONE)
+}
+
 /// Whether Rex's toolbar is the window's title bar ([`TITLEBAR`]): one row with the traffic
 /// lights at its leading end and no native title, as in Rex for macOS.
 pub const UNIFIED: bool = cfg!(target_os = "macos");

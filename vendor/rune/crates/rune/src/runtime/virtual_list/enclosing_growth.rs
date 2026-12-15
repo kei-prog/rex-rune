@@ -258,7 +258,7 @@ pub(in crate::runtime) fn project_in_tree(
         {
             match mode {
                 TreeGrowthMode::Applied => {
-                    if let Some(g) = motion.grows.get(&node_r.id) {
+                    if !node_c.instant_changes() && let Some(g) = motion.grows.get(&node_r.id) {
                         let top = stack
                             .tops
                             .get(&node_r.id)
@@ -451,6 +451,7 @@ pub(in crate::runtime) fn has_unsettled_enclosing_growth_for_cert(
         }
         let node_c = &nodes[c];
         if node_c.growth.is_some()
+            && !node_c.instant_changes()
             && node_r.in_flow()
             && let Some(stack) = motion.stacks.get(&node_c.id)
         {
@@ -509,6 +510,11 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
         let Some(&cid) = input.path_ids.get(stack_path) else {
             return;
         };
+        if committed_node_in(input.nodes, input.node_index, cid, stack_path)
+            .is_some_and(|ci| input.nodes[ci].instant_changes())
+        {
+            return;
+        }
         let Some(stack) = motion.stacks.get(&cid) else {
             return;
         };

@@ -11,7 +11,7 @@ use super::{
     workspace::{Hold, Workspace},
 };
 use rex_rune::{
-    connection::{HostCommand, HumanClose, quiet_close::Closing},
+    connection::{HumanClose, quiet_close::Closing},
     layout::{self, Side},
 };
 use serde_json::{Value, json};
@@ -127,14 +127,11 @@ impl Workspace {
         let named = payload["block_ids"].as_array().into_iter().flatten();
         for id in named.filter_map(Value::as_str) {
             if open.iter().any(|block| block == id) {
-                self.send(
+                self.send_close(
                     target.host,
-                    HostCommand::Close {
-                        kind: HumanClose::Pane,
-                        payload: json!({"session_id": target.session, "block_id": id}),
-                        epoch: hold.epoch,
-                        undo_for_secs: hold.undo_for_secs,
-                    },
+                    HumanClose::Pane,
+                    json!({"session_id": target.session, "block_id": id}),
+                    hold,
                 );
             }
         }

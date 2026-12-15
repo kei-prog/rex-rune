@@ -91,6 +91,8 @@ pub enum Reason {
     Wrapped,
     NoRule,
     ProgramDiffers,
+    ProgramNotFound,
+    ProgramInDir,
     FlagNotListed,
     FlagValue,
     WordExcepted,
@@ -112,6 +114,10 @@ impl Reason {
             }
             Self::NoRule => "No trust rule names this command.",
             Self::ProgramDiffers => "The running program is not the one this command starts.",
+            Self::ProgramNotFound => "Rex could not find the program on its original PATH.",
+            Self::ProgramInDir => {
+                "Only the working directory has a match, and it is not the running program."
+            }
             Self::FlagNotListed => "Started with a flag its trust rule does not list.",
             Self::FlagValue => "A flag's value does not fit its trust rule.",
             Self::WordExcepted => "The trust rule excludes this subcommand.",
@@ -145,7 +151,7 @@ struct Records {
 
 #[derive(Deserialize)]
 struct WireRecord {
-    // Ignore launch arguments and environment: `command`, `reported_command`, and `env`.
+    // Ignore launch details: `command`, `reported_command`, `env` and `program_path`.
     owner: WireOwner,
     program: String,
     reported_at: String,

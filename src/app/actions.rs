@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 pub const SEARCH: &str = "client.search";
 pub const SELECT_SESSION: &str = "session.select";
 pub const MUTE_TAB: &str = "client.tab.mute";
+pub const MOVE_TAB_PREVIOUS: &str = "client.tab.move_to_previous_session";
+pub const MOVE_TAB_NEXT: &str = "client.tab.move_to_next_session";
 pub const OPEN_URL: &str = "client.url.open";
 pub const NEXT_GLOBAL: &str = "client.tab.next_global";
 pub const PREVIOUS_GLOBAL: &str = "client.tab.previous_global";
@@ -96,6 +98,8 @@ enum Handler {
     FindNext,
     FindPrevious,
     MoveTab,
+    MoveTabPrevious,
+    MoveTabNext,
     MuteTab,
     CloseOtherTabs,
     FocusNextPane,
@@ -202,6 +206,8 @@ specs! {
     super::find::NEXT => FindNext,
     super::find::PREVIOUS => FindPrevious,
     "client.tab.move" => MoveTab,
+    MOVE_TAB_PREVIOUS => MoveTabPrevious,
+    MOVE_TAB_NEXT => MoveTabNext,
     MUTE_TAB => MuteTab,
     "client.tab.close_others" => CloseOtherTabs,
     super::splits::FOCUS_NEXT => FocusNextPane,
@@ -338,6 +344,9 @@ impl Spec {
             CloseLayer => Remote::Never("Use rex api call session.close_layer instead."),
             CloseTab | CloseOtherTabs => Remote::Never("Use rex window close instead."),
             MoveTab => Remote::Never("Use rex window move instead."),
+            MoveTabPrevious | MoveTabNext => {
+                Remote::Never("Only a person here can move a tab between sessions.")
+            }
             MuteTab => Remote::TabState,
             RenameTab => Remote::Never("Use rex window rename instead."),
             RenameSession => Remote::Never("Use rex session rename instead."),
@@ -417,6 +426,8 @@ impl Spec {
                 | Handler::PairDevice
                 | Handler::StopServer
                 | Handler::CloseSession
+                | Handler::MoveTabPrevious
+                | Handler::MoveTabNext
                 | Handler::UndoClose
                 | Handler::FocusHistoryReverse
                 | Handler::WorkspaceSplitRight
@@ -585,6 +596,8 @@ impl Spec {
             Handler::FindNext => "Find next",
             Handler::FindPrevious => "Find previous",
             Handler::MoveTab => "Move tab",
+            Handler::MoveTabPrevious => "Move tab to previous session",
+            Handler::MoveTabNext => "Move tab to next session",
             Handler::MuteTab => "Mute or unmute tab",
             Handler::CloseOtherTabs => "Close other tabs",
             Handler::FocusNextPane => "Focus next pane",
@@ -665,6 +678,8 @@ impl Spec {
             | Handler::ClosePane
             | Handler::UndoClose
             | Handler::MoveTab
+            | Handler::MoveTabPrevious
+            | Handler::MoveTabNext
             | Handler::MuteTab
             | Handler::CloseOtherTabs
             | Handler::CloseSession => "Create and close",
@@ -1112,6 +1127,8 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
                 s.set_tab_muted(&target, muted);
             }
         }
+        Handler::MoveTabPrevious => s.transfer_tab(-1),
+        Handler::MoveTabNext => s.transfer_tab(1),
         Handler::MoveTab | Handler::CloseOtherTabs => {
             use super::tabs::TabAction;
             let action = match spec.handler {
@@ -1178,13 +1195,89 @@ pub fn tab_index(args: &Value, count: usize) -> Option<usize> {
 pub enum Kind {
     Local(&'static Spec),
     Forward,
-    Server { repeats: bool },
+    Server {
+        repeats: bool,
+    },
+    /// A custom action of this computer's config, for a session on another host: run on
+    /// this computer's server for that session (#379).
+    Home {
+        repeats: bool,
+    },
     Skip,
 }
-pub fn classify(
+/// Whose named actions a binding can mean, for the session on screen.
+#[derive(Clone, Copy)]
+pub struct Scope<'a> {
+    /// What the server that owns the session can run.
+    pub host: &'a [rexrs::api::client::InspectResponseAction],
+    /// What this computer's server can run, while its config is layered over a session on
+    /// another host (#379). None while the keymap is the session's host's own.
+    pub home: Option<&'a [rexrs::api::client::InspectResponseAction]>,
+}
+
+impl<'a> Scope<'a> {
+    /// The session's host's own keymap: every name is that host's.
+    pub fn own(host: &'a [rexrs::api::client::InspectResponseAction]) -> Self {
+        Self { host, home: None }
+    }
+}
+
+/// Why a binding of this computer's config does nothing for a session on another host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unreachable {
+    /// A Lua function: `client.key` reaches only the server that owns the session.
+    Function,
+}
+
+/// The server action `name` in `actions`, when a key can run it.
+fn server_action<'a>(
+    actions: &'a [rexrs::api::client::InspectResponseAction],
+    name: &str,
+) -> Option<&'a rexrs::api::client::InspectResponseAction> {
+    actions
+        .iter()
+        .find(|a| a.name == name && matches!(a.kind.as_deref(), Some("lua" | "block")))
+}
+
+/// Whether `binding` is one this computer's config defines but cannot run for a session on
+/// another host. Such a binding is skipped, so the next binding on its key or the terminal
+/// gets the key, and it is never sent to the wrong server.
+pub fn unreachable(binding: &rexrs::api::client::Binding, scope: Scope<'_>) -> Option<Unreachable> {
+    use rex_rune::keymap::chain::{Origin, origin};
+    scope.home?;
+    (binding.action == "client.key.forward" && origin(binding.source.as_deref()) == Origin::Home)
+        .then_some(Unreachable::Function)
+}
+
+/// This computer's custom action `binding` names, while its config is layered over a
+/// session on another host. A name the client itself bound means this computer's action
+/// first. The host's own bindings never do, even when this computer defines an action of
+/// the same name.
+pub fn home_action<'a>(
     binding: &rexrs::api::client::Binding,
-    server_actions: &[rexrs::api::client::InspectResponseAction],
-) -> Kind {
+    scope: Scope<'a>,
+) -> Option<&'a rexrs::api::client::InspectResponseAction> {
+    use rex_rune::keymap::chain::{Origin, origin};
+    let home = scope.home?;
+    if origin(binding.source.as_deref()) == Origin::Host || find(&binding.action).is_some() {
+        return None;
+    }
+    server_action(home, &binding.action).filter(|action| action.kind.as_deref() == Some("lua"))
+}
+
+/// What a binding runs, for the keymap in effect, which may layer this computer's config
+/// over the session's host's. A block action belongs to the block's server whoever bound
+/// it; a custom action of this computer's config runs on this computer's server for the
+/// session on screen, and every other server action on the session's host.
+pub fn classify_in(binding: &rexrs::api::client::Binding, scope: Scope<'_>) -> Kind {
+    if unreachable(binding, scope).is_some() {
+        return Kind::Skip;
+    }
+    if let Some(action) = home_action(binding, scope) {
+        return Kind::Home {
+            repeats: action.repeats.unwrap_or(false),
+        };
+    }
     if binding.action == "client.key.forward" {
         return Kind::Forward;
     }
@@ -1195,14 +1288,15 @@ pub fn classify(
             Kind::Skip
         };
     }
-    match server_actions
-        .iter()
-        .find(|a| a.name == binding.action && matches!(a.kind.as_deref(), Some("lua" | "block")))
-    {
-        Some(action) => Kind::Server {
+    let home_origin = scope.home.is_some()
+        && rex_rune::keymap::chain::origin(binding.source.as_deref())
+            == rex_rune::keymap::chain::Origin::Home;
+    match server_action(scope.host, &binding.action) {
+        // Of this computer's bindings, only a block action is the session's host's to run.
+        Some(action) if !home_origin || action.kind.as_deref() == Some("block") => Kind::Server {
             repeats: action.repeats.unwrap_or(false),
         },
-        None => Kind::Skip,
+        _ => Kind::Skip,
     }
 }
 
@@ -1224,16 +1318,13 @@ pub(super) fn covers_context(
 /// Bindings that can actually win, including prefix-vs-key conflicts. Parsed chords,
 /// not display strings, decide equality. Mode bindings compete only within their mode.
 /// Indices into `map.bindings`, for a consumer that caches the answer by index.
-pub fn effective_indices(
-    map: &rex_rune::keymap::Resolved,
-    server: &[rexrs::api::client::InspectResponseAction],
-) -> Vec<usize> {
+pub fn effective_indices_in(map: &rex_rune::keymap::Resolved, scope: Scope<'_>) -> Vec<usize> {
     let mut result: Vec<usize> = Vec::new();
     for (index, candidate) in map.bindings.iter().enumerate() {
         let Some(chords) = candidate.chords.as_ref() else {
             continue;
         };
-        if matches!(classify(&candidate.binding, server), Kind::Skip) {
+        if matches!(classify_in(&candidate.binding, scope), Kind::Skip) {
             continue;
         }
         if result.iter().any(|&higher| {
@@ -1251,13 +1342,13 @@ pub fn effective_indices(
     result
 }
 
-/// [`effective_indices`] as borrows. Tests compare a cached answer against it.
+/// [`effective_indices_in`] for a host's own keymap, as borrows. Tests compare a cached answer against it.
 #[cfg(test)]
 pub fn effective<'a>(
     map: &'a rex_rune::keymap::Resolved,
     server: &[rexrs::api::client::InspectResponseAction],
 ) -> Vec<&'a rex_rune::keymap::ResolvedBinding> {
-    effective_indices(map, server)
+    effective_indices_in(map, Scope::own(server))
         .into_iter()
         .map(|index| &map.bindings[index])
         .collect()

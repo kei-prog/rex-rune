@@ -22,7 +22,7 @@ Implementation follow-up records, each with scope and verification. They do not 
 - M4.4: [recovery: shortcut recorder](M4.4.md).
 - M7: [terminal fonts without fontconfig, and bundled Nerd Font symbols](M7-fonts.md).
 - M11: [macOS notifications through the notification centre](M11-macos-notifications.md).
-- No milestone: [pane header on a single pane](single-pane-header.md); [pane header program icon](pane-header-icon.md); [active key-mode chip](key-mode-chip.md); [Vim copy mode (UI integration)](copy-mode.md); [independent active tab per client (#237)](independent-tabs.md).
+- No milestone: [pane header on a single pane](single-pane-header.md); [pane header program icon](pane-header-icon.md); [active key-mode chip](key-mode-chip.md); [Vim copy mode (UI integration)](copy-mode.md); [independent active tab per client (#237)](independent-tabs.md); [font weights, bold weight and live font changes (#358)](font-weights.md).
 
 ## Layout
 

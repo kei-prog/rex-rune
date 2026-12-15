@@ -277,8 +277,9 @@ impl<'a> AxisScrollCtx<'a> {
                     | taffy::style::FlexDirection::RowReverse
             );
         let sole_idx = scroll_allows_sole.then(|| sole_in_flow_child_index(kids)).flatten();
+        let next_instant = self.el_instant(el);
         let el_is_growth_stack = el.cold.growth.is_some()
-            && !self.inherited_instant
+            && !next_instant
             && !(is_virtual
                 && (el.cold.virtual_grid.is_some_and(|g| g.is_active())
                     || crate::el::virtual_list::resolve_horizontal(el, self.effective_axes())));
@@ -305,13 +306,13 @@ impl<'a> AxisScrollCtx<'a> {
                 Self {
                     y: if axes.y() { Some(fresh_y) } else { self.y.map(inherit_y) },
                     x: if axes.x() { Some(fresh) } else { self.x.map(inherit_x) },
-                    inherited_instant: self.inherited_instant,
+                    inherited_instant: next_instant,
                 }
             }
             None => Self {
                 y: self.y.map(inherit_y),
                 x: self.x.map(inherit_x),
-                inherited_instant: self.inherited_instant,
+                inherited_instant: next_instant,
             },
         };
         (next, sole_idx)
@@ -439,7 +440,7 @@ pub(super) fn exact_need_for_virtual(
             return ExactNeed::All;
         }
     }
-    for (k, [vx, vy]) in &cold.scroll_flings {
+    for (k, [vx, vy], _) in &cold.scroll_flings {
         let vel = if v.horizontal { *vx } else { *vy };
         if vel.is_finite() && vel != 0.0 && matches_any(k) {
             return ExactNeed::All;

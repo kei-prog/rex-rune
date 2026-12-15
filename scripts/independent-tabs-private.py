@@ -9,6 +9,9 @@ made is removed when it ends, and the run fails if any process it started is sti
 
     python3 scripts/independent-tabs-private.py [--rex PATH] [--probe PATH]
 
+Use --transfer 21, 22 or 41 to check tab transfers between two sessions instead.
+The server must support the requested revision. Each invocation starts fresh.
+
 Without --probe, builds the example with `cargo build --locked --no-default-features`.
 """
 import argparse
@@ -56,7 +59,7 @@ def processes_in(root):
     return found
 
 
-def run(probe, rex, parent):
+def run(probe, rex, parent, transfer=None):
     root = Path(tempfile.mkdtemp(prefix="rex-independent-tabs-", dir=parent)).resolve()
     server = None
     try:
@@ -85,7 +88,10 @@ def run(probe, rex, parent):
                 raise RuntimeError("the private server did not start")
             time.sleep(0.05)
         try:
-            subprocess.run([str(probe), endpoint], cwd=root, env=env, check=True, timeout=120)
+            command = [str(probe), endpoint]
+            if transfer is not None:
+                command.extend(["--transfer", str(transfer)])
+            subprocess.run(command, cwd=root, env=env, check=True, timeout=120)
         except Exception:
             print(log.read_text())
             raise
@@ -125,8 +131,10 @@ if __name__ == "__main__":
     parser.add_argument("--rex", type=Path, default=Path("/usr/bin/rex"),
                         help="the Rex executable to run a disposable server from")
     parser.add_argument("--probe", type=Path, help="a built independent_tabs_probe")
+    parser.add_argument("--transfer", type=int, choices=(21, 22, 41),
+                        help="exercise transfers on this negotiated revision")
     parser.add_argument("--tmp", type=Path, default=Path(tempfile.gettempdir()),
                         help="where the run's private folder goes (default: TMPDIR)")
     args = parser.parse_args()
     probe = args.probe.resolve(strict=True) if args.probe else build_probe()
-    run(probe, args.rex.resolve(strict=True), args.tmp.resolve(strict=True))
+    run(probe, args.rex.resolve(strict=True), args.tmp.resolve(strict=True), args.transfer)

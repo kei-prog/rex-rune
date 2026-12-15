@@ -35,7 +35,7 @@ impl RuntimeCore {
             if !self.paint.fast.had_any_surface && self.surfaces.is_empty() {
                 return false;
             }
-            self.surfaces.iter().any(|s| s.surface.video().is_some())
+            crate::runtime::hooks::has_pull_video(&self.surfaces)
         }
         #[cfg(not(feature = "media"))]
         {
@@ -62,7 +62,7 @@ impl RuntimeCore {
         for keep in self.scroll.requests.keeps() {
             if let Some(hold) = &keep.hold
                 && (hold.just_finished_give
-                    || hold.just_finished_shut
+                    || hold.just_finished_shut_frames > 0
                     || self.fold_header_giving(&hold.path)
                     || self.fold_header_shut(&hold.path))
             {
@@ -88,10 +88,12 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[s].id) else {
                 return false;
             };
+            if self.pointer.touch_scroll().is_some() {
+                return false;
+            }
             if st.moving()
                 || st.direct()
                 || st.coast() != 0.0
-                || st.held
                 || st.nudge.due().is_some()
                 || st.slack.moving()
                 || st.slack.height() == 0.0
@@ -103,29 +105,13 @@ impl RuntimeCore {
         true
     }
 
-    /// Whether any mounted element shader binds a `Live` uniform or auxiliary `Pixels` texture
-    /// (`s.has_live() || s.has_textures()`), matching `cache_layer.rs` so live-uniform and
-    /// texture-backed shaders fail closed on idle-build skipping while static non-clock shaders
-    /// remain eligible.
+    /// Whether any painted `ElementShaderDraw` is dynamic (clock, `Live` uniform, or auxiliary
+    /// `Pixels` texture) or lacks a verified owning mounted static `El::shader` node, so dynamic
+    /// or synthetic/orphan shaders fail closed on idle-build skipping while mounted static
+    /// non-clock shaders remain eligible.
+    #[inline]
     fn has_dynamic_element_shader(&self) -> bool {
-        if self.paint.element_shaders().is_empty() {
-            return false;
-        }
-        let is_dynamic = |n: &crate::runtime::Node| {
-            n.vis
-                .cold
-                .get()
-                .and_then(|vc| vc.shader.as_ref())
-                .is_some_and(|s| s.has_live() || s.has_textures())
-        };
-        if let Some(lists) = self.tree.fresh_node_lists(self.commit.commit_gen()) {
-            lists
-                .live_sources
-                .iter()
-                .any(|&i| self.tree.nodes.get(i).is_some_and(is_dynamic))
-        } else {
-            self.tree.nodes.iter().any(is_dynamic)
-        }
+        self.has_dynamic_or_unowned_element_shader()
     }
 
     /// Universal preconditions shared by zero-patch idle skips, tooltip-fade overlay redraws, and
@@ -529,7 +515,7 @@ impl RuntimeCore {
             && ((!animating && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible()))
                 || (only_quiet_anim
                     && self.idle_paint_base_eligible(true, true, false)
-                    && self.quiet_scene_and_moved_clean()
+                    && self.quiet_moved_clean()
                     && self.quiet_loop_slots_eligible()));
         self.paint.fast.idle_stamp = eligible.then(|| self.compute_idle_paint_stamp());
     }

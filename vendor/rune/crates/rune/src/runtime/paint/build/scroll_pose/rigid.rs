@@ -29,10 +29,12 @@ pub(super) fn parse_scroll_pixel_snap_override(raw: Option<&str>) -> Option<bool
 }
 
 /// Whether rigid scroll translations at display scale `s` should snap to whole physical pixels
-/// (`round(raw)`) given `is_android`, adapter `outline_gliding`, and an optional
-/// `RUNE_SCROLL_PIXEL_SNAP` override. Low-tier adapters (`outline_gliding == false`) snap scroll
-/// to whole pixels so `PaintKeep` (`shift::plan`) and `TextQuads` keep hitting on every frame
-/// without forcing full atlas-glyph repaints, while leaving non-scroll element glides untouched.
+/// (`round(raw)`) given `is_android`, effective `draws_outline_glides`, and an optional
+/// `RUNE_SCROLL_PIXEL_SNAP` override. Low-tier adapters (`outline_gliding == false`) and
+/// atlas-only smoothing modes (`FontSmoothing::On`, `Off`, `DirectWrite`, `ClearType`, or
+/// `Support::MasksOnly`/`Unavailable`) snap scroll to whole pixels so `PaintKeep`
+/// (`shift::plan`) and `TextQuads` keep hitting on every frame without forcing full atlas-glyph
+/// repaints, while leaving non-scroll element glides untouched.
 #[inline]
 pub(super) fn scroll_pixel_snap_for(
     s: f32,
@@ -279,12 +281,15 @@ impl RuntimeCore {
         if is_scroll
             && let Some(st) = self.scroll.scrolls.get(&id)
         {
-            if should_snap_scroll_to_pixels(s, self.text.outline_gliding()) {
-                // High-DPI mobile scroll, low-fill-rate adapters (`outline_gliding == false`), or
-                // explicit `RUNE_SCROLL_PIXEL_SNAP=1`: snap rigid scroll translations to whole
-                // physical pixels (`round(raw)`) so every drag, wheel, and fling frame produces an
-                // exact integer `(dx, dy)` for `ScrollBlit` and stable `inh_base` for `PaintKeep`.
+            if should_snap_scroll_to_pixels(s, self.text.draws_outline_glides()) {
+                // High-DPI mobile scroll, low-fill-rate adapters (`outline_gliding == false`),
+                // atlas-only smoothing modes (`draws_outlines() == false`, e.g. macOS default
+                // `FontSmoothing::On`), or explicit `RUNE_SCROLL_PIXEL_SNAP=1`: snap rigid
+                // scroll translations to whole physical pixels (`round(raw)`) so every drag,
+                // wheel, and fling frame produces an exact integer `(dx, dy)` for `ScrollBlit`
+                // and stable `inh_base` for `PaintKeep`.
                 self.paint.pixel_snap.rest_rigid(id, raw);
+                scroll_snapped_y = self.paint.pixel_snap.snapped_y_this_frame(id);
                 for a in 0..2 {
                     if !pcold.rigid_gliding[a] {
                         next_cold.rigid_corr[a] = 0.0;
@@ -334,20 +339,32 @@ impl RuntimeCore {
                         FAST_WHEEL_SNAP_EXIT_PX_PER_SEC,
                         self.time_scale,
                     ));
-                let touch_y = self
-                    .pointer
-                    .touch_scroll()
-                    .is_some_and(|ts| ts.id() == id && !ts.horizontal());
-                let touch_x = self
-                    .pointer
-                    .touch_scroll()
-                    .is_some_and(|ts| ts.id() == id && ts.horizontal());
+                let touch_scroll = self.pointer.touch_scroll();
+                let touch_x = touch_scroll.is_some_and(|ts| ts.id() == id && ts.horizontal());
+                let touch_blocks_x = touch_scroll.is_some_and(|ts| {
+                    ts.id() == id
+                        && ts.horizontal()
+                        && !matches!(
+                            ts,
+                            crate::runtime::scroll::touch::TouchScroll::Coasting { touch_origin: false, .. }
+                                if (0.0..=st.x.max).contains(&st.x.offset)
+                        )
+                });
+                let touch_blocks_y = touch_scroll.is_some_and(|ts| {
+                    ts.id() == id
+                        && !ts.horizontal()
+                        && !matches!(
+                            ts,
+                            crate::runtime::scroll::touch::TouchScroll::Coasting { touch_origin: false, .. }
+                                if (0.0..=st.max).contains(&st.offset)
+                        )
+                });
                 let x_driven =
                     n.scroll_axes.x() && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
-                let x_can_fast = n.scroll_axes.x() && !touch_x && !pcold.rigid_gliding[0];
+                let x_can_fast = n.scroll_axes.x() && !touch_blocks_x && !pcold.rigid_gliding[0];
                 let y_can_fast = n.scroll.is_some()
                     && !hold_corr_y
-                    && !touch_y
+                    && !touch_blocks_y
                     && st.slack.height() == 0.0
                     && !pcold.rigid_gliding[1];
                 let fast_x_driver = x_can_fast
@@ -359,13 +376,12 @@ impl RuntimeCore {
                 let fast_x_direct = (x_can_fast
                     && matches!(st.x.motion, XMotion::Rest)
                     && fast_x_driver.is_none())
-                    .then_some(direct_thresholds)
+                    .then_some(direct_thresholds.map(|(e, x, ts)| (e, x, ts, true)))
                     .flatten();
                 let fast_y_direct = (y_can_fast
-                    && !reflow_only_y
                     && matches!(st.mode, scroll_mode::ScrollMode::Rest(_))
                     && fast_y_driver.is_none())
-                    .then_some(direct_thresholds)
+                    .then_some(direct_thresholds.map(|(e, x, ts)| (e, x, ts, !reflow_only_y)))
                     .flatten();
                 let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
                 let [fast_scroll_x, fast_scroll_y] = self.paint.pixel_snap.prepare_rigid_fast_snap(
@@ -403,6 +419,16 @@ impl RuntimeCore {
                 // finishes settling, this stack rebases onto the new resting pixel phase instead
                 // of resuming a stale pre-scroll `from_corr`.
                 self.paint.pixel_snap.rest_rigid(id, raw);
+            } else if should_snap_scroll_to_pixels(s, self.text.draws_outline_glides()) {
+                // Match `is_scroll`: atlas-only smoothing modes (e.g. macOS default
+                // `FontSmoothing::On`) snap rigid growth translations to whole physical pixels so
+                // streaming growth keeps `PaintKeep` and glyph `subpy` stable without per-frame
+                // subpixel glyph allocations.
+                self.paint.pixel_snap.rest_rigid(id, raw);
+                if !pcold.rigid_gliding[1] {
+                    next_cold.rigid_corr[1] = 0.0;
+                    next_cold.rigid_gliding[1] = false;
+                }
             } else {
                 let stack_moving = self.growth_stack_moving(id);
                 if scroll_snapped_y || self.enclosing_scroll_snapped_y(i) {
@@ -451,7 +477,7 @@ impl RuntimeCore {
         let always_snap = self.host.renderer_kind.is_cpu()
             || self.reduced_motion
             || self.settled
-            || should_snap_scroll_to_pixels(s, self.text.outline_gliding());
+            || should_snap_scroll_to_pixels(s, self.text.draws_outline_glides());
         if always_snap {
             return slot_gliding != [false; 2];
         }
@@ -481,3 +507,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "rigid_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "rigid_atlas_tests.rs"]
+mod atlas_tests;

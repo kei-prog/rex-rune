@@ -201,6 +201,88 @@ fn the_cursor_preview_draws_the_chosen_shape_and_the_choice_is_saved() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
+#[test]
+fn blink_speed_is_chosen_saved_and_shown_in_the_preview_with_a_custom_cycle() {
+    use rex_rune::settings::terminal::CursorBlink;
+    let mut rt = terminal_settings(|_| {});
+    rt.poll = Some(crate::app::poll);
+    let preview = "cursor-preview-sample/cursor";
+    let disk = |rt: &Runtime<Workspace>| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap()
+    };
+    assert_eq!(rt.state.settings.terminal.cursor_blink, CursorBlink::Off);
+    assert!(
+        !has(&rt, "cursor-blink-cycle"),
+        "no cycle field until Custom"
+    );
+    for _ in 0..8 {
+        rt.frame(0.25);
+        assert!(has(&rt, preview), "steady while off");
+    }
+
+    choose(&mut rt, "cursor-blink", "Fast");
+    assert_eq!(disk(&rt)["terminal"]["cursor_blink"], "fast");
+    assert!(disk(&rt)["terminal"].get("cursor_blink_ms").is_none());
+    // The preview blinks at the chosen speed, 400 ms on and 400 ms off, on the same cell.
+    let mut phases = Vec::new();
+    for _ in 0..32 {
+        rt.frame(0.05);
+        let cell = has(&rt, preview).then(|| rect(&rt, preview));
+        if phases.last() != Some(&cell) {
+            phases.push(cell);
+        }
+    }
+    assert!((4..=5).contains(&phases.len()), "two cycles: {phases:?}");
+    let drawn: Vec<_> = phases.iter().flatten().collect();
+    assert!(
+        drawn.windows(2).all(|pair| pair[0] == pair[1]),
+        "{phases:?}"
+    );
+    assert!(phases.iter().any(Option::is_none), "{phases:?}");
+
+    choose(&mut rt, "cursor-blink", "Custom");
+    assert_eq!(disk(&rt)["terminal"]["cursor_blink"], "custom");
+    reveal(&mut rt, "cursor-blink-cycle");
+    click(&mut rt, "cursor-blink-cycle");
+    assert!(rt.state.blink_cycle_input.is_focused());
+    assert_eq!(rt.state.blink_cycle_input.text(), "1200");
+    let retype = |rt: &mut Runtime<Workspace>, digits: &str| {
+        press(rt, Key::End);
+        for _ in 0..rt.state.blink_cycle_input.text().len() {
+            press(rt, Key::Backspace);
+        }
+        for digit in digits.chars() {
+            press(rt, Key::Text(digit.to_string()));
+        }
+    };
+    retype(&mut rt, "1500");
+    assert_eq!(rt.state.settings.terminal.cursor_blink_ms, 1200);
+    press(&mut rt, Key::Enter);
+    assert_eq!(disk(&rt)["terminal"]["cursor_blink_ms"], 1500);
+    // Leaving the field saves too, and a number out of range is held to the range.
+    retype(&mut rt, "90");
+    press(&mut rt, Key::Tab);
+    let saved = Settings::load(&rt.state.settings_path).unwrap().terminal;
+    assert_eq!(saved.blink_cycle_ms(), Some(400));
+
+    // The cycle is found by name while it is shown.
+    rt.update(|s, _| {
+        s.settings_nav.search.text = "blink cycle".into();
+        s.settings_search_changed();
+        assert!(
+            s.settings_nav
+                .hits()
+                .iter()
+                .any(|h| h.label == "Blink cycle")
+        );
+    });
+
+    choose(&mut rt, "cursor-blink", "Off");
+    assert!(disk(&rt)["terminal"].get("cursor_blink").is_none());
+    assert!(!has(&rt, "cursor-blink-cycle"));
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
 /// What a pane's worker was sent, besides selection events.
 fn other_commands(rx: &flume::Receiver<HostCommand>) -> Vec<String> {
     rx.try_iter()
@@ -1331,6 +1413,7 @@ fn terminal_controls_are_indexed_and_reachable_at_minimum_size() {
             ("osc 11", "Keep program backgrounds", "program-background"),
             ("cursor style", "Cursor style", "cursor-style"),
             ("force style", "Force style", "cursor-force"),
+            ("blink", "Blink speed", "cursor-blink"),
             (
                 "copy on selection",
                 "Copy on selection",

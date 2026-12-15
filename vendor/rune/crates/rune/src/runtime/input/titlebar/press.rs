@@ -21,7 +21,11 @@ pub(in crate::runtime) const DEFER_MOUSE_DRAG: bool =
 
 /// Whether `point` has reached or crossed [`DRAG_THRESHOLD`] on either axis from `origin`,
 /// matching Chromium's `WindowEventFilterLinux` and GTK's `gtk-dnd-drag-threshold`.
-fn past_drag_threshold(origin: (f32, f32), point: (f32, f32)) -> bool {
+/// Rex native windows instead start a move past 3 pt on either axis.
+fn past_drag_threshold(origin: (f32, f32), point: (f32, f32), event: &Event) -> bool {
+    if matches!(event, Event::NativeMove { .. }) {
+        return (point.0 - origin.0).abs() > 3.0 || (point.1 - origin.1).abs() > 3.0;
+    }
     (point.0 - origin.0).abs() >= DRAG_THRESHOLD || (point.1 - origin.1).abs() >= DRAG_THRESHOLD
 }
 
@@ -56,6 +60,10 @@ pub(in crate::runtime) enum TitlebarPress {
     /// and is still held within [`DRAG_THRESHOLD`]: moving past the threshold starts the drag,
     /// and releasing within it arms `Pair` for a double-click.
     Holding(Pair),
+    /// A primary mouse press went down on a bare `.window_drag_only()` region in deferred-drag
+    /// mode and is still held within [`DRAG_THRESHOLD`]: moving past the threshold starts the
+    /// drag, and releasing within it returns to [`TitlebarPress::Rest`] without arming `Pair`.
+    HoldingDragOnly((f32, f32)),
     /// A press went down where a second one means something.
     Armed(Pair),
     /// A secondary press began on a bare drag region: its release there opens the window menu.
@@ -77,9 +85,10 @@ impl TitlebarPress {
 
 /// What the titlebar's press sees.
 pub(in crate::runtime) enum Event {
-    /// A primary press on a bare `.window_drag()` region. `defer` holds `TitlebarAction::Drag`
-    /// until pointer motion crosses [`DRAG_THRESHOLD`].
-    Region { now: f64, point: (f32, f32), interval: f64, defer: bool, touch: bool },
+    /// A primary press on a bare `.window_drag()` or `.window_drag_only()` region. `defer`
+    /// holds `TitlebarAction::Drag` until pointer motion crosses [`DRAG_THRESHOLD`];
+    /// `double_click` allows pairing with or arming a double-click zoom/minimise action.
+    Region { now: f64, point: (f32, f32), interval: f64, defer: bool, touch: bool, double_click: bool },
     /// The pointer moved to `point` while a deferred press may be held.
     Move { point: (f32, f32) },
     /// Motion in a native top-level window starts the drag past 3 pt on either axis.
@@ -133,7 +142,10 @@ fn pair_of(last: Option<Pair>, now: f64, point: (f32, f32), interval: f64, touch
 /// The press run `state` holds, whatever it is doing with a secondary press.
 fn pair(state: &TitlebarPress) -> Option<Pair> {
     match *state {
-        TitlebarPress::Rest | TitlebarPress::Toggling | TitlebarPress::Settled { .. } => None,
+        TitlebarPress::Rest
+        | TitlebarPress::HoldingDragOnly(_)
+        | TitlebarPress::Toggling
+        | TitlebarPress::Settled { .. } => None,
         TitlebarPress::Holding(pair) | TitlebarPress::Armed(pair) => Some(pair),
         TitlebarPress::SecondaryOnRegion(pair) => pair,
     }
@@ -151,13 +163,23 @@ fn keep_secondary(state: &TitlebarPress, pair: Option<Pair>) -> TitlebarPress {
 pub(in crate::runtime) fn step(state: &mut TitlebarPress, event: Event) -> Effects<Request> {
     match event {
         // A press on a drag region moves the window at once when `!defer`, or waits in
-        // `Holding` until motion crosses `DRAG_THRESHOLD` when `defer`; a second press within
-        // the double-click interval and slop always triggers the double-click action.
-        Event::Region { now, point, interval, defer, touch } => {
+        // `Holding` / `HoldingDragOnly` until motion crosses `DRAG_THRESHOLD` when `defer`;
+        // when `double_click` is true, a second press within the double-click interval and slop
+        // triggers the double-click action. When `!double_click` (`El::window_drag_only`), never
+        // pair with a prior `Pair` and never arm one for a future press.
+        Event::Region { now, point, interval, defer, touch, double_click } => {
             match *state {
                 TitlebarPress::Toggling => return Effects::none(),
                 TitlebarPress::Settled { until } if now < until => return Effects::none(),
                 _ => {}
+            }
+            if !double_click {
+                if defer {
+                    *state = TitlebarPress::HoldingDragOnly(point);
+                    return Effects::none();
+                }
+                *state = keep_secondary(state, None);
+                return Effects::one(Request::Action(TitlebarAction::Drag));
             }
             let (next, double) = pair_of(pair(state), now, point, interval, touch);
             if double {
@@ -171,27 +193,35 @@ pub(in crate::runtime) fn step(state: &mut TitlebarPress, event: Event) -> Effec
                 Effects::one(Request::Action(TitlebarAction::Drag))
             }
         }
-        Event::Move { point } | Event::NativeMove { point } => {
-            let TitlebarPress::Holding(held) = *state else { return Effects::none() };
-            let start_drag = if matches!(event, Event::NativeMove { .. }) {
-                (held.point.0 - point.0).abs() > 3.0 || (held.point.1 - point.1).abs() > 3.0
-            } else { past_drag_threshold(held.point, point) };
-            if !start_drag { return Effects::none(); }
-            // Keep `held` armed, as Chromium's `WindowEventFilterLinux` and immediate-drag
-            // platforms do: a caption double-click is judged by the time and distance between the
-            // two presses, even if a slight drag started on the first press.
-            *state = TitlebarPress::Armed(held);
-            Effects::one(Request::Action(TitlebarAction::Drag))
-        }
+        Event::Move { point } | Event::NativeMove { point } => match *state {
+            TitlebarPress::Holding(held) if past_drag_threshold(held.point, point, &event) => {
+                // Keep `held` armed, as Chromium's `WindowEventFilterLinux` and immediate-drag
+                // platforms do: a caption double-click is judged by the time and distance between the
+                // two presses, even if a slight drag started on the first press.
+                *state = TitlebarPress::Armed(held);
+                Effects::one(Request::Action(TitlebarAction::Drag))
+            }
+            TitlebarPress::HoldingDragOnly(origin) if past_drag_threshold(origin, point, &event) => {
+                *state = TitlebarPress::Rest;
+                Effects::one(Request::Action(TitlebarAction::Drag))
+            }
+            _ => Effects::none(),
+        },
         // Release or pointer leave ends the held drag wait without losing the armed pair: after a
         // compositor grab the client may receive leave and enter with no release before the second
         // press arrives.
         Event::Release | Event::Leave => {
-            if let TitlebarPress::Holding(held) = *state { *state = TitlebarPress::Armed(held); }
+            match *state {
+                TitlebarPress::Holding(held) => *state = TitlebarPress::Armed(held),
+                TitlebarPress::HoldingDragOnly(_) => *state = TitlebarPress::Rest,
+                _ => {}
+            }
             Effects::none()
         }
         Event::OtherPress => {
-            if matches!(*state, TitlebarPress::Holding(_)) { *state = TitlebarPress::Rest; }
+            if matches!(*state, TitlebarPress::Holding(_) | TitlebarPress::HoldingDragOnly(_)) {
+                *state = TitlebarPress::Rest;
+            }
             Effects::none()
         }
         Event::Resize { edge } => {
@@ -207,7 +237,9 @@ pub(in crate::runtime) fn step(state: &mut TitlebarPress, event: Event) -> Effec
                 _ => {}
             }
             if !band {
-                if matches!(*state, TitlebarPress::Holding(_)) { *state = TitlebarPress::Rest; }
+                if matches!(*state, TitlebarPress::Holding(_) | TitlebarPress::HoldingDragOnly(_)) {
+                    *state = TitlebarPress::Rest;
+                }
                 return Effects::none();
             }
             let (next, double) = pair_of(pair(state), now, point, interval, touch);
@@ -217,7 +249,7 @@ pub(in crate::runtime) fn step(state: &mut TitlebarPress, event: Event) -> Effec
         Event::SecondaryDown { trigger } => {
             if matches!(*state, TitlebarPress::Toggling) { return Effects::none(); }
             let kept = match *state {
-                TitlebarPress::Holding(_) => None,
+                TitlebarPress::Holding(_) | TitlebarPress::HoldingDragOnly(_) => None,
                 _ => pair(state),
             };
             match trigger {

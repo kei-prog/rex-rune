@@ -38,10 +38,64 @@ pub enum CloseConfirm {
     Always,
 }
 
+/// How long Rex holds a closed pane, tab or session, its programs still running, for Undo
+/// close. Off ends them at once. A value this version doesn't know reads as one minute, the
+/// hold every server gave before the limit could be chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UndoClose {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "30s")]
+    Seconds30,
+    #[serde(rename = "2m")]
+    Minutes2,
+    #[serde(rename = "5m")]
+    Minutes5,
+    #[default]
+    #[serde(rename = "1m", other)]
+    Minute,
+}
+
+impl UndoClose {
+    /// In the order the control lists them.
+    pub const ALL: [UndoClose; 5] = [
+        UndoClose::Off,
+        UndoClose::Seconds30,
+        UndoClose::Minute,
+        UndoClose::Minutes2,
+        UndoClose::Minutes5,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            UndoClose::Off => "Off",
+            UndoClose::Seconds30 => "30 seconds",
+            UndoClose::Minute => "1 minute",
+            UndoClose::Minutes2 => "2 minutes",
+            UndoClose::Minutes5 => "5 minutes",
+        }
+    }
+    /// The hold in seconds; 0 is none.
+    pub fn secs(self) -> u32 {
+        match self {
+            UndoClose::Off => 0,
+            UndoClose::Seconds30 => 30,
+            UndoClose::Minute => 60,
+            UndoClose::Minutes2 => 120,
+            UndoClose::Minutes5 => 300,
+        }
+    }
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InterfaceConfig {
     pub toolbar: ToolbarBehavior,
+    /// Round the corners of a floating window where Rex draws its own frame (Linux).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rounded_window_corners: bool,
     /// Omit app buttons from the toolbar while keeping tabs and status.
     #[serde(
         skip_serializing_if = "std::ops::Not::not",
@@ -55,6 +109,9 @@ pub struct InterfaceConfig {
     /// even when `close_confirm` is `"never"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub close_confirm_programs: Vec<String>,
+    /// The Undo Close time limit.
+    #[serde(skip_serializing_if = "UndoClose::is_default")]
+    pub undo_close: UndoClose,
     /// Share spare toolbar tab-track width; sidebar rows keep their existing layout.
     pub tabs_fill_available_space: bool,
     /// Prefix each tab with its position, the number `client.tab.goto` takes.
@@ -96,9 +153,11 @@ impl Default for InterfaceConfig {
     fn default() -> Self {
         Self {
             toolbar: ToolbarBehavior::default(),
+            rounded_window_corners: false,
             hide_toolbar_buttons: false,
             close_confirm: CloseConfirm::default(),
             close_confirm_programs: Vec::new(),
+            undo_close: UndoClose::default(),
             tabs_fill_available_space: false,
             tab_numbers: false,
             tab_icon_count: 1,

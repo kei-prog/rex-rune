@@ -86,6 +86,105 @@ fn undo(host: &HostConnection) -> Result<()> {
     Ok(())
 }
 
+/// The Undo Close time limit on a server that takes seconds: a close under the 30 second
+/// limit can be undone while it is held and not once its 30 seconds are up (the default
+/// minute would still hold it), and a close with the limit Off ends its shell at once and
+/// leaves nothing to undo.
+fn time_limit(host: &HostConnection, sid: &str, anchor: &str, revision: u32) -> Result<()> {
+    let layout = shell_layout(Some("/bin/sh"), None);
+    // A folder of this run's own, removed when the check ends, however it ends.
+    let folder = tempfile::Builder::new()
+        .prefix("rex-undo-close-limit-")
+        .tempdir()?;
+    let mut anchor = anchor.to_owned();
+    for (limit, name) in [(30, "30 seconds"), (0, "Off")] {
+        request(
+            host,
+            "session.new_split",
+            json!({"session_id":sid,"anchor_id":anchor,
+            "direction":"horizontal","side":"after","layout":layout,"focus":true}),
+        )?;
+        let pane = wait(host, "a pane to close", |m| {
+            m.focused().filter(|b| *b != anchor).map(str::to_owned)
+        })?;
+        let (_, term) = focused(host)?;
+        // The shell says when it ends: at once with the limit Off, else when its hold is up.
+        let ended = folder.path().join(format!("ended-{limit}"));
+        shell(
+            &term,
+            &format!(
+                "trap 'echo ended > {}; exit' HUP TERM EXIT; echo ar''med-{limit}",
+                ended.display()
+            ),
+        )?;
+        output(host, &term, &format!("armed-{limit}"))?;
+        let closed = Instant::now();
+        host.commands.send(HostCommand::Close {
+            kind: HumanClose::Pane,
+            payload: json!({"session_id":sid,"block_id":pane}),
+            epoch: None,
+            undo_for_secs: Some(limit),
+        })?;
+        wait(host, "the pane to leave the view", |m| {
+            let gone = m.views.get(sid)?.windows.iter().all(|w| {
+                w.layers
+                    .iter()
+                    .flat_map(|l| &l.blocks)
+                    .all(|b| b.block_id.as_deref() != Some(&pane))
+            });
+            (m.connected && gone).then_some(())
+        })?;
+        let nothing_to_reopen = |what: &str| -> Result<()> {
+            host.model.lock().unwrap().notice = None;
+            undo(host)?;
+            wait(host, what, |m| {
+                (m.connected && m.notice.as_deref() == Some("Nothing to reopen")).then_some(())
+            })
+        };
+        if limit == 0 {
+            nothing_to_reopen("nothing held with the limit Off")?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ended.exists() {
+                ensure!(Instant::now() < deadline, "the shell outlived an Off close");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            println!(
+                "API {revision}: limit {name}: sent neither member, nothing to reopen, and the shell ended {:.1} s after the close",
+                closed.elapsed().as_secs_f32()
+            );
+        } else {
+            // Held: the shell is still running well inside the limit, and undo brings it back.
+            std::thread::sleep(Duration::from_secs(3));
+            ensure!(!ended.exists(), "a held shell ended early");
+            host.model.lock().unwrap().notice = None;
+            undo(host)?;
+            wait(host, "the held pane restored", |m| {
+                (m.focused() == Some(pane.as_str()) && m.notice.is_none()).then_some(())
+            })?;
+            // Closed again and left past the limit: gone, where the default minute would
+            // still hold it.
+            let closed = Instant::now();
+            host.commands.send(HostCommand::Close {
+                kind: HumanClose::Pane,
+                payload: json!({"session_id":sid,"block_id":pane}),
+                epoch: None,
+                undo_for_secs: Some(limit),
+            })?;
+            std::thread::sleep(Duration::from_secs(u64::from(limit) + 3));
+            nothing_to_reopen("the hold to end with its limit")?;
+            ensure!(ended.exists(), "the shell outlived its hold");
+            println!(
+                "API {revision}: limit {name}: undone inside the limit, and nothing to reopen {:.0} s after a second close",
+                closed.elapsed().as_secs_f32()
+            );
+        }
+        anchor = wait(host, "a pane to split from", |m| {
+            m.focused().map(str::to_owned)
+        })?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     ensure!(
@@ -252,6 +351,9 @@ fn main() -> Result<()> {
             (m.connected && m.notice.as_deref() == Some("Nothing to reopen")).then_some(())
         })?;
         println!("API {revision}: empty history kept the host connected");
+    }
+    if revision >= UNDO_CLOSE_SECS_MIN_API_REVISION {
+        time_limit(&host, &sid, &split, revision)?;
     }
     drop(host);
     ensure!(

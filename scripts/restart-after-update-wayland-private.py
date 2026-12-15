@@ -12,7 +12,8 @@ still be running afterwards.
 Requires sway and Mesa software rendering. REX_BIN can override the path to the native test
 entry point. Nothing reaches the person's desktop or settings: sway and the client get their
 own HOME, XDG directories and runtime directory, no X11 display and no Xwayland, and the folder is removed
-at the end.
+at the end. The runtime directory moves to a short folder of its own under /tmp when the
+scratch folder is too deep for sway's sockets (scripts/private_sockets.py).
 """
 
 import os
@@ -22,6 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from private_sockets import SWAY, exit_on_sigterm, ignore_sigterm, socket_dir
 from restart_after_update import base_env, binary, check_all
 
 # One WAYLAND_DEBUG=client request line: "[time]  -> xdg_toplevel#45.destroy()".
@@ -38,26 +40,29 @@ def wait(predicate, message, seconds=10):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="rex-update-restart-wayland-") as scratch:
+    exit_on_sigterm()
+    with (tempfile.TemporaryDirectory(prefix="rex-update-restart-wayland-") as scratch,
+          socket_dir(Path(scratch) / "runtime", SWAY, "rex-wl-") as runtime):
         private = Path(scratch)
         env = base_env(private)
         for name, folder in [("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"),
-                             ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data"),
-                             ("XDG_RUNTIME_DIR", "runtime")]:
+                             ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data")]:
             path = private / folder
             path.mkdir(mode=0o700)
             env[name] = str(path)
-        runtime = private / "runtime"
+        env["XDG_RUNTIME_DIR"] = str(runtime)
         # No Xwayland: it would reserve a display socket in the shared /tmp/.X11-unix.
         (private / "sway.conf").write_text(
             "xwayland disable\noutput HEADLESS-1 resolution 1280x800\n")
-        with (private / "sway.log").open("w") as log:
-            sway = subprocess.Popen(
-                ["sway", "-c", str(private / "sway.conf")],
-                env=dict(env, WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1",
-                         WLR_RENDERER="pixman"),
-                stdout=log, stderr=subprocess.STDOUT)
+        sway = None
         try:
+            with (private / "sway.log").open("w") as log:
+                sway = subprocess.Popen(
+                    ["sway", "-c", str(private / "sway.conf")],
+                    env=dict(env, WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1",
+                             WLR_RENDERER="pixman"),
+                    stdout=log, stderr=subprocess.STDOUT)
+
             def sockets():
                 return [p.name for p in runtime.iterdir()
                         if p.name.startswith("wayland-") and not p.name.endswith(".lock")]
@@ -83,12 +88,14 @@ def main():
 
             check_all(run, private, "wayland")
         finally:
-            sway.terminate()
-            try:
-                sway.wait(10)
-            except subprocess.TimeoutExpired:
-                sway.kill()
-                sway.wait()
+            ignore_sigterm()
+            if sway is not None:
+                sway.terminate()
+                try:
+                    sway.wait(10)
+                except subprocess.TimeoutExpired:
+                    sway.kill()
+                    sway.wait()
 
 
 if __name__ == "__main__":

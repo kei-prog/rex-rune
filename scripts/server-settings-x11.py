@@ -11,9 +11,15 @@ What the page says is read from the client's own accessibility tree, on an AT-SP
 on this run's private session bus, never from OCR: a fact is the exact text of the row value
 after its label, so a PID or a version is compared whole, digit for digit. Captures are kept
 beside each read as evidence, with the tree that was read.
+
+The private buses and both Rex servers listen in the run's runtime directory, which moves to a
+short folder of its own under /tmp, removed at the end, when the run's folder is too deep for
+a Unix socket (scripts/private_sockets.py).
 """
 import argparse
+import atexit
 import collections
+import contextlib
 import importlib.util
 import json
 import os
@@ -30,6 +36,8 @@ parser.add_argument("--controls-only", action="store_true", help="run Stop/uptim
 controls_only = parser.parse_args().controls_only
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from private_sockets import exit_on_sigterm, ignore_sigterm, socket_dir
 BINARY = os.environ.get("REX_BIN", str(ROOT / "target/release/rex-rune"))
 evidence = Path.home() / ".cache/agent-ws/rex-m33-controls"
 evidence.mkdir(parents=True, exist_ok=True)
@@ -79,17 +87,31 @@ for index in range(desktop.get_child_count()):
     if app is not None and app.get_process_id() == pid:
         walk(app)
 """
-for name in ("home", "config", "state", "runtime", "cache", "captures"):
+for name in ("home", "config", "state", "cache", "captures"):
     (work / name).mkdir(mode=0o700)
+# The session bus, the AT-SPI bus its launcher starts and the two Rex servers. Closed at exit,
+# after the `finally` below has stopped every process.
+folders = contextlib.ExitStack()
+
+
+def close_folders():
+    ignore_sigterm()
+    folders.close()
+
+
+atexit.register(close_folders)
+exit_on_sigterm()
+runtime = folders.enter_context(socket_dir(
+    work / "runtime", ("bus", "server-0.sock", "server-1.sock", "at-spi/bus_999"), "rex-m33-"))
 for name in list(os.environ):
     # AccessKit and libatspi try AT_SPI_BUS_ADDRESS before the session bus, and NO_AT_BRIDGE
     # turns the bridge off: neither may lead away from this run's private buses.
     if name.startswith(("REX_", "HERDR_")) or name in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
                                                         "AT_SPI_BUS_ADDRESS", "NO_AT_BRIDGE"):
         del os.environ[name]
-endpoints = ["unix://" + str(work / f"server-{i}.sock") for i in range(2)]
+endpoints = ["unix://" + str(runtime / f"server-{i}.sock") for i in range(2)]
 os.environ.update(HOME=str(work / "home"), XDG_CONFIG_HOME=str(work / "config"),
-                  XDG_STATE_HOME=str(work / "state"), XDG_RUNTIME_DIR=str(work / "runtime"),
+                  XDG_STATE_HOME=str(work / "state"), XDG_RUNTIME_DIR=str(runtime),
                   XDG_CACHE_HOME=str(work / "cache"), REX_BIN=BINARY,
                   REX_CAPTURE_OUT=str(work / "captures"), REX_SERVER=endpoints[0], TMPDIR=str(work))
 spec = importlib.util.spec_from_file_location("accept", ROOT / "scripts/rune-acceptance-x11.py")
@@ -102,8 +124,8 @@ def private_endpoint(endpoint):
     if not endpoint.startswith("unix://"):
         raise RuntimeError("only an owned private Unix endpoint is allowed")
     path = Path(endpoint.removeprefix("unix://")).resolve()
-    if not path.is_relative_to(work.resolve()):
-        raise RuntimeError("endpoint must be inside this run's scratch directory")
+    if not path.is_relative_to(runtime.resolve()):
+        raise RuntimeError("endpoint must be inside this run's runtime directory")
 
 
 def api(index, method, **payload):
@@ -224,7 +246,7 @@ try:
     # No standard service directories: desktop portal activation must not inherit the
     # owner's compositor environment, nor start unrelated daemons during this check.
     bus_config = work / "bus.conf"
-    bus_config.write_text('<busconfig><type>session</type><listen>unix:tmpdir=' + str(work) +
+    bus_config.write_text('<busconfig><type>session</type><listen>unix:path=' + str(runtime / "bus") +
         '</listen><auth>EXTERNAL</auth><policy context="default">'
         '<allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/>'
         '</policy></busconfig>')
@@ -250,7 +272,7 @@ try:
         servers.append(subprocess.Popen([
             "rex", "server", "run", "--listen", endpoints[i], "--restore=false", "--config", "/dev/null",
             "--state-dir", str(work / f"rex-state-{i}")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        wait(lambda: (work / f"server-{i}.sock").exists(), f"private server {i} did not start")
+        wait(lambda: (runtime / f"server-{i}.sock").exists(), f"private server {i} did not start")
         sid = api(i, "session.create", label=["Alpha terminal", "Beta terminal"][i],
                   initial_windows=[{"window_label": "Shell", "layout": accept.SHELL}])["session_id"]
         sessions.append(sid)
@@ -466,6 +488,7 @@ try:
         "native_clipboard": "not used", "pty_input_hex": [data.hex() for data in received]}, indent=2))
     print("PASS 640x480 current host and disconnected last-reported facts; both PTYs empty; no native clipboard", flush=True)
 finally:
+    ignore_sigterm()
     (work / "stop").touch()
     if desk:
         desk.close()

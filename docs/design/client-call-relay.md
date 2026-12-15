@@ -1,5 +1,18 @@
 # Cross-server relay: consent and host boundary for `client_call_requested`
 
+> **Built since, for one case ([#379](https://github.com/shuv1337/rex-rune/issues/379)).**
+> A custom action of this computer's Rex config, run for a session on another host, now
+> uses the `server` half this design set aside: `client.action` on this computer's server
+> with `server` and `servers` naming that host alone, its calls relayed over the host's
+> own control connection under a short pinned refusal list instead of the allowlists and
+> per-pair consent below (decided for #379; see
+> [Shortcuts](../shortcuts.md#this-computers-actions-in-a-session-on-another-host) and
+> `src/connection/relay.rs`). It also refuses bare `server.tailscale`, an empty method and
+> a `block.method` that names no method, stricter than the list as written. Same-host
+> actions still send neither field. Everything below
+> about one host's config reaching another host's sessions through `servers` is still
+> only proposed.
+
 Design for [issue #20](https://github.com/shuv1337/rex-rune/issues/20), written 2026-11-11 (PST) against `master` at `ad196ff` (Rex Linux 0.6.0, API window 10–13). Status: proposed. Nothing here is implemented: Rex Linux still sends no `servers` list, and the two tests that pin that stay. It builds on the Remote control work for [#12](https://github.com/shuv1337/rex-rune/issues/12) ([plan](../plans/remote-ui-execution.md)) and replaces the sketch in [roadmap 0.5.2, section 7](../plans/roadmap-0.5.2.md#7-20-cross-server-relay-client_call_requested).
 
 ## Recommendation

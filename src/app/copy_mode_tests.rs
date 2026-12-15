@@ -1644,6 +1644,20 @@ fn cursor_rendering_wide_cells_hollow_focus_narrow_bar_hidden_toolbar_and_title_
         "copy cursor sprite must align with cursor at py, not y=0: sprite={sprite_layer:?} cursor={sprite_cursor:?}"
     );
 
+    // Copy mode's cursor is steady whatever Blink speed says, and arms no blink timer.
+    rt.poll = Some(crate::app::poll);
+    rt.update(|s, _| {
+        s.settings.terminal.cursor_blink = rex_rune::settings::terminal::CursorBlink::Fast
+    });
+    for _ in 0..6 {
+        rt.frame(0.25);
+        assert_eq!(rect_of(&rt, "gblock:a/copy-cursor"), Some(sprite_cursor));
+        assert!(!rt.state.cursor_blink.running());
+    }
+    rt.update(|s, _| s.settings.terminal.cursor_blink = Default::default());
+    rt.poll = None;
+    rt.frame(1. / 60.);
+
     // Window blur keeps copy cursor element rendered (hollow outline).
     rt.update(|s, _| s.window_focus(false));
     rt.frame(1. / 60.);

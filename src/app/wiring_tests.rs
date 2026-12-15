@@ -44,7 +44,8 @@ fn chord(index: usize) -> String {
 fn all_bound() -> Workspace {
     let (mut ws, _host) = tabbed_workspace("split");
     ws.settings.experimental.multi_server_workspaces = true;
-    ws.hosts[0].model.protocol.api_revision = Some(20);
+    ws.hosts[0].model.protocol.api_revision = Some(22);
+    ws.hosts[0].model.sessions = vec![session("before"), session("s"), session("after")];
     let (sender, _sent) = flume::unbounded();
     super::pane_verb_tests::framed_terminal(&mut ws, "block:b", &sender, b"$ ");
     let bindings: Vec<Value> = actions::SPECS

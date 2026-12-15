@@ -15,11 +15,6 @@ fn round_trip<T: DeserializeOwned + Serialize>(value: Value) {
 }
 
 #[test]
-fn generated_for_revision_37() {
-    assert_eq!(rexrs::api::API_REVISION, 37);
-}
-
-#[test]
 fn api_32_outbound_tailscale_is_optional_in_requests_and_status() {
     let enable = serde_json::to_value(TailscaleEnable::new(false)).unwrap();
     assert!(enable.get("outbound").is_none());

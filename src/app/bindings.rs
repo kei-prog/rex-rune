@@ -357,12 +357,14 @@ pub struct Context {
     pub generation: u64,
     pub server_revision: u64,
     pub connected: bool,
+    pub layer: super::home::Layer,
 }
 
 /// What a key mode belongs to: the host, session, keymap generation, server revision and
-/// connection it was entered under. A panel, a pane or the focused control may change without
-/// ending one. One record serves entry, the next key and the state changes in between, so a
-/// mode ends at the change rather than at the key after it.
+/// connection it was entered under, and the layering of this computer's config over that
+/// host's keymap. A panel, a pane or the focused control may change without ending one. One
+/// record serves entry, the next key and the state changes in between, so a mode ends at the
+/// change rather than at the key after it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owner {
     pub host: super::workspace::HostId,
@@ -370,6 +372,7 @@ pub struct Owner {
     pub generation: u64,
     pub server_revision: u64,
     pub connected: bool,
+    pub layer: super::home::Layer,
 }
 
 impl Context {
@@ -381,6 +384,7 @@ impl Context {
             generation: self.generation,
             server_revision: self.server_revision,
             connected: self.connected,
+            layer: self.layer,
         }
     }
 }

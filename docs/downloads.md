@@ -37,7 +37,9 @@ too old to send files; update Rex there." and nothing is sent.
   devbox to ~/Downloads"); nothing is shown in a file manager or run. A finished
   row in the Downloads popover offers one action, **Show in folder** (the file
   manager's `ShowItems`, else `xdg-open` on the folder). Rex Rune does not open
-  downloaded files itself; open them from your file manager.
+  downloaded files itself; open them from your file manager. An Open action is
+  [agreed in principle only](parity-rules.md#agreed-in-principle-only): it waits
+  for its own security review, and until then this stays the rule.
 - **Progress.** While bytes arrive, a chip in the toolbar shows `↓ build.log 42%`
   (or `↓ 3 files`); click it, or choose **Downloads** in Commands, for a row per
   transfer of this launch with its state and **Cancel**. Cancelling closes the

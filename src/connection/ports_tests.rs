@@ -545,7 +545,7 @@ async fn ports_changed_never_marks_urgent_views_or_activity() {
         &mut workers,
         &mut state,
         &mut sweep,
-        None,
+        &keymap::Declared::default(),
         &mut server_reads,
         &mut hosts_reads,
     )

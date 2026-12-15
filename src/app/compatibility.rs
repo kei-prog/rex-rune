@@ -50,8 +50,8 @@ pub fn alias(name: &str) -> Option<(&'static str, Value)> {
 
 pub fn title(name: &str) -> &'static str {
     match name {
-        "client.config.reload" => "Reload config",
-        "client.config.copy_path" => "Copy config file path",
+        "client.config.reload" => "Reload the host's Rex config",
+        "client.config.copy_path" => "Copy the host's config file path",
         "client.prompt.previous" | "pane.prompt_previous" => "Previous prompt",
         "client.prompt.next" | "pane.prompt_next" => "Next prompt",
         "pane.resize" => "Resize pane",
@@ -177,24 +177,14 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
         return;
     }
     match name {
+        // The session's host, whichever config a key bound to these came from; this
+        // computer's server has its own rows in Commands.
         "client.config.reload" => {
             s.reload_shortcuts();
             s.bindings.clear_modes();
-            s.send(
-                s.active,
-                HostCommand::Request {
-                    method: "server.config_reload".into(),
-                    payload: json!({}),
-                },
-            );
+            s.reload_rex_config(s.active);
         }
-        "client.config.copy_path" => {
-            if let Some(snapshot) = s.keymap_snapshot() {
-                tx.copy(snapshot.reply.config.path.clone());
-            } else {
-                s.notify("The server config path is not available until its keymap arrives.");
-            }
-        }
+        "client.config.copy_path" => s.copy_rex_config_path(s.active, tx),
         "pane.rename" => {
             if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
                 s.perform(Intent::Pane(target, PaneAction::Rename), tx);
@@ -261,13 +251,13 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
         }
         "client.mode.enter" => {
             let name = args["name"].as_str().unwrap();
-            let known = s
-                .effective_keymap()
+            let effective = s.keymap_for(s.active);
+            let known = effective
+                .resolved
                 .bindings
                 .iter()
                 .any(|b| b.binding.mode.as_deref() == Some(name))
-                || s.keymap_snapshot()
-                    .is_some_and(|k| k.reply.modes.iter().any(|m| m.name == name));
+                || effective.modes().iter().any(|m| m.name == name);
             if known {
                 s.enter_key_mode(name, args["once"].as_bool().unwrap_or(false));
                 // The mode chip names it for as long as it lasts, so no notice repeats it.

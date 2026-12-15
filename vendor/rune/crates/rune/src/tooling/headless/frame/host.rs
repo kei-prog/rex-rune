@@ -109,7 +109,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 self.state.reblend_offscreen(self.app.rt_mut());
                 true
             }
-            #[cfg(any(test, target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
+            #[cfg(any(test, target_os = "macos", target_os = "windows"))]
             ReacquireReason::NativeMaterials => true,
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
@@ -446,6 +446,9 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                         let _submit = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Submit);
                         g.renderer.submit(&g.gpu.queue, prepared.encoder)
                     };
+                    if let Some((_, ui)) = g.overlay.as_ref() {
+                        ui.note_first_frame_submitted();
+                    }
                     g.in_flight.push(submission);
                 }
                 self.encoded_stamp = s.reports.stamp();
@@ -467,6 +470,10 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         let rt = self.app.rt_mut();
         for id in rt.take_after_presented() {
             rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ov) = self.app.overlay_mut() {
+            ov.deliver_committed_headless();
         }
         crate::time::now()
     }

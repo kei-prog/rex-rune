@@ -93,6 +93,7 @@ fn source_is_metadata_and_launch_secrets_are_not_retained() {
         record["command"] = json!(["command-secret"]);
         record["reported_command"] = json!({"malformed": "command-secret"});
         record["env"] = json!(["SYNTHETIC=environment-secret"]);
+        record["program_path"] = json!("/private/path-sentinel/demo");
         let parsed = parse(vec![record]);
         let mut expected = expected.clone();
         expected.records[0].source = expected_source;
@@ -101,6 +102,7 @@ fn source_is_metadata_and_launch_secrets_are_not_retained() {
         for sentinel in [
             "command-secret",
             "environment-secret",
+            "path-sentinel",
             "future-source-sentinel",
         ] {
             assert!(!debug.contains(sentinel));
@@ -239,6 +241,14 @@ fn reason_wording_is_pinned() {
         (
             "program_differs",
             "The running program is not the one this command starts.",
+        ),
+        (
+            "program_not_found",
+            "Rex could not find the program on its original PATH.",
+        ),
+        (
+            "program_in_dir",
+            "Only the working directory has a match, and it is not the running program.",
         ),
         (
             "flag_not_listed",

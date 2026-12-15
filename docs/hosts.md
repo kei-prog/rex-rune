@@ -21,9 +21,11 @@ absolute path, `https://`, `http://`, `wss://` or `ws://` URLs, or
 switcher's footer) lists the machines on this device's tailnet, from `tailscale
 status --json`, searchable by name. Only machines Tailscale shows to this device
 appear; this machine itself and iPhones and iPads (which run neither Rex nor
-`sshd`) are left out. A tailnet without MagicDNS lists machines by their Tailscale
-IP. Each online machine is checked for a Rex server reachable over the tailnet, at
-the same addresses the official clients try for a bare host name:
+`sshd`) are left out. So are Mullvad's exit nodes (machines tagged exactly
+`tag:mullvad-exit-node`), which are never checked either; your own exit nodes are
+listed like any other machine. A tailnet without MagicDNS lists machines by their
+Tailscale IP. Each online machine is checked for a Rex server reachable over the
+tailnet, at the same addresses the official clients try for a bare host name:
 `https://<machine>` on port 443 (built-in Tailscale or `tailscale serve`), then
 `https://` and `http://` on port 7297. The check negotiates a control connection
 and reads `server.status`; it never attaches to a session or changes the server.

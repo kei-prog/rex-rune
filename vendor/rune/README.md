@@ -1,11 +1,11 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`8de8c1c31b394a2c3b8b6ffd0a31381d52175556` (MIT, see `LICENSE`). Its `Cargo.toml`
-expands inherited package fields and dependencies, pins internal dependencies
-to that revision, and drops the standalone crate's workspace lint reference.
-The other Rune crates and four of upstream's five registry patches (`winit`,
-`parley_engine`, `wgpu-hal` and `naga`) come from the same git revision.
+`ac6d27555f25efcffcc41497b37015dd3c9a1e0d` (MIT, see `LICENSE`). Its `Cargo.toml`
+expands inherited package fields and dependencies and drops the standalone
+crate's workspace lint reference. The other Rune crates and four of upstream's
+five registry patches (`winit`, `parley_engine`, `wgpu-hal` and `naga`) use
+that revision except for [the macOS adapter](#macos-accesskit-adapter).
 `sctk-adwaita` is left out (see `wayland-csd-frame` below). Since
 [#4613](https://github.com/anomalyco/rune/pull/4613), Rune's renamed
 `rune-accesskit-*` adapters are internal dependencies rather than registry
@@ -23,9 +23,15 @@ images and bitmap strikes in fonts. Hunspell, Rune's embedded fonts,
 At `8de8c1c3`, the only new default is `svg-raster`
 ([#6822](https://github.com/anomalyco/rune/pull/6822)). Rex enables it
 alongside `svg` to follow Rune's icon rendering, including embedded bitmaps.
-Previously `svg` alone drew only vectors. The set of registry patches and
-the six shader inputs to `rune-paint` are unchanged. The patched `winit`
+Previously `svg` alone drew only vectors. The patched `winit`
 now handles X11 focus requests across mapping ([#6970](https://github.com/anomalyco/rune/pull/6970)).
+At `ac6d2755`, `rune` has the same defaults and registry patches. The new
+`svg-text` feature is opt-in. [#7078](https://github.com/anomalyco/rune/pull/7078)
+makes `studio` a default of `rune-kit` rather than unconditional. Rex takes
+the kit's defaults, so it still gets `studio` and `syntax`. The debug-only
+shortcut to the `--keys` and `--pointer` overlays is gone; Rex does not
+enable `keys-overlay`. The macOS AccessKit adapter now uses `objc2` 0.6
+([#7108](https://github.com/anomalyco/rune/pull/7108)).
 
 Since [#6053](https://github.com/anomalyco/rune/pull/6053), `rune-media` is
 optional. Rex drops `ogg-audio`, which previously pulled in `macos-media`
@@ -76,10 +82,11 @@ Turning `wayland-csd-frame` on means adding that patch back.
 The crate always depends on `procwatch`, `rune-paint` and `rune-preview`,
 none of which needs a system library. Since
 [#5377](https://github.com/anomalyco/rune/pull/5377) render code and the
-canonical shaders live in `rune-render`. `rune-paint`'s build script reads
-six WGSL files from `../rune-render/src/shaders/` in the git checkout.
-`nix/package.nix` copies them from the corresponding vendored package into
-`rune-paint`'s `shaders/`, the layout upstream uses for publication.
+canonical shaders live in `rune-render`. Since
+[#6989](https://github.com/anomalyco/rune/pull/6989), `rune-paint` reads
+all six WGSL files from its own `shaders/` and checks them against
+`rune-render` when both crates are in the workspace. This replaces the
+shader copy in `nix/package.nix`.
 Since `9917f7d5` the crate also depends on two crates split out of it:
 `rune-transfer` ([#4969](https://github.com/anomalyco/rune/pull/4969)), which
 now holds the clipboard and drag-out transport and with it `arboard` and
@@ -142,32 +149,24 @@ button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`.
 
-At `8de8c1c3`, 207 selected tests passed on patched Rune on x86_64 Linux with
+At `ac6d2755`, 208 selected tests passed on patched Rune on x86_64 Linux with
 `--profile test-quick`, `RUST_MIN_STACK=16777216` and one test thread. The run includes the
 400-byte `Tx` size guard, the mixed-script baseline test, dead Wayland display
 teardown, headless CPU captures, embedded frames and explicit frame latency.
 To reproduce it, add `mark_display_dead headless_cpu throttle_pacing_tests
 windows_pacing_tests event_loop_tests frame_latency embed_frame` to the filters above.
-Keep the larger stack for
-the headless titlebar tests. Run in Rune's workspace because the standalone
+Five more tests passed with `ime_splice_tests quiet_tick_declines
+desktop_quiet_redraw`. Keep the larger stack for the headless titlebar
+tests. Run in Rune's workspace because the standalone
 manifest has no registry patches for dependencies such as `parley_engine`.
-
-Pristine Rune passed 203 of 204. Only the desktop layout test failed:
-it saw no buttons instead of the expected three. Rex's GSettings guard
-skips the fallback read without a bus. The patched run also includes
-three extra `window::present` tests. With `runtime::input::help::` added,
-pristine passed 254 of 257 and patched passed 258 of 260. The HiDPI
-keycap and scaled tooltip fade assertions failed on both. For `a11y::`
-alone, both had 396 passes, six failures and one ignored test. All
-patched failures reproduced at the same locations on pristine Rune.
 
 Rex's [#271](https://github.com/shuv1337/rex-rune/issues/271) concerns
 rows that scroll into view but remain unreadable through AT-SPI. A viewport
 transform can change which rows are visible without changing every row's
 bounds in content space. AccessKit's AT-SPI adapter only re-filters changed
 nodes, so newly visible rows could appear in a child list without ever
-being registered on D-Bus. Rune's adapter at `8de8c1c3` is unchanged from
-`1830f3f9`. All five regressions still fail against upstream with only the
+being registered on D-Bus. Rune's adapter at `ac6d2755` is unchanged from
+`8de8c1c3`. All five regressions still fail against upstream with only the
 test hunks and the
 `collect::<Vec<_>>()` annotation needed by the upstream spelling test.
 Rex carries the same fix.
@@ -175,12 +174,31 @@ Rex carries the same fix.
 The patched Rune crate also checks for `wasm32-unknown-unknown` with and
 without default features.
 
+## macOS AccessKit adapter
+
+Only `rune-accesskit-macos` uses `867d9934425e0c53a9f759f33eee46edb1fe2398`
+([#7138](https://github.com/anomalyco/rune/pull/7138)). It is the only
+change to that crate in the [six commits after the main pin](https://github.com/anomalyco/rune/compare/ac6d2755...867d9934).
+The other five changes to WebGPU, accessibility tree walks, devtools,
+Metal and flex layout are outside the adapter and stay out of Rex.
+
+At `ac6d2755`, Rune's own lockfile and Rex's both resolve `objc2` 0.6.5
+and `objc2-foundation` and `objc2-app-kit` 0.3.2. In `perform_custom_action`,
+an early `return false` leaves the method generated by `define_class!`
+before it converts Rust `bool` to Objective-C `Bool`. The fix makes the
+off-main-thread branch evaluate to `false` so the macro converts it.
+`cargo check --locked --target aarch64-apple-darwin -p rune-accesskit-macos`
+reproduced E0308 in pristine Rune and passed in Rex with the separate pin.
+
+When the main pin includes #7138, use it for this dependency too, remove
+the adapter's separate hash in `nix/package.nix` and repeat that check.
+
 ## Local patches
 
 - **Newly scrolled-in rows on AT-SPI (#271), outside this crate:** this
   crate is unchanged for it; the fix is in
   [`vendor/rune-accesskit-atspi-common`](../rune-accesskit-atspi-common/REX-RUNE.md),
-  Rune's internal adapter at `8de8c1c3` plus a re-filter of a clipping node's
+  Rune's internal adapter at `ac6d2755` plus a re-filter of a clipping node's
   children when its bounds or transform change. The root `Cargo.toml` patches
   the adapter in Rune's git source, so a Rune bump
   re-makes that copy from the new revision (or drops it once Rune's own copy
@@ -238,7 +256,7 @@ without default features.
   Embedded surfaces, overlays and Wayland popups ignore `RUNE_PRESENT_MODE`.
   Drop this patch once Rex adopts Rune's handling of the variable
   ([rex-rune #373](https://github.com/shuv1337/rex-rune/issues/373)).
-  At `8de8c1c3`, [#6915](https://github.com/anomalyco/rune/pull/6915)
+  At `ac6d2755`, [#6915](https://github.com/anomalyco/rune/pull/6915) still
   reads the same variable for all these surfaces, rejects `auto`, accepts
   extra aliases and silently falls back to AutoNoVsync for unsupported
   Immediate or AutoVsync for other unsupported modes. Rex warns once and
@@ -353,6 +371,10 @@ without default features.
   that file and `src/runtime/input/titlebar.rs`; `Host::from_app` in
   `src/window/host/init.rs` still enables the shorter threshold for native
   windows.
+  At `ac6d2755`, [#7047](https://github.com/anomalyco/rune/pull/7047)
+  adds a drag-only region. Both kinds of region use the native threshold.
+  A drag-only press returns to rest without arming a double-click, checked
+  in `src/runtime/input/titlebar_press_tests.rs`.
   Bare-region window menus no longer need a patch: X11 opens on release when
   the WM supports the menu, Wayland on press while the compositor serial is valid.
 

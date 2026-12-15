@@ -616,7 +616,16 @@ impl RuntimeCore {
         } else {
             tx
         };
-        self.kbd.focus_before_commit = self.kbd.focus.owned();
+        match (self.kbd.focus.path(), self.kbd.focus_before_commit.as_mut()) {
+            (Some(path), Some(buf)) => {
+                if buf.as_str() != path {
+                    buf.clear();
+                    buf.push_str(path);
+                }
+            }
+            (Some(path), None) => self.kbd.focus_before_commit = Some(path.to_owned()),
+            (None, _) => self.kbd.focus_before_commit = None,
+        }
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_reads_and_focus(app, measured, tx);
         if measured.caret_read && self.caret_moved(Some(&measured.nodes)) {
@@ -658,8 +667,8 @@ impl RuntimeCore {
                 if let Some(n) = nodes.get_mut(me as usize) { n.taffy = slot; }
             });
         }
-        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         self.track_focused_rows();
+        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
         if !pruned { self.prune_text_selection(); }

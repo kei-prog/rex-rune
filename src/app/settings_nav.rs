@@ -368,12 +368,14 @@ fn slot() -> El {
 
 /// `page`'s rows, by building it.
 fn read(s: &Workspace, page: Page) -> Vec<Indexed> {
-    // Shortcuts owns its own filter; this search links to the page, never bypasses it.
-    if page == Page::Section(SettingsSection::Shortcuts) {
-        return Vec::new();
-    }
     PASS.set(Pass::Read(Vec::new(), 0));
-    drop(super::settings_view::body(s, page));
+    // Shortcuts owns its own filter; this search links to the page, never bypasses it. Its
+    // one switch is not a shortcut, so it alone is found here.
+    if page == Page::Section(SettingsSection::Shortcuts) {
+        drop(super::shortcuts_page::config_section(s));
+    } else {
+        drop(super::settings_view::body(s, page));
+    }
     let Pass::Read(rows, _) = PASS.replace(Pass::Draw(None)) else {
         return Vec::new();
     };
@@ -665,6 +667,10 @@ impl Workspace {
         };
         self.settings_nav.selected = index;
         self.navigate(hit.page);
+        if hit.row && hit.page == Page::Section(SettingsSection::Shortcuts) {
+            // The page's one searchable row is drawn only while its own filter is empty.
+            self.shortcut_filter = TextEdit::new("");
+        }
         let label = if hit.page == Page::Section(SettingsSection::Interface)
             && match_system_control(&hit.label, self.settings.match_system_appearance)
         {

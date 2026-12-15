@@ -1,0 +1,102 @@
+{
+ "actions": [
+  {
+   "kind": "lua",
+   "name": "where"
+  },
+  {
+   "kind": "lua",
+   "name": "ronly"
+  }
+ ],
+ "bindings": [
+  {
+   "action": "client.tab.new",
+   "keys": [
+    "ctrl+b",
+    "c"
+   ],
+   "source": "settings"
+  },
+  {
+   "action": "ronly",
+   "keys": [
+    "x"
+   ],
+   "mode": "resize",
+   "source": "init.lua:9"
+  },
+  {
+   "action": "pane.resize",
+   "args": {
+    "direction": "right"
+   },
+   "keys": [
+    "right"
+   ],
+   "mode": "resize",
+   "source": "init.lua:8"
+  },
+  {
+   "action": "ronly",
+   "keys": [
+    "ctrl+u"
+   ],
+   "source": "init.lua:7"
+  },
+  {
+   "action": "client.key.forward",
+   "keys": [
+    "ctrl+y"
+   ],
+   "source": "init.lua:6"
+  },
+  {
+   "action": "pane.zoom",
+   "keys": [
+    "ctrl+g"
+   ],
+   "source": "init.lua:5"
+  },
+  {
+   "action": "where",
+   "keys": [
+    "ctrl+j"
+   ],
+   "source": "init.lua:4"
+  },
+  {
+   "action": "client.settings",
+   "keys": [
+    "ctrl+g"
+   ],
+   "source": "linux"
+  },
+  {
+   "action": "client.tab.next_global",
+   "keys": [
+    "ctrl+tab"
+   ],
+   "source": "linux"
+  }
+ ],
+ "config": {
+  "exists": true,
+  "generation": 1,
+  "hash": "hash-r",
+  "instance_id": "instance:R",
+  "path": "/private/init.lua"
+ },
+ "diagnostics": [],
+ "modes": [
+  {
+   "blocked": [
+    [
+     "q"
+    ]
+   ],
+   "exclusive": false,
+   "name": "resize"
+  }
+ ]
+}

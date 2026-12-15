@@ -513,6 +513,205 @@ fn assert_tab_in_view(rt: &Runtime<Workspace>, tab: &str, note: &str) {
     );
 }
 
+/// Whether the window element clips its content to the rounded shape.
+fn rounded(rt: &Runtime<Workspace>) -> bool {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("window"))
+        .unwrap()
+        .clips
+}
+
+#[test]
+fn rounded_window_corners_follow_the_frame_and_keep_resize_targets() {
+    if !crate::app::platform::chrome::ROUND_WINDOW {
+        return;
+    }
+    let (w, h) = (640., 480.);
+    let mut rt = window("appmenu:minimize,maximize,close", (w, h));
+    // What the pointer reaches: the corner and edge resize bands, the corner's window
+    // button, the toolbar's drag space and the panes.
+    let drag = rect(&rt, "title-drag");
+    let probes = [
+        (1., 1.),
+        (w - 2., 1.),
+        (w - 4., 4.),
+        (1., h - 2.),
+        (w - 2., h - 2.),
+        (4., h - 4.),
+        (w / 2., 2.),
+        (w / 2., h - 2.),
+        (2., h / 2.),
+        (w - 2., h / 2.),
+        (drag[0] + drag[2] / 2., drag[1] + drag[3] / 2.),
+        (w / 2., h / 2.),
+    ];
+    let reached = |rt: &Runtime<Workspace>| {
+        probes.map(|(x, y)| rt.element_at_with(x, y, rune::Pick::new().interactive(true)))
+    };
+    let placed = |rt: &Runtime<Workspace>| {
+        let mut keys = vec!["title-drag", "toolbar", "body"];
+        keys.extend(WINDOW);
+        let mut rects: Vec<_> = keys.into_iter().map(|key| rect(rt, key)).collect();
+        rects.extend(bands(rt).iter().map(|b| rect(rt, &format!("resize:{b}"))));
+        rects
+    };
+    let (targets, reach, places) = (bands(&rt), reached(&rt), placed(&rt));
+    assert_eq!(
+        reach[..5]
+            .iter()
+            .flatten()
+            .filter_map(|p| p.key())
+            .collect::<Vec<_>>(),
+        [
+            "resize:NorthWest",
+            "close-app",
+            "close-app",
+            "resize:SouthWest",
+            "resize:SouthEast"
+        ],
+        "corners resize, except the one that is its button's"
+    );
+    assert!(!rounded(&rt));
+
+    rt.update(|s, _| s.settings.interface.rounded_window_corners = true);
+    settle(&mut rt);
+    assert!(rounded(&rt));
+    assert_eq!(bands(&rt), targets);
+    assert_eq!(drawn(&rt), WINDOW);
+    assert_eq!(placed(&rt), places, "nothing moves or changes size");
+    assert_eq!(reached(&rt), reach, "every target is where it was");
+    // The corner's button still takes a press inside the curve.
+    rt.pointer_down(w - 4., 4.);
+    rt.pointer_up(w - 4., 4.);
+    settle(&mut rt);
+    assert_eq!(rt.state.window_presses, [Button::Close]);
+    assert!(rt.shell_request.take().is_some(), "Close closes the window");
+
+    // Maximized, full screen and tiled windows are square.
+    rt.set_maximized(true);
+    settle(&mut rt);
+    assert!(!rounded(&rt));
+    rt.set_maximized(false);
+    rt.set_full_screen(true);
+    settle(&mut rt);
+    assert!(!rounded(&rt));
+    rt.set_full_screen(false);
+    for edges in [
+        rune::TiledEdges::new(false, false, false, true),
+        rune::TiledEdges::new(true, false, false, false),
+        rune::TiledEdges::ALL,
+    ] {
+        rt.set_window_manager_state(WindowManagerState::default().with_tiled_edges(Some(edges)));
+        settle(&mut rt);
+        assert!(!rounded(&rt), "{edges:?}");
+    }
+    rt.set_window_manager_state(
+        WindowManagerState::default().with_tiled_edges(Some(rune::TiledEdges::NONE)),
+    );
+    settle(&mut rt);
+    assert!(rounded(&rt), "a desktop that reports no tiled edge");
+    rt.set_window_manager_state(WindowManagerState::default());
+    settle(&mut rt);
+    assert!(rounded(&rt));
+
+    // A desktop that cannot show what is behind the corners (X11 without a compositing
+    // manager) keeps the window square and whole: the ground is painted edge to edge.
+    let ground = |rt: &Runtime<Workspace>| {
+        let root = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("root"))
+            .unwrap();
+        root.fill.a
+    };
+    assert_eq!(ground(&rt), 0., "a rounded window paints its ground once");
+    rt.update(|s, _| s.window_composited = false);
+    settle(&mut rt);
+    assert!(!rounded(&rt));
+    assert_eq!(ground(&rt), 1.);
+    assert_eq!(placed(&rt), places);
+    // The system's own frame leaves the window's shape to the system.
+    rt.update(|s, _| {
+        s.window_composited = true;
+        s.own_frame = false;
+    });
+    settle(&mut rt);
+    assert!(!rounded(&rt));
+}
+
+#[test]
+#[ignore = "run individually with REX_TEST_SNAP_DIR"]
+fn rounded_window_corners_draw() {
+    if !crate::app::platform::chrome::ROUND_WINDOW {
+        return;
+    }
+    let mut camera = Camera::new().expect("REX_TEST_SNAP_DIR");
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let (mut ws, _host) = tabbed_workspace("split");
+    ws.window_buttons = ButtonLayout::parse("appmenu:minimize,maximize,close");
+    let (sender, _sent) = flume::unbounded();
+    framed_terminal(
+        &mut ws,
+        "block:b",
+        &sender,
+        b"$ cargo test\r\n3 passed, 0 failed\r\n\r\n$ ",
+    );
+    framed_terminal(
+        &mut ws,
+        "block:c",
+        &sender,
+        b"$ cargo run\r\n\r\nListening on localhost:8080",
+    );
+    let mut rt = Runtime::with_text(
+        ws,
+        view,
+        (960., 640.),
+        Env::new(true, 1.),
+        rune::text::TextSystem::new(fonts.files, fonts.families),
+    );
+    settle(&mut rt);
+    let square = camera.snap(&mut rt, "square");
+    // Headless Rune has no native surface to reconfigure.
+    rt.set_transparent(true);
+    rt.update(|s, _| s.settings.interface.rounded_window_corners = true);
+    settle(&mut rt);
+    let rounded = camera.snap(&mut rt, "rounded");
+    for (i, pixel) in rounded.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (i % 960, i / 960);
+        assert_eq!(square[4 * i + 3], 255);
+        if (x == 0 || x == 959) && (y == 0 || y == 639) {
+            assert_eq!(pixel[3], 0);
+        } else if (19..941).contains(&x) || (19..621).contains(&y) {
+            // The continuous curve eases into each edge over about 1.53 radii.
+            assert_eq!(pixel[3], 255, "{x}, {y}");
+        }
+    }
+    // At 1x, sample both ends of each horizontal edge. Allow rounding
+    // differences across GPUs, but catch a circular clip or a second fill.
+    for y in [0_usize, 639] {
+        for right in [false, true] {
+            let alpha = |offset: usize| {
+                let x = if right { 959 - offset } else { offset };
+                rounded[4 * (y * 960 + x) + 3]
+            };
+            // The 12 pt curve's edge row: clear for 7 pixels, then easing in.
+            assert_eq!(alpha(6), 0);
+            assert!((55..=125).contains(&alpha(8)));
+            assert!(alpha(8) < alpha(9) && alpha(9) < alpha(10));
+            assert!((215..=250).contains(&alpha(12)));
+        }
+    }
+    rt.update(|s, tx| {
+        s.perform(Intent::Settings, tx);
+        s.open_section(crate::app::panel::SettingsSection::Interface);
+    });
+    settle(&mut rt);
+    let settings = camera.snap(&mut rt, "rounded-settings");
+    assert_eq!(settings[3], 0);
+}
+
 #[test]
 fn a_layout_change_reveals_the_active_tab_in_its_narrower_strip() {
     for layout in [

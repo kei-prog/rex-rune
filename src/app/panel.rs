@@ -200,6 +200,10 @@ impl Intent {
                 PaneAction::Rename => ("pane.rename", Value::Null),
             },
             Self::Layer(_, action) => (action.name(), Value::Null),
+            // The host on screen's Reload and Copy run its actions; this computer's have none.
+            Self::Command(super::commands::Run::Config(row)) if !row.home => {
+                (row.verb.action(), Value::Null)
+            }
             _ => return None,
         })
     }

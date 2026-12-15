@@ -1148,6 +1148,8 @@ Rows that cannot be closed by client work alone, grouped by why. The raw matrice
 
 Product rules are decisions, not laws of nature. Each item below unlocks the rows named; the recommendation is the report's.
 
+**Update, 2026-12-14.** D6, D8 and both rows numbered D10 are superseded by the [parity ledger](../parity-rules.md), which records the owner's later decision to put parity with the official clients first. The rows stay below as they were written, each with a note. The rest of this report is unchanged.
+
 | # | Decision | Unlocks | Recommendation |
 |---|---|---|---|
 | D1 | List selection treatment: solid accent pill (beta) or tinted fill plus outline | M1.2 and every list | Tinted fill plus outline; no decision needed to start M1.2 with that default |
@@ -1155,12 +1157,12 @@ Product rules are decisions, not laws of nature. Each item below unlocks the row
 | D3 | Reverse "no light chrome" for Auto, Light and Tint with theme | M6.1, d2 I01, I02, I04, d4 F12 | Decide after M3.6; needs a light palette, contrast checks and the portal colour-scheme signal |
 | D4 | Shortcut recorder writes a GUI override layer (PRODUCT.md line 30 says Settings never writes the override file) | M4.4, d4 A06-A08, B17, E09 | Fourth layer in the app settings file; never touch `shortcuts.json`; Copy as JSON for hand edits |
 | D5 | Stop Server, Tailscale sign-out, Serve, Limit access, Preferred Hostname | d5 d5-03, 06, 07, 08, 10; d4 B19; d6 server.stop | Do not build by default; if wanted, a confirmed Manage server disclosure for a local `unix://` host only |
-| D6 | Terminal dimming during find, cursor blink, smooth scrolling, copy animation, contrast and palette forcing, ligatures | d1 F03, d3 T15, T21, T22, T27, T37, T41, d6 cursor shaders | Keep steady and unrecoloured; document the choice in README |
+| D6 | Terminal dimming during find, cursor blink, smooth scrolling, copy animation, contrast and palette forcing, ligatures | d1 F03, d3 T15, T21, T22, T27, T37, T41, d6 cursor shaders | Keep steady and unrecoloured; document the choice in README. **Superseded 2026-12-14:** these are now defaults that options may change, see the [parity ledger](../parity-rules.md) |
 | D7 | Multiple windows | d1 W03, d4 C20 | Not a written rule; XL Rune and state-model work; plan separately after M1-M3 |
-| D8 | `file:` links open locally | d3 T52 | Confirmation for remote-host terminals only, after a security review |
+| D8 | `file:` links open locally | d3 T52 | Confirmation for remote-host terminals only, after a security review. **Superseded 2026-12-14:** opening `file:` links is agreed in principle only and still waits for its own security review; until then they stay refused, see the [parity ledger](../parity-rules.md) |
 | D9 | Preview update channel | d5 d5-58, d6 d6.dev.channel | Ask before building: it widens the update trust surface |
-| D10 | Automatic Autobalance of splits (the client rewrites a shared server layout whenever panes change) | d2 P07, part of d1 PN14 | Do not build; keep explicit Balance Splits (M4.2) so a user action, not the client, changes the layout |
-| D10 | Toolbar position and visibility (Left, Right, Hover, Hidden) vs the single working row | M2.7, M4.3, d4 D35, F13 | Hover and Hidden yes with a keyboard reveal; Left/Right later and only as a rail shared with the sidebar |
+| D10 | Automatic Autobalance of splits (the client rewrites a shared server layout whenever panes change) | d2 P07, part of d1 PN14 | Do not build; keep explicit Balance Splits (M4.2) so a user action, not the client, changes the layout. **Superseded 2026-12-14:** Autobalance may be offered as an off-by-default setting, see the [parity ledger](../parity-rules.md) |
+| D10 | Toolbar position and visibility (Left, Right, Hover, Hidden) vs the single working row | M2.7, M4.3, d4 D35, F13 | Hover and Hidden yes with a keyboard reveal; Left/Right later and only as a rail shared with the sidebar. **Superseded 2026-12-14:** other toolbar positions may be offered as options, see the [parity ledger](../parity-rules.md) |
 | D11 | Diagnostics gated behind Developer Mode | M5.2 | Reachable from Commands always; Developer Mode hides only the experimental switches |
 | D12 | Keep the name "RexSync" for the Hosts pane | M5.3 | Only if the server docs use it |
 | D13 | Take control strip: implement or remove from DESIGN.md | d1 N04 | Either; README must stay honest |

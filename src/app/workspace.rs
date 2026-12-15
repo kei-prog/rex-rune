@@ -60,7 +60,8 @@ pub struct HostState {
 pub(super) struct Hold {
     /// The connection the close was checked on; the worker drops it on any other.
     pub epoch: Option<u64>,
-    /// How long Rex holds it for Undo close, when longer than the default.
+    /// How long Rex holds it for Undo close when the close asks for more than the Undo
+    /// Close time limit: a close that skipped its question for an idle shell.
     pub undo_for_secs: Option<u32>,
 }
 
@@ -131,8 +132,11 @@ pub struct Workspace {
     /// Keys whose press went to a terminal, with what that press sent.
     pub forwarded: HashMap<super::bindings::Identity, super::input::Forwarded>,
     pub bindings: super::bindings::State,
+    /// The client's own keymap without any server: the fallback while a host has none.
     pub local_keymap: rex_rune::keymap::Resolved,
     pub keymap_generation: u64,
+    /// This computer's Rex config layered over other hosts' sessions; see `home.rs`.
+    pub home: super::home::Home,
     /// Shortcut hints derived from one effective keymap, rebuilt when its identity changes.
     shortcut_cache: std::cell::RefCell<Option<super::keycaps::Cache>>,
     pub navigation: super::navigation::History,
@@ -163,6 +167,17 @@ pub struct Workspace {
     /// What the window system said of the window when the view last ran: whether it is
     /// maximized, and whether it can minimize and maximize.
     pub window_state: std::cell::Cell<super::window_controls::WindowState>,
+    /// Until when each host may still hold a close this client sent: the latest deadline of
+    /// any close sent with a hold. It keeps Undo close offered while the Undo Close time
+    /// limit is Off, and only time changes it.
+    pub(super) undo_until: HashMap<HostId, std::time::Instant>,
+    /// Whether the desktop shows what is behind a rounded window's corners
+    /// (`platform::chrome::composited`), as last asked. Only Rounded window corners reads it.
+    pub window_composited: bool,
+    /// The blink of the cursor that has the keyboard, steady unless Blink speed is set.
+    pub cursor_blink: super::cursor_blink::CursorBlink,
+    /// The Blink cycle field on the Terminal page, shown under Custom.
+    pub blink_cycle_input: rune_kit::NumberFieldState,
     /// The window buttons pressed, in order.
     #[cfg(test)]
     pub window_presses: Vec<super::platform::chrome::buttons::Button>,
@@ -206,16 +221,6 @@ pub struct Workspace {
     /// Last resize awaiting the one-second settle delay before saving preferences.
     pub resized: Option<std::time::Instant>,
     pub sidebar: rune_kit::PaneState,
-    /// The resolved terminal family, or None when the requested one isn't installed.
-    pub terminal_family: Option<&'static str>,
-    /// The platform's monospaced family the grid uses instead when that is None
-    /// (`fonts::Fonts::stand_in`); None as well leaves bundled IBM Plex Mono.
-    pub stand_in_family: Option<&'static str>,
-    /// The family this launch asked for, after `--font`.
-    pub launch_font: String,
-    /// The saved family when the client started, to tell a pending font change from the
-    /// active one.
-    pub launch_saved_font: String,
     pub fonts: super::font_picker::FontState,
     pub title: String,
     #[cfg(test)]
@@ -343,9 +348,8 @@ impl Workspace {
         env_endpoint: Option<&str>,
         mut connect: impl FnMut(&mut Self, usize, bool),
     ) -> Self {
-        let launch_font = options.fonts(&settings).0.to_owned();
-        let launch_saved_font = settings.font_family.clone();
-        let fonts = super::font_picker::FontState::new(&options, &settings);
+        let mut fonts = super::font_picker::FontState::new(&options, &settings);
+        fonts.terminal = terminal_family;
         let explicit_endpoint = options.endpoint.as_deref().or(env_endpoint);
         let explicit_launch =
             explicit_endpoint.is_some() || options.session.is_some() || options.creates_session();
@@ -449,6 +453,7 @@ impl Workspace {
             bindings: Default::default(),
             local_keymap,
             keymap_generation: 0,
+            home: Default::default(),
             shortcut_cache: Default::default(),
             navigation: Default::default(),
             pending_pin: None,
@@ -467,6 +472,10 @@ impl Workspace {
             own_frame: cfg!(test) || super::platform::chrome::OWN_FRAME,
             window_buttons: Default::default(),
             window_state: Default::default(),
+            undo_until: HashMap::new(),
+            window_composited: true,
+            cursor_blink: Default::default(),
+            blink_cycle_input: Default::default(),
             #[cfg(test)]
             window_presses: Vec::new(),
             unified_title: !cfg!(test) && super::platform::chrome::UNIFIED,
@@ -489,10 +498,6 @@ impl Workspace {
             viewport: [1440., 900.],
             resized: None,
             sidebar,
-            terminal_family,
-            stand_in_family: None,
-            launch_font,
-            launch_saved_font,
             fonts,
             title: "Rex".into(),
             #[cfg(test)]
@@ -832,6 +837,7 @@ impl Workspace {
         let activity_selection = self.activity_selection();
         let id = self.hosts[index].id;
         let old_session = self.hosts[index].model.selected.clone();
+        let config_reloads;
         let (
             mut model,
             notices,
@@ -866,6 +872,7 @@ impl Workspace {
             let shared_writes = std::mem::take(&mut shared.shared_writes);
             let view_fetches = std::mem::take(&mut shared.view_fetches);
             let session_close_checks = std::mem::take(&mut shared.session_close_checks);
+            config_reloads = std::mem::take(&mut shared.config_reloads);
             let mut cloned = shared.clone();
             cloned.prompt_events.clear();
             (
@@ -881,6 +888,9 @@ impl Workspace {
                 session_close_checks,
             )
         };
+        for outcome in config_reloads {
+            self.config_reload_ended(index, outcome);
+        }
         let (slot_changed, slot_focus) = self.sync_slot_model(index, &mut model);
         model.view_fetches = view_fetches;
         for (block, connection) in &model.terminals {
@@ -940,6 +950,18 @@ impl Workspace {
                 &mut std::sync::Arc::make_mut(snapshot).resolved,
             );
         }
+        for merged in model.merged.values_mut() {
+            if merged
+                .resolved
+                .bindings
+                .iter()
+                .any(|row| super::compatibility::unsupported(&row.binding.action).is_some())
+            {
+                super::actions::diagnose_compatibility(
+                    &mut std::sync::Arc::make_mut(merged).resolved,
+                );
+            }
+        }
         if self.settings.terminal.local_echo != rex_rune::settings::terminal::LocalEcho::Off {
             let old = &self.hosts[index].model;
             let boundary = !model.connected
@@ -975,6 +997,9 @@ impl Workspace {
             self.bindings.sequence.clear();
         }
         self.hosts[index].model = model;
+        // Any host's keymap can change the map in effect on screen: this computer's is
+        // layered over the others'.
+        self.sync_merged();
         if let Some(slot) = slot_focus {
             // A server focus result can land in a sibling slot. Preserve the walk
             // that requested it, while clearing ordinary slot-local input state.
@@ -1002,6 +1027,12 @@ impl Workspace {
         }
         self.process_prompt_events(index, prompt_events, tx);
         self.announce_keymap_problems(index);
+        if self.home_index() == Some(index) {
+            // A merge that just arrived is another host's keymap, and its problems.
+            for other in (0..self.hosts.len()).filter(|other| *other != index) {
+                self.announce_keymap_problems(other);
+            }
+        }
         let now = std::time::Instant::now();
         self.poll_remote_navigation(now);
         self.poll_remote_mutes(now);
@@ -1028,6 +1059,9 @@ impl Workspace {
                     "Returned client action skipped: only the person at this computer can step through focus history."
                 } else if queued.action.action == super::commands::CLOSE_SESSION {
                     "Returned client action skipped: only the person at this computer can close a session."
+                } else if matches!(queued.action.action.as_str(),
+                    super::actions::MOVE_TAB_PREVIOUS | super::actions::MOVE_TAB_NEXT) {
+                    "Returned client action skipped: only the person at this computer can move a tab between sessions."
                 } else if matches!(queued.action.action.as_str(),
                     super::slots::SPLIT_RIGHT | super::slots::SPLIT_DOWN | super::slots::CLOSE_SPLIT
                         | super::slots::SWAP_SLOTS | super::slots::EQUALIZE_SPLITS) {
@@ -1217,11 +1251,30 @@ impl Workspace {
         );
     }
 
+    /// Whether the window is drawn with rounded corners while it floats: the setting, where
+    /// Rex draws the frame on a desktop that can show the desktop behind the corners.
+    pub fn rounds_window(&self) -> bool {
+        super::platform::chrome::ROUND_WINDOW
+            && self.own_frame
+            && self.settings.interface.rounded_window_corners
+            && self.window_composited
+    }
+
+    /// Asks the desktop again whether rounded corners can show what is behind them. A
+    /// compositing manager can start or stop while Rex runs, so this is asked whenever the
+    /// window comes forward, and only while the setting is on.
+    pub fn check_compositing(&mut self) {
+        if super::platform::chrome::ROUND_WINDOW && self.settings.interface.rounded_window_corners {
+            self.window_composited = super::platform::chrome::composited();
+        }
+    }
+
     pub fn window_focus(&mut self, focused: bool) {
         self.window_focused = focused;
         self.bindings.sequence.clear();
         if focused {
             self.reload_shortcuts();
+            self.check_compositing();
         } else {
             self.bindings.consumed.clear();
             self.forwarded.clear();
@@ -1299,6 +1352,7 @@ impl Workspace {
             generation: self.keymap_generation,
             server_revision: model.keymap_revision,
             connected: model.connected,
+            layer: self.keymap_for(self.active).layer,
         }
     }
 
@@ -1321,16 +1375,13 @@ impl Workspace {
         self.bindings.adopt_modes(owner);
     }
 
+    /// The keymap in effect for the host on screen, this computer's config layered in
+    /// where it applies; see [`Workspace::keymap_for`].
     pub fn effective_keymap(&self) -> &rex_rune::keymap::Resolved {
-        self.hosts[self.active]
-            .model
-            .keymap
-            .as_ref()
-            .filter(|k| self.model().connected && k.generation == self.keymap_generation)
-            .map(|k| &k.resolved)
-            .unwrap_or(&self.local_keymap)
+        self.keymap_for(self.active).resolved
     }
 
+    /// The host on screen's own keymap reply: its actions and its config file.
     pub fn keymap_snapshot(&self) -> Option<&rex_rune::connection::keymap::Snapshot> {
         self.model()
             .keymap
@@ -1359,12 +1410,14 @@ impl Workspace {
             .keymap
             .clone()
             .filter(|snapshot| model.connected && snapshot.generation == self.keymap_generation);
+        let effective = self.keymap_for(self.active);
         let key = super::keycaps::Key {
             host: self.hosts[self.active].id,
             connected: model.connected,
             generation: self.keymap_generation,
             revision: model.keymap_revision,
-            resolved: self.effective_keymap().id(),
+            resolved: effective.resolved.id(),
+            layer: effective.layer,
             // Holding the snapshot below keeps this pointer unique for as long as the
             // cache lives, so a replaced snapshot can never land on the same address.
             snapshot: snapshot
@@ -1376,10 +1429,8 @@ impl Workspace {
             cached.as_ref().is_some_and(|cache| cache.key() == &key)
         };
         if !current {
-            let server = snapshot
-                .as_ref()
-                .map_or_else(Vec::new, |snapshot| snapshot.reply.actions.clone());
-            let cache = super::keycaps::Cache::new(key, self.effective_keymap(), &server, snapshot);
+            let cache =
+                super::keycaps::Cache::new(key, effective.resolved, effective.scope, snapshot);
             *self.shortcut_cache.borrow_mut() = Some(cache);
         }
         std::cell::Ref::map(self.shortcut_cache.borrow(), |cached| {
@@ -1388,16 +1439,26 @@ impl Workspace {
     }
 
     fn announce_keymap_problems(&mut self, index: usize) {
-        let host = &mut self.hosts[index];
-        let Some(snapshot) = &host.model.keymap else {
-            return;
-        };
-        if !host.model.connected || snapshot.generation != self.keymap_generation {
+        let model = &self.hosts[index].model;
+        if !model.connected
+            || model
+                .keymap
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.generation != self.keymap_generation)
+        {
             return;
         }
+        // The host's own reply is about a keymap that is about to be replaced.
+        if self.merge_pending(index) {
+            return;
+        }
+        // What the server said of the keymap in effect for this host's sessions, which is
+        // this computer's reply while its config is layered in.
+        let Some(reply) = self.keymap_for(index).reply else {
+            return;
+        };
         // Local parse diagnostics already produced one file notice, not one per host.
-        let mut problems: Vec<_> = snapshot
-            .reply
+        let mut problems: Vec<_> = reply
             .diagnostics
             .iter()
             .filter(|d| d.source.as_deref() == Some("settings"))
@@ -1409,7 +1470,7 @@ impl Workspace {
             return;
         }
         let count = problems.len();
-        if host.keymap_notices.insert(problems.join("\n")) {
+        if self.hosts[index].keymap_notices.insert(problems.join("\n")) {
             self.notify(format!(
                 "{count} shortcut problem(s) on {}; see Settings → Shortcuts.",
                 self.settings.hosts[index].label
@@ -1433,10 +1494,16 @@ impl Workspace {
 
     pub fn refresh_terminal(&mut self, key: &(HostId, String)) {
         let cell = self.metrics().cell;
+        let forced = self.settings.terminal.cursor_force;
         if let Some(term) = self.terminals.get_mut(key) {
+            let cursor = term.cursor_mark();
             term.refresh();
             term.cache_images(self.images.as_ref());
             term.resize_if_owner(cell);
+            // Activity at the cursor, or a cursor that no longer blinks, is drawn at once.
+            if term.cursor_mark() != cursor || !term.cursor_may_blink(forced, cell) {
+                self.cursor_touched(key);
+            }
         }
         self.reconcile_copy_mode_wake(key);
         self.reconcile_link_hints();
@@ -1933,6 +2000,7 @@ impl Workspace {
     /// whose paths Rex types itself into the pane the upload named.
     pub(super) fn typed_into_terminal(&mut self) {
         self.last_terminal_input = Some(std::time::Instant::now());
+        self.cursor_blink.typed();
     }
 
     pub fn terminal_command(&mut self, key: &(HostId, String), command: Command) {
@@ -1969,6 +2037,7 @@ impl Workspace {
     pub fn update_visibility(&mut self) {
         self.cancel_rearrange();
         self.revalidate_key_modes();
+        self.sync_merged();
         if self.session_inspector_out_of_context() {
             self.cancel_panel_quiet();
         }
@@ -2618,6 +2687,44 @@ impl Workspace {
         }
     }
 
+    /// Sends a person's close. Rex holds it for Undo close as long as the Undo Close time
+    /// limit says, or as long as `hold` asks when a close skipped its question (#223): that
+    /// close keeps its 10 minutes whatever the limit, because Undo close is its safety net.
+    /// With the limit Off nothing is held and the programs end at once.
+    pub(super) fn send_close(&mut self, host: usize, kind: HumanClose, payload: Value, hold: Hold) {
+        use rex_rune::connection::{
+            DEFAULT_UNDO_CLOSE_SECS, UNDO_CLOSE_MIN_API_REVISION, UNDO_CLOSE_SECS_MIN_API_REVISION,
+        };
+        let secs = hold
+            .undo_for_secs
+            .unwrap_or(self.settings.interface.undo_close.secs());
+        let protocol = &self.hosts[host].model.protocol;
+        // What the server holds it for: its own minute before it took a number of seconds.
+        let held = if secs == 0 || !protocol.api_revision_at_least(UNDO_CLOSE_MIN_API_REVISION) {
+            0
+        } else if protocol.api_revision_at_least(UNDO_CLOSE_SECS_MIN_API_REVISION) {
+            secs
+        } else {
+            DEFAULT_UNDO_CLOSE_SECS
+        };
+        if held > 0 {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(held.into());
+            // A new hold never shortens an earlier, longer one.
+            let known = self.undo_until.entry(self.hosts[host].id).or_insert(until);
+            *known = (*known).max(until);
+        }
+        self.send(
+            host,
+            HostCommand::Close {
+                kind,
+                payload,
+                epoch: hold.epoch,
+                // None is the default hold, as every close asked for before the limit.
+                undo_for_secs: (secs != DEFAULT_UNDO_CLOSE_SECS).then_some(secs),
+            },
+        );
+    }
+
     /// Closing a floating layer cannot be undone, so only Never skips its question (and still
     /// asks when any pane in the layer runs a protected program from `close_confirm_programs`).
     pub(super) fn unasked_layer_close(&self, target: &super::panel::LayerTarget) -> bool {
@@ -2852,13 +2959,13 @@ impl Workspace {
         if let Some(hold) = self.unasked_close(target.host, Closing::Session(&target.session)) {
             let epoch = self.hosts[target.host].model.connection_epoch;
             self.close_panel(tx);
-            self.send(
+            self.send_close(
                 target.host,
-                HostCommand::Close {
-                    kind: HumanClose::Session,
-                    payload: json!({"session_id": target.session}),
+                HumanClose::Session,
+                json!({"session_id": target.session}),
+                Hold {
                     epoch: Some(epoch),
-                    undo_for_secs: hold.undo_for_secs,
+                    ..hold
                 },
             );
             return;
@@ -2931,11 +3038,11 @@ impl Workspace {
             }) {
                 self.close_panel(tx);
             }
-            self.send(
+            self.send_close(
                 index,
-                HostCommand::Close {
-                    kind: HumanClose::Session,
-                    payload: json!({"session_id": reply.session}),
+                HumanClose::Session,
+                json!({"session_id": reply.session}),
+                Hold {
                     epoch: Some(reply.epoch),
                     undo_for_secs: None,
                 },
@@ -3032,15 +3139,7 @@ impl Workspace {
                 };
                 if let Some(hold) = self.unasked_close(target.host, closing) {
                     self.close_panel(tx);
-                    self.send(
-                        target.host,
-                        HostCommand::Close {
-                            kind: HumanClose::Pane,
-                            payload,
-                            epoch: hold.epoch,
-                            undo_for_secs: hold.undo_for_secs,
-                        },
-                    );
+                    self.send_close(target.host, HumanClose::Pane, payload, hold);
                     return;
                 }
                 let title = format!("Close {} in {}?", target.name, target.tab);
@@ -3485,7 +3584,21 @@ impl Workspace {
             .collect();
         if panel.is_list() {
             let entries = self.entries();
-            let Some(index) = self.highlighted_row(&entries) else {
+            // A Reload or Copy row runs only as the row chosen, never by its place alone.
+            let by_identity = matches!(&panel.row, Some((at, _)) if *at == panel.selected);
+            let by_place = |index: &usize| {
+                !by_identity
+                    && entries.get(*index).is_some_and(|entry| {
+                        matches!(
+                            entry.action,
+                            Intent::Command(super::commands::Run::Config(_))
+                        )
+                    })
+            };
+            let Some(index) = self
+                .highlighted_row(&entries)
+                .filter(|index| !by_place(index))
+            else {
                 self.inform("That row is no longer in the list. Nothing was changed.");
                 return;
             };
@@ -3816,15 +3929,7 @@ impl Workspace {
                 if let Some(session) = session {
                     let mut payload = payload;
                     payload["session_id"] = json!(session.session);
-                    self.send(
-                        session.host,
-                        HostCommand::Close {
-                            kind: HumanClose::Session,
-                            payload,
-                            epoch: None,
-                            undo_for_secs: None,
-                        },
-                    );
+                    self.send_close(session.host, HumanClose::Session, payload, Hold::default());
                     return;
                 }
                 match target.filter(|_| method == "block.close") {
@@ -3832,15 +3937,7 @@ impl Workspace {
                         self.confirmed_pane_close(&target, &payload, Hold::default());
                     }
                     Some(target) => {
-                        self.send(
-                            target.host,
-                            HostCommand::Close {
-                                kind: HumanClose::Pane,
-                                payload,
-                                epoch: None,
-                                undo_for_secs: None,
-                            },
-                        );
+                        self.send_close(target.host, HumanClose::Pane, payload, Hold::default());
                     }
                     None if method == "session.close_window" || method == "block.close" => {
                         if let Some(session) = &self.model().selected {
@@ -3851,15 +3948,7 @@ impl Workspace {
                             } else {
                                 HumanClose::Tab
                             };
-                            self.send(
-                                self.active,
-                                HostCommand::Close {
-                                    kind,
-                                    payload,
-                                    epoch: None,
-                                    undo_for_secs: None,
-                                },
-                            );
+                            self.send_close(self.active, kind, payload, Hold::default());
                         }
                     }
                     None => self.request(&method, payload),

@@ -149,7 +149,6 @@ impl RuntimeCore {
             self.motion.set_scroll_hold_wake(None);
             return;
         };
-        self.paint.note_cycle_other_deadline();
         if !self.frame.live.visible() || self.time_scale <= 0.0 {
             self.motion.set_scroll_hold_wake(None);
             return;
@@ -341,6 +340,7 @@ impl RuntimeCore {
         {
             self.commit_virtual_scroll(app, &Tx::default());
             self.scene.present();
+            self.commit.sync_scene_gauge(&self.scene);
         }
         let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
@@ -399,6 +399,14 @@ impl RuntimeCore {
             && !wrapped_text
             && shadow_landed.is_empty();
         let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
+        if self.tree.has_cache
+            && self.paint.node_caches.iter().any(|(id, c)| {
+                c.awaiting_elision
+                    && self.text.atlas.resident_caches.get(&id.0) == Some(&c.signature)
+            })
+        {
+            self.paint.fast.clear_idle_stamp();
+        }
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
             self.try_skip_idle_build(motion_clean)
         {
@@ -412,6 +420,7 @@ impl RuntimeCore {
             if scroll_hold_wake.is_some() {
                 self.wake_for_scroll_hold(scroll_hold_wake);
             }
+            self.commit.sync_scene_gauge(&self.scene);
             return animating;
         }
         self.paint.begin_frame();
@@ -445,6 +454,7 @@ impl RuntimeCore {
             }
             build_anim |= self.build();
         }
+        self.clear_finished_shut_holds();
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
         self.step_placeholder_clearance();
@@ -588,6 +598,7 @@ impl RuntimeCore {
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);
         }
+        self.commit.sync_scene_gauge(&self.scene);
         self.motion.set_anim_sources(sources);
         self.record_idle_paint_stamp(other_anim, animating, build_anim);
         animating
@@ -605,6 +616,27 @@ impl RuntimeCore {
             self.schedule_wakes([std::time::Duration::ZERO]);
         }
         self.paint.fast.prev_frame_missed_glyphs = missed_now;
+    }
+
+    /// Whether any scroll viewport has active coasting animation (`AnimSource::SCROLL`,
+    /// `WheelEase`, `Momentum`, `Glide`, horizontal wheel/momentum/glide, or elastic edge-return)
+    /// that will advance on the next display tick.
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn has_active_scroll_coast(&self) -> bool {
+        (self.motion.anim_sources() & AnimSource::SCROLL) != 0
+            || self.scroll.scrolls.values().any(|st| {
+                st.mode.wheel().is_some()
+                    || st.glide().is_some()
+                    || st.coast().abs() > 1.0
+                    || st.x.coast().abs() > 1.0
+                    || st.x.carried()
+                    || st.coast_elastic[0]
+                    || st.coast_elastic[1]
+            })
     }
 
     /// Whether a pending or scheduled poll wake is already due at the current clock.

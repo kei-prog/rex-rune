@@ -189,6 +189,7 @@ def check_every_borrower_reaches_its_remaining_cleanup():
         servers = [Process('rex-a'), Process('rex-b')]
         a11y = [Process('at-spi-bus-launcher'), Process('at-spi2-registryd')]
         bus = Process('dbus')
+        ignored = []
         scope = {
             'desk': desktop(),
             'work': work,
@@ -196,8 +197,10 @@ def check_every_borrower_reaches_its_remaining_cleanup():
             'a11y': a11y,
             'bus': bus,
             'subprocess': subprocess,
+            'ignore_sigterm': lambda: ignored.append(True),
         }
         exec(compile(finalizer('server-settings-x11.py'), 'server-settings-x11.py', 'exec'), scope)
+        assert ignored == [True], 'teardown starts by ignoring SIGTERM'
         assert (work / 'stop').exists(), 'the stop marker is written before the clients go'
         assert all(not server.alive for server in servers), 'a private server outlived the run'
         assert all(not helper.alive for helper in a11y), 'an accessibility helper outlived the run'

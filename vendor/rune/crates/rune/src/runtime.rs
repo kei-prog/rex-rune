@@ -76,6 +76,7 @@ pub(crate) mod elements;
 pub(crate) mod event_log;
 mod font_families;
 mod frame;
+pub(crate) mod hooks;
 #[cfg(feature = "hot")]
 mod hot_state;
 mod init;
@@ -160,7 +161,7 @@ pub(crate) use input::titlebar::WindowMenu;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use input::titlebar::WindowMenuTrigger;
 #[cfg(target_os = "windows")]
-pub(crate) use input::titlebar::{DragHit, drag_hit_at};
+pub(crate) use input::titlebar::{DragHit, DragHitKind, drag_hit_at};
 pub use input::touch::TouchPhase;
 #[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
 pub(crate) use input::touch::{TouchHoldCommand, TouchHoldPolicy};
@@ -194,7 +195,6 @@ use paint::{
 };
 use paint::cache_layer::{ActiveCache, AnotherFrame, NodeCache, RasterPass, RasterPhase, ScaleSettle};
 use paint::helpers::*;
-use paint::shape::push_shape;
 use paint::soft_edges::{in_fade, inherit_fade};
 
 pub(crate) use scroll::offset::{ScrollKeyAnchor, ScrollRequest};
@@ -270,7 +270,7 @@ pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover, scene_window};
-pub use input::focus::access_keys::keyboard_cues_visible;
+pub use input::focus::access_keys::{focus_target_key_matches, keyboard_cues_visible};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use frame::scene_setup::downcast_scene_windows;
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
