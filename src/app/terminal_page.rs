@@ -41,7 +41,10 @@ impl Inks {
         };
         let text = theme.and_then(|t| t.foreground).unwrap_or(ink());
         Self {
-            colors: s.term_colors(),
+            colors: s
+                .term_colors()
+                .with_transparent_cell_bg(false)
+                .with_translucent_window(false),
             text,
             cursor: theme.and_then(|t| t.cursor).unwrap_or(text),
             path: ansi(4, accent()),

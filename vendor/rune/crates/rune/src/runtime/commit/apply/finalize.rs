@@ -15,8 +15,10 @@ pub(super) struct FinalizeApply {
     pub(super) memo_reused: Vec<memo_reuse::ReusedSpan>,
     pub(super) above_fit_styles: Vec<(usize, CompactStyle)>,
     pub(super) root_authored_height: Option<Dimension>,
+    pub(super) carried_non_reused: bool,
     pub(super) retained_rebuilt: u64,
     pub(super) retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
+    pub(super) eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
     #[cfg(debug_assertions)]
     pub(super) retained_snapshots: Vec<(u64, Vec<String>)>,
     pub(super) rebound_press: Option<String>,
@@ -51,8 +53,10 @@ impl RuntimeCore {
             memo_reused,
             above_fit_styles,
             root_authored_height,
+            carried_non_reused,
             retained_rebuilt,
             retained_region_reads,
+            eager_scroll_culls,
             #[cfg(debug_assertions)]
             retained_snapshots,
             rebound_press,
@@ -84,6 +88,7 @@ impl RuntimeCore {
         // Removed nodes stay mounted in `Scene` until their exit transition settles at opacity 0.
         let present_len = nodes.len();
         let mut old_nodes = std::mem::take(&mut self.tree.nodes);
+        let prev_nodes_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
         exits::carry_live_bindings(
             &self.tree.node_index,
@@ -110,6 +115,24 @@ impl RuntimeCore {
                 &self.text,
             );
         }
+        if self.a11y_active() {
+            self.commit.a11y_reused.record_commit(
+                prev_nodes_gen,
+                self.tree.nodes_gen(),
+                &old_nodes,
+                old_present_len,
+                &nodes,
+                present_len,
+                &memo_reused,
+                &taffy,
+                self.commit.text_epoch == self.text.text_epoch(),
+                self.motion.reflow_widths.is_empty(),
+            );
+        } else {
+            self.commit.a11y_reused.clear();
+        }
+        #[cfg(not(feature = "baseline-taffy"))]
+        taffy.clear_box_written();
         scan::carry_versioned_shapes(
             &self.tree.versioned_shape_nodes,
             &old_nodes,
@@ -132,6 +155,16 @@ impl RuntimeCore {
             !self.scene.exiting().is_empty(),
         );
         scratch.released_layouts.clear();
+        recycle_replaced_inputs(
+            &mut old_nodes,
+            old_present_len,
+            &nodes,
+            present_len,
+            &self.tree.node_index,
+            &scratch.prev_summary.flags.inputs,
+            &next_summary.flags.inputs,
+            prev_summary_valid,
+        );
         if !any_gone {
             self.tree.exit_slots.clear();
             old_nodes =
@@ -272,7 +305,27 @@ impl RuntimeCore {
         self.commit.memo.skip_scratch = skip_spans;
         self.find_app_root();
         self.commit.commit_gen = self.commit.commit_gen.wrapping_add(1);
+        match eager_scroll_culls {
+            Some(culls) => self.commit.eager_scroll_cull.set(culls),
+            None => self
+                .commit
+                .eager_scroll_cull
+                .prune_for_nodes(&self.tree.node_index, present_len),
+        }
         self.sync_virtual_scroll_owners(present_len);
+        let scroll_indices = std::mem::take(&mut self.commit.apply_scratch.prev_summary.scroll);
+        for &si in &scroll_indices {
+            if si < present_len
+                && self.tree.nodes[si].scroll_axes.y()
+                && !self.tree.nodes[si].hidden()
+            {
+                let ov = self.scroll_layout_overflow(si);
+                if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[si].id) {
+                    st.prev_layout_overflow = Some(ov);
+                }
+            }
+        }
+        self.commit.apply_scratch.prev_summary.scroll = scroll_indices;
         let any_loop = self.prune_detached_tables_from_summary(true, present_len);
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);
         self.refresh_modal_index();
@@ -281,7 +334,7 @@ impl RuntimeCore {
         if let Some(path) = rebound_press {
             self.rebind_press_path(&path);
         }
-        let modal_cb = self.sync_modals(app);
+        let mut modal_cb = self.sync_modals(app);
         self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);
         self.motion.sync_loops(
@@ -308,6 +361,7 @@ impl RuntimeCore {
             root_authored_height,
         );
         if (had_reused && self.stats.layout_commit_kind != Some("remount_bounded"))
+            || carried_non_reused
             || matches!(kind, relayout::CommitKind::Relayout)
         {
             self.text.touch_kept_layouts();
@@ -338,6 +392,118 @@ impl RuntimeCore {
             let env_stamp = self.retained_env_stamp();
             self.commit.retained.update_env_stamp(env_stamp);
         }
-        modal_cb || follows_cb || self.kbd.focus_request.is_some()
+        let step_cb = self.sync_focus_step(app);
+        if self.kbd.modal_scope.is_some() && self.focused_index().is_none() {
+            modal_cb |= self.sync_modals(app);
+        }
+        modal_cb || step_cb || follows_cb || self.kbd.focus_request.is_some()
+    }
+}
+
+/// Recycles retired non-secure `Box<InputSpec>` allocations (carrying pre-allocated `String`
+/// capacity) for text fields that stay mounted as plain non-secure inputs, while guaranteeing that
+/// secure, inherited-secure, transitioning-to-secure, exiting, and unmounted fields drop normally
+/// so `TextEdit::drop` zeroizes their buffers immediately.
+#[allow(clippy::too_many_arguments)]
+fn recycle_replaced_inputs(
+    old_nodes: &mut [Node],
+    old_present_len: usize,
+    nodes: &[Node],
+    present_len: usize,
+    node_index: &NodeIndex,
+    prev_inputs: &[usize],
+    next_inputs: &[usize],
+    prev_summary_valid: bool,
+) {
+    let old_present_len = old_present_len.min(old_nodes.len());
+    let has_exiting = old_present_len < old_nodes.len();
+    if old_nodes.is_empty() || (!has_exiting && prev_summary_valid && prev_inputs.is_empty()) {
+        return;
+    }
+    let handle = |old: &mut Node, is_present: bool| {
+        if old.is_moved_stub() {
+            return;
+        }
+        let Some(old_inp) = old.input.as_deref() else {
+            return;
+        };
+        let model_id = old_inp.edit.model_id();
+        let had_text = !old_inp.edit.text.is_empty();
+        if old.is_secure() || old.in_secure() || old_inp.edit.is_secure() {
+            crate::el::InputSpec::evict_model_from_pool(model_id);
+            return;
+        }
+        let mut found_live = false;
+        let mut any_live_secure = false;
+        for &ni in next_inputs {
+            let Some(new_node) = nodes.get(ni).filter(|_| ni < present_len) else {
+                continue;
+            };
+            let Some(new_inp) = new_node.input.as_deref() else {
+                continue;
+            };
+            if new_inp.edit.model_id() != model_id {
+                continue;
+            }
+            found_live = true;
+            if new_node.is_secure()
+                || new_node.in_secure()
+                || new_inp.edit.is_secure()
+                || std::iter::successors(new_node.parent(), |&p| nodes[p].parent())
+                    .any(|k| nodes[k].is_secure() || nodes[k].in_secure())
+            {
+                any_live_secure = true;
+                break;
+            }
+        }
+        if !found_live || any_live_secure {
+            crate::el::InputSpec::evict_model_from_pool(model_id);
+            if any_live_secure {
+                drop(
+                    old.cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.input.take()),
+                );
+                if let Some(tn) = old.cold.text_mut() {
+                    let spec = &mut tn.spec;
+                    spec.redacted = true;
+                    spec.set_input_plain_content(false);
+                    spec.conceal();
+                    if had_text && spec.content.is_empty() {
+                        spec.content =
+                            crate::el::TextStr::from_static(crate::edit::MULTILINE_SECURE_MASK);
+                    }
+                    tn.layout = None;
+                }
+                old.set_elided(None);
+            }
+            return;
+        }
+        if !is_present || !node_index.get(&old.id).is_some_and(|&ni| ni < present_len) {
+            return;
+        }
+        if let Some(boxed) = old
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.rare.get_mut_if_some())
+            .and_then(|r| r.input.take())
+        {
+            crate::el::InputSpec::recycle_box(model_id, boxed);
+        }
+    };
+    if prev_summary_valid {
+        for &oi in prev_inputs {
+            if let Some(old) = old_nodes.get_mut(oi).filter(|_| oi < old_present_len) {
+                handle(old, true);
+            }
+        }
+    } else {
+        for old in &mut old_nodes[..old_present_len] {
+            handle(old, true);
+        }
+    }
+    for old in &mut old_nodes[old_present_len..] {
+        handle(old, false);
     }
 }

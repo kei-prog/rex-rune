@@ -12,6 +12,9 @@ macro_rules! app_setters {
     (@opt $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
         $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some($a); self } )*
     };
+    (@opt_hook $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+ ; $hook:path; )*) => {
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { $hook(); self.$($f).+ = Some($a); self } )*
+    };
     (@flag $( $(#[$m:meta])* $fn:ident => $($f:ident).+; )*) => {
         $( $(#[$m])* #[inline] pub fn $fn(mut self) -> Self { self.$($f).+ = true; self } )*
     };
@@ -187,10 +190,13 @@ impl<S: 'static> App<S> {
         media_keys => runtime.media_keys;
     }
 
-    app_setters! { @box
-        /// Draw every frame of the app's window (and headless renders) through `compositor`
-        /// instead of Rune's default pass (see `compose`).
-        compositor(compositor: impl crate::compose::Compositor<S>) => compositor;
+    /// Draw every frame of the app's window (and headless renders) through `compositor`
+    /// instead of Rune's default pass (see `compose`).
+    #[inline]
+    pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S>) -> Self {
+        crate::gpu::register_metal_wgsl_compiler();
+        self.compositor = Some(Box::new(compositor));
+        self
     }
 
     /// Draw every frame of the app's window (and headless renders) through a state-free
@@ -489,6 +495,7 @@ impl<S: 'static> App<S> {
     /// along the bottom, or the View menu's Playground item opens it over the app. Shown in debug
     /// builds unless `RUNE_PLAYGROUND=0`; `--playground [NAME]` opens it at launch, headless
     /// too, where it otherwise never appears, so snapshots and goldens don't change.
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub fn playground(mut self, playground: crate::Playground<S>) -> Self {
         if playground.is_enabled() && crate::playground::offered_by_env() {
             let item = crate::MenuItem::new("Playground", |_: &mut S, tx: &mut Tx| tx.toggle_playground())

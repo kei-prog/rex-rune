@@ -1499,6 +1499,18 @@ fn selected_colors(colors: &TermColors, text: u32, ground: u32) -> (u32, u32) {
     }
 }
 
+/// How a cell's background is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellPaint {
+    /// Not at all: the pane's own background shows, translucent with the window's.
+    Ground,
+    /// An opaque fill.
+    Opaque(u32),
+    /// A fill that keeps the window's background opacity (Background opacity for coloured
+    /// cells), drawn `SrcAtop` over the pane's background.
+    Translucent(u32),
+}
+
 /// The server's default background for a row and the colour this client draws it as.
 #[derive(Clone, Copy)]
 struct RowBg {
@@ -1546,21 +1558,35 @@ fn row_pass(
         .motion(STILL);
     // Images below text belong between the background and glyph passes.
     if pass != RowPass::Text {
+        let mut translucent_bgs: Vec<El> = Vec::new();
         let mut start = 0;
         while start < cells.len() {
-            let bg = cells[start].bg;
+            let paint = colors.paint(&cells[start], frame_bg, body);
             let mut end = start + 1;
-            while end < cells.len() && cells[end].bg == bg {
+            while end < cells.len() && colors.paint(&cells[end], frame_bg, body) == paint {
                 end += 1;
             }
-            if bg != frame_bg {
-                row = row.child(
-                    el().absolute(start as f32 * cw, 0.)
-                        .size((end - start) as f32 * cw, ch)
-                        .fill(rgb(bg)),
-                );
+            let rect = |fill: u32| {
+                el().absolute(start as f32 * cw, 0.)
+                    .size((end - start) as f32 * cw, ch)
+                    .fill(rgb(fill))
+            };
+            match paint {
+                CellPaint::Ground => {}
+                CellPaint::Opaque(fill) => row = row.child(rect(fill)),
+                CellPaint::Translucent(fill) => translucent_bgs.push(rect(fill)),
             }
             start = end;
+        }
+        if !translucent_bgs.is_empty() {
+            row = row.child(
+                el().w_full()
+                    .h(ch)
+                    .blend_mode(rune::BlendMode::SrcAtop)
+                    .instant_changes()
+                    .motion(STILL)
+                    .children(translucent_bgs),
+            );
         }
         for &(a, b, selected) in marks.search {
             let mark = el()
@@ -1910,6 +1936,11 @@ pub struct TermColors {
     /// Keep a background colour a program set for its pane (OSC 11) instead of substituting
     /// `background`.
     pub keep_program_background: bool,
+    /// Apply the window's background opacity to explicit cell backgrounds too (`SrcAtop`).
+    pub transparent_cell_bg: bool,
+    /// The window's background is translucent (Background opacity), so a cell that set its
+    /// own background or is inverse video is filled even in the default background's colour.
+    pub translucent_window: bool,
 }
 impl Default for TermColors {
     fn default() -> Self {
@@ -1932,6 +1963,8 @@ impl TermColors {
             search_match: palette.accent,
             search_text: palette.on_accent,
             keep_program_background: false,
+            transparent_cell_bg: false,
+            translucent_window: false,
         }
     }
 
@@ -1945,6 +1978,35 @@ impl TermColors {
     pub fn with_program_background(mut self, keep: bool) -> Self {
         self.keep_program_background = keep;
         self
+    }
+
+    /// Whether explicit cell backgrounds inherit the window's background opacity.
+    pub fn with_transparent_cell_bg(mut self, transparent: bool) -> Self {
+        self.transparent_cell_bg = transparent;
+        self
+    }
+
+    /// Whether the window's background is translucent.
+    pub fn with_translucent_window(mut self, translucent: bool) -> Self {
+        self.translucent_window = translucent;
+        self
+    }
+
+    /// How `cell`'s background is drawn on a row whose default background is `frame_bg`,
+    /// drawn as `body`. Whether it is filled follows what set it (a program's colour, inverse
+    /// video or the default), never its colour alone: under a translucent window a cell in the
+    /// default's colour that a program chose stays opaque.
+    fn paint(&self, cell: &Cell, frame_bg: u32, body: u32) -> CellPaint {
+        let fill = if cell.bg == frame_bg { body } else { cell.bg };
+        if self.transparent_cell_bg && cell.explicit_bg && !cell.style.inverse {
+            CellPaint::Translucent(fill)
+        } else if cell.bg != frame_bg
+            || self.translucent_window && (cell.explicit_bg || cell.style.inverse)
+        {
+            CellPaint::Opaque(fill)
+        } else {
+            CellPaint::Ground
+        }
     }
 
     /// What the server's default background `frame_bg` draws as: `frame_bg` when a program

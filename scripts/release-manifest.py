@@ -52,11 +52,12 @@ def generate(dist, version, update_from, published, min_glibc="2.39"):
             "deb": f"rex-rune_{version}_{deb_arch}.deb",
             "pacman": f"rex-rune-bin-{version}-1-{arch}.pkg.tar.zst",
             "rpm": f"rex-rune-{version}-1.{arch}.rpm",
+            "appimage": f"rex-rune-{version}-{arch}.AppImage",
         }
 
     expected = {name for target, deb_arch in TARGETS.items() for name in names(target, deb_arch).values()}
     if set(checksums) != expected:
-        raise ValueError("SHA256SUMS must list exactly the ten packages for this version")
+        raise ValueError("SHA256SUMS must list exactly the twelve packages for this version")
 
     def package(name):
         path = dist / name
@@ -80,6 +81,7 @@ def generate(dist, version, update_from, published, min_glibc="2.39"):
             "deb": {"name": files["deb"], **package(files["deb"])},
             "pacman": {"name": files["pacman"], **package(files["pacman"])},
             "rpm": {"name": files["rpm"], **package(files["rpm"])},
+            "appimage": {"name": files["appimage"], **package(files["appimage"])},
         }
     return {
         "schema": 1,

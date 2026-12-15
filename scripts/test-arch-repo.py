@@ -146,6 +146,12 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual([tag for _, tag, _ in selected], ['v0.20.2', 'v0.20.1'])
         self.assertEqual(len(site_builder.release_packages('0.20.1', 'rex-rune-bin')), 8)
         self.assertEqual(len(site_builder.release_packages('0.20.2', 'rex-rune-bin')), 10)
+        # 0.21.0 is the last release without AppImages; they are listed, not repackaged.
+        self.assertEqual(len(site_builder.release_packages('0.21.0', 'rex-rune-bin')), 10)
+        later = site_builder.release_packages('0.21.1', 'rex-rune-bin')
+        self.assertEqual({name for name in later if name.endswith('.AppImage')},
+                         {'rex-rune-0.21.1-x86_64.AppImage', 'rex-rune-0.21.1-aarch64.AppImage'})
+        self.assertEqual(len(later), 12)
         self.assertEqual({name for name in selected[0][2] if name.endswith('.rpm')},
                          {'rex-rune-0.20.2-1.x86_64.rpm', 'rex-rune-0.20.2-1.aarch64.rpm'})
         self.assertFalse(any(name.endswith('.rpm') for name in selected[1][2]))
@@ -213,16 +219,17 @@ def main():
                 if client == 'rex-rune':
                     for a in arch.ARCHES:
                         fixture_rpm(dist, v, a)
+                        (dist / f'rex-rune-{v}-{a}.AppImage').write_text('fixture AppImage\n')
                 subprocess.run(['python3', str(SCRIPTS / 'sign-packages.py'), '--dist', str(dist),
                                 '--certificate', str(keys / site_builder.CERTIFICATE)], env=sign_env, check=True)
-                packages = sorted(p for p in dist.iterdir() if p.name.endswith(('.tar.gz', '.deb', '.rpm', '.pkg.tar.zst')))
+                packages = sorted(p for p in dist.iterdir() if p.name.endswith(('.tar.gz', '.deb', '.rpm', '.pkg.tar.zst', '.AppImage')))
                 (dist / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in packages))
                 # The signing product id is the same before and after the rename.
                 run('minisign', '-S', '-s', str(root / 'minisign.key'),
                     '-m', str(dist / 'SHA256SUMS'), '-x', str(dist / 'SHA256SUMS.minisig'),
                     '-t', f'rex-linux v{v} SHA256SUMS')
                 if client == 'rex-rune':
-                    # Exercise the ten-package manifest, too.
+                    # Exercise the twelve-package manifest, too.
                     manifest = load('release-manifest').generate(dist, v, '0.4.2', '2026-11-10T12:00:00-08:00')
                     assert all(entry['pacman']['name'].startswith('rex-rune-bin-') for entry in manifest['targets'].values())
                     assert all(entry['tarball']['url'].rsplit('/', 1)[1].startswith('rex-linux-') for entry in manifest['targets'].values())

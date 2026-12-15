@@ -86,7 +86,9 @@ to Retry. Edit host… shows the `ssh://` endpoint, where the user name and sock
 can be changed.
 
 Normally, the client waits for the remote `cat` to echo a byte before using the
-forward. Closing the client closes the input to `cat` and ends the forward, even
+forward. It runs `sh -c 'exec cat'`, so an alias or function for `cat` in the
+login shell's startup files (fish's `alias cat=bat`, for example) cannot hold the
+byte back. Closing the client closes the input to `cat` and ends the forward, even
 if the client crashes. If the gateway refuses the command, the client retries
 once with `ssh -N` and closes that forward when it disconnects. This fallback
 lacks the input pipe that ends a normal forward after a crash.

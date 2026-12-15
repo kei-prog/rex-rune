@@ -311,6 +311,7 @@ impl RuntimeCore {
             offset,
             viewport_h,
             gliding: mode.glide().is_some(),
+            frame: self.frame.frame_seq,
         });
         let mut armed = false;
         for effect in effects {
@@ -322,6 +323,7 @@ impl RuntimeCore {
     }
 
     fn try_begin_glide_reveal(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, released: &[NodeId]) -> bool {
+        self.materialize_deferred_for_reveal(r.scope.as_deref(), &r.key, r.highlight.as_deref());
         let Some(g) = self.resolve_reveal_geometry(r) else { return false };
         if !g.estimated || g.viewport <= 0.0 {
             return false;
@@ -406,6 +408,7 @@ impl RuntimeCore {
                 let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::ClampEstimate { max });
             }
         }
+        let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::MarkLaunched { frame: self.frame.frame_seq });
         true
     }
 
@@ -416,6 +419,11 @@ impl RuntimeCore {
         let detached_before = self.scroll.requests.glide_reveal_detached();
         let mut armed = false;
         for _ in 0..2 {
+            self.materialize_deferred_for_reveal(
+                reveal.scope.as_deref(),
+                &reveal.key,
+                reveal.highlight.as_deref(),
+            );
             let Some(g) = self.resolve_reveal_geometry(&reveal) else {
                 self.cancel_glide_reveal_for(id);
                 return armed;
@@ -558,9 +566,9 @@ impl RuntimeCore {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }
             estimated = true;
-            let top = f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(index);
+            let top = v.top + f64::from(v.pad_top) + v.item_offset(index);
             let height = v.item_extent_f64(index);
-            let end = f64::from(v.top) + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom);
+            let end = v.top + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom);
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
         let (path, top, height, viewport, laid_top, laid_h, laid_end) = geometry?;
@@ -601,6 +609,7 @@ impl RuntimeCore {
     /// viewport stood before. After the first, it moves only when the row would land somewhere
     /// else.
     fn reveal_row_once(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, first: bool, instant: bool, full_window: bool, released: &[NodeId]) -> (bool, Option<Was>) {
+        self.materialize_deferred_for_reveal(r.scope.as_deref(), &r.key, r.highlight.as_deref());
         let (scope, key, highlight, center) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref(), r.center);
         let Some(g) = self.resolve_reveal_geometry(r) else { return (false, None) };
         let detach = g.stick && released.contains(&g.id);

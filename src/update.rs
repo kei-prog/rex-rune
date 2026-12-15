@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
@@ -98,6 +99,11 @@ pub struct TargetArtifacts {
     #[serde(default)]
     pub archive: Option<TarballArtifact>,
     pub deb: DebArtifact,
+    /// The release's AppImage for this target. Absent from every release published before
+    /// AppImages (0.21.0 and earlier), which stay valid manifests. Nothing installs it:
+    /// an AppImage install is told where to download the next one.
+    #[serde(default)]
+    pub appimage: Option<DebArtifact>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +195,15 @@ impl ReleaseManifest {
                     && entry.deb.name.ends_with(".deb"),
                 "invalid deb entry for {target}"
             );
+            if let Some(appimage) = &entry.appimage {
+                ensure!(
+                    appimage.size > 0
+                        && is_hex_sha256(&appimage.sha256)
+                        && !appimage.name.contains('/')
+                        && appimage.name.ends_with(".AppImage"),
+                    "invalid AppImage entry for {target}"
+                );
+            }
         }
         Ok(manifest)
     }
@@ -459,6 +474,9 @@ pub enum InstallChannel {
         custom_hint: Option<String>,
     },
     Rpm,
+    /// Running from an AppImage, which is read-only while it runs and is replaced by
+    /// downloading the next one (or by an AppImage manager such as Gear Lever).
+    AppImage,
     OtherPackage {
         channel: String,
         hint: Option<String>,
@@ -509,10 +527,17 @@ impl InstallChannel {
             .unwrap_or_else(|| Self::receipt_channel(exe.as_deref(), &xdg_data_dir()))
     }
 
-    // Build provenance and package markers always take precedence over a user receipt.
+    // Build provenance, an AppImage and package markers always take precedence over a user
+    // receipt.
     fn system_channel(exe: Option<&Path>) -> Option<Self> {
         let os_release = fs::read_to_string("/etc/os-release").ok();
-        let mut channel = Self::build_or_package(crate::BUILD_CHANNEL, exe, os_release.as_deref())?;
+        let appimage = in_appimage(
+            std::env::var_os("APPIMAGE").as_deref(),
+            std::env::var_os("APPDIR").as_deref(),
+            exe,
+        );
+        let mut channel =
+            Self::build_or_package(crate::BUILD_CHANNEL, exe, os_release.as_deref(), appimage)?;
         // `/etc/os-release` does not name Omarchy on every Omarchy system. What matters for
         // the instructions is what is installed: its updater, and the pacman hook that
         // refuses a direct `pacman -Syu`.
@@ -522,21 +547,32 @@ impl InstallChannel {
         Some(channel)
     }
 
+    /// `appimage` says the environment names an AppImage this binary runs from
+    /// ([`in_appimage`]); the caller reads the environment, so this stays pure.
     pub fn detect_with(
         build_channel: &str,
         exe_path: Option<&Path>,
         data_dir: &Path,
         os_release: Option<&str>,
+        appimage: bool,
     ) -> Self {
         let exe = exe_path.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-        Self::build_or_package(build_channel, exe.as_deref(), os_release)
+        Self::build_or_package(build_channel, exe.as_deref(), os_release, appimage)
             .unwrap_or_else(|| Self::receipt_channel(exe.as_deref(), data_dir))
     }
 
-    fn build_or_package(build: &str, exe: Option<&Path>, os_release: Option<&str>) -> Option<Self> {
+    fn build_or_package(
+        build: &str,
+        exe: Option<&Path>,
+        os_release: Option<&str>,
+        appimage: bool,
+    ) -> Option<Self> {
         match build {
             "source" | "" => Some(Self::Source),
             "nix" => Some(Self::Nix),
+            // A mounted AppImage is read-only: never let a receipt or marker offer to
+            // replace it.
+            _ if appimage => Some(Self::AppImage),
             _ => parse_channel_marker(&find_channel_marker(exe?)?, os_release),
         }
     }
@@ -558,6 +594,7 @@ impl InstallChannel {
             Self::Pacman { .. } => "pacman",
             Self::Deb { .. } => "deb",
             Self::Rpm => "rpm",
+            Self::AppImage => "appimage",
             Self::OtherPackage { channel, .. } => channel,
             Self::Tarball | Self::ManualTarball => "tarball",
             Self::Unmanaged => "unmanaged",
@@ -572,6 +609,7 @@ impl InstallChannel {
             Self::Pacman { omarchy: false, .. } => "Arch Linux package (pacman)".into(),
             Self::Deb { .. } => "Debian / Ubuntu package (.deb)".into(),
             Self::Rpm => "System package (.rpm)".into(),
+            Self::AppImage => "AppImage".into(),
             Self::OtherPackage { channel, .. } => format!("System package ({channel})"),
             Self::Tarball | Self::ManualTarball => "Release installer (install.sh)".into(),
             Self::Unmanaged => "Standalone binary".into(),
@@ -668,6 +706,16 @@ impl InstallChannel {
                 detail: "Managed by your system package manager. To update, download the matching RPM from GitHub Releases and install it with your package manager.".into(),
                 command: None,
             },
+            Self::AppImage => ChannelGuidance {
+                summary: format!(
+                    "Rex Rune {version} is available. Download the new AppImage from GitHub Releases, or update it in Gear Lever or your AppImage manager."
+                ),
+                detail: format!(
+                    "Running from an AppImage, which cannot replace itself. Download rex-rune-{version}-{arch}.AppImage from GitHub Releases and verify it against the signed SHA256SUMS, or update it with Gear Lever or your AppImage manager. Your settings stay where they are.",
+                    arch = std::env::consts::ARCH
+                ),
+                command: None,
+            },
             Self::Nix => ChannelGuidance {
                 summary: format!(
                     "Rex Rune {version} is available. Run `nix flake update rex-rune` (or `nix profile upgrade rex-rune`)."
@@ -757,9 +805,28 @@ fn parse_channel_marker(marker_path: &Path, os_release: Option<&str>) -> Option<
             InstallChannel::Deb { custom_hint }
         }
         "rpm" => InstallChannel::Rpm,
+        "appimage" => InstallChannel::AppImage,
         "nix" => InstallChannel::Nix,
         _ => InstallChannel::OtherPackage { channel, hint },
     })
+}
+
+/// Whether the environment says this binary runs from an AppImage: the AppImage runtime sets
+/// `APPIMAGE` to the image's path and `APPDIR` to where it is mounted or extracted, and this
+/// binary must be inside `APPDIR`. Both are inherited by every program started from an
+/// AppImage, so a binary elsewhere (an install.sh or package install started from an
+/// AppImage terminal) is not counted, and neither is a stray `APPIMAGE` alone. An extracted
+/// AppImage needs neither: it carries the `channel=appimage` marker.
+pub fn in_appimage(appimage: Option<&OsStr>, appdir: Option<&OsStr>, exe: Option<&Path>) -> bool {
+    let (Some(_), Some(dir), Some(exe)) = (
+        appimage.filter(|image| !image.is_empty()),
+        appdir.filter(|dir| !dir.is_empty()),
+        exe,
+    ) else {
+        return false;
+    };
+    let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolve(exe).starts_with(resolve(Path::new(dir)))
 }
 
 /// Whether Omarchy's own files are under `root`: the pacman hook that refuses a direct system
@@ -1711,12 +1778,12 @@ mod tests {
 
         // Source and Nix build channels take priority and never consult markers.
         assert_eq!(
-            InstallChannel::detect_with("source", Some(&exe), &data_dir, None),
+            InstallChannel::detect_with("source", Some(&exe), &data_dir, None, false),
             InstallChannel::Source
         );
         assert!(!InstallChannel::Source.checks_by_default());
         assert_eq!(
-            InstallChannel::detect_with("nix", Some(&exe), &data_dir, None),
+            InstallChannel::detect_with("nix", Some(&exe), &data_dir, None, false),
             InstallChannel::Nix
         );
         assert!(
@@ -1732,8 +1799,13 @@ mod tests {
             "channel=pacman\nhint=sudo pacman -Syu\n",
         )
         .unwrap();
-        let arch =
-            InstallChannel::detect_with("official", Some(&exe), &data_dir, Some("ID=arch\n"));
+        let arch = InstallChannel::detect_with(
+            "official",
+            Some(&exe),
+            &data_dir,
+            Some("ID=arch\n"),
+            false,
+        );
         assert_eq!(
             arch,
             InstallChannel::Pacman {
@@ -1756,6 +1828,7 @@ mod tests {
             Some(&exe),
             &data_dir,
             Some("ID=omarchy\nID_LIKE=arch\n"),
+            false,
         );
         assert_eq!(
             omarchy,
@@ -1801,7 +1874,7 @@ mod tests {
             "channel=deb\nhint=Install the latest .deb from GitHub Releases\n",
         )
         .unwrap();
-        let deb = InstallChannel::detect_with("official", Some(&exe), &data_dir, None);
+        let deb = InstallChannel::detect_with("official", Some(&exe), &data_dir, None, false);
         assert_eq!(deb, InstallChannel::Deb { custom_hint: None });
         assert!(deb.guidance("0.6.1").summary.contains("sudo apt install"));
         assert!(deb.guidance("0.6.1").summary.contains("dpkg"));
@@ -1809,7 +1882,7 @@ mod tests {
         // Remove package marker and test install.json receipt
         fs::remove_file(share_dir.join("channel")).unwrap();
         assert_eq!(
-            InstallChannel::detect_with("official", Some(&exe), &data_dir, None),
+            InstallChannel::detect_with("official", Some(&exe), &data_dir, None, false),
             InstallChannel::Unmanaged
         );
 
@@ -1826,7 +1899,7 @@ mod tests {
             serde_json::to_vec(&receipt).unwrap(),
         )
         .unwrap();
-        let tarball = InstallChannel::detect_with("official", Some(&exe), &data_dir, None);
+        let tarball = InstallChannel::detect_with("official", Some(&exe), &data_dir, None, false);
         assert_eq!(tarball, InstallChannel::Tarball);
         assert_eq!(
             tarball.guidance("0.6.1").command.as_deref(),
@@ -1835,7 +1908,7 @@ mod tests {
 
         // A verified receipt cannot override an RPM package marker.
         fs::write(share_dir.join("channel"), "channel=rpm\n").unwrap();
-        let rpm = InstallChannel::detect_with("official", Some(&exe), &data_dir, None);
+        let rpm = InstallChannel::detect_with("official", Some(&exe), &data_dir, None, false);
         assert_eq!(rpm, InstallChannel::Rpm);
         assert_eq!(rpm.id(), "rpm");
         assert!(rpm.checks_by_default());
@@ -1845,11 +1918,138 @@ mod tests {
         // Tampered binary hash invalidates receipt -> Unmanaged
         fs::write(&exe, b"#!/bin/sh\necho modified\n").unwrap();
         assert_eq!(
-            InstallChannel::detect_with("official", Some(&exe), &data_dir, None),
+            InstallChannel::detect_with("official", Some(&exe), &data_dir, None, false),
             InstallChannel::Unmanaged
         );
 
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn an_appimage_is_never_taken_for_an_install_sh_or_package_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let mount = temp.path().join("mount");
+        let bin_dir = mount.join("usr/bin");
+        let share_dir = mount.join("usr/share/rex-rune");
+        let data_dir = temp.path().join("data");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&share_dir).unwrap();
+        fs::create_dir_all(data_dir.join("rex-rune")).unwrap();
+        let exe = bin_dir.join("rex-rune");
+        fs::write(&exe, b"#!/bin/sh\necho rex\n").unwrap();
+        let detect = |build, appimage| {
+            InstallChannel::detect_with(build, Some(&exe), &data_dir, None, appimage)
+        };
+
+        // The marker the AppImage carries next to its binary.
+        fs::write(share_dir.join("channel"), "channel=appimage\n").unwrap();
+        assert_eq!(detect("official", false), InstallChannel::AppImage);
+
+        // A verified install.sh receipt for this very file changes nothing, with or without
+        // the marker: the AppImage environment alone is enough.
+        let resolved = fs::canonicalize(&exe).unwrap();
+        let receipt = serde_json::json!({
+            "schema": 1,
+            "path": resolved.to_string_lossy(),
+            "version": "0.6.0",
+            "sha256": hex_sha256(&fs::read(&resolved).unwrap()),
+        });
+        fs::write(
+            data_dir.join("rex-rune/install.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(detect("official", false), InstallChannel::AppImage);
+        fs::remove_file(share_dir.join("channel")).unwrap();
+        assert_eq!(detect("official", false), InstallChannel::Tarball);
+        assert_eq!(detect("official", true), InstallChannel::AppImage);
+        // Nor does a package marker, once the environment places this binary in an AppImage.
+        fs::write(share_dir.join("channel"), "channel=rpm\n").unwrap();
+        assert_eq!(detect("official", true), InstallChannel::AppImage);
+        // A source or Nix build is what it is, wherever it runs.
+        assert_eq!(detect("source", true), InstallChannel::Source);
+        assert_eq!(detect("nix", true), InstallChannel::Nix);
+
+        let channel = InstallChannel::AppImage;
+        assert_eq!(channel.id(), "appimage");
+        assert_eq!(channel.label(), "AppImage");
+        assert!(channel.checks_by_default());
+        let guidance = channel.guidance("0.22.0");
+        assert_eq!(guidance.command, None);
+        assert!(guidance.summary.contains("AppImage"), "{guidance:?}");
+        assert!(guidance.detail.contains("Gear Lever"), "{guidance:?}");
+        assert!(
+            guidance.detail.contains(&format!(
+                "rex-rune-0.22.0-{}.AppImage",
+                std::env::consts::ARCH
+            )),
+            "{guidance:?}"
+        );
+        assert!(!channel.cli_guidance("0.22.0").contains("install.sh"));
+    }
+
+    #[test]
+    fn only_the_appimage_a_binary_runs_from_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let appdir = temp.path().join("mount");
+        fs::create_dir_all(appdir.join("usr/bin")).unwrap();
+        let inside = appdir.join("usr/bin/rex-rune");
+        // On disk, so that both sides resolve alike (macOS's /var is /private/var).
+        fs::write(&inside, b"").unwrap();
+        let outside = temp.path().join("home/.local/bin/rex-rune");
+        let image = OsStr::new("/home/me/Applications/rex-rune.AppImage");
+        let dir = appdir.as_os_str();
+
+        assert!(!in_appimage(None, None, Some(&inside)));
+        assert!(!in_appimage(Some(OsStr::new("")), Some(dir), Some(&inside)));
+        assert!(in_appimage(Some(image), Some(dir), Some(&inside)));
+        // APPIMAGE and APPDIR leak into every program an AppImage starts: an install.sh
+        // binary started from an AppImage terminal is still an install.sh binary.
+        assert!(!in_appimage(Some(image), Some(dir), Some(&outside)));
+        assert!(!in_appimage(Some(image), Some(dir), None));
+        // A stray APPIMAGE without APPDIR places no binary in an AppImage.
+        assert!(!in_appimage(Some(image), None, Some(&inside)));
+        assert!(!in_appimage(
+            Some(image),
+            Some(OsStr::new("")),
+            Some(&inside)
+        ));
+    }
+
+    #[test]
+    fn manifests_with_and_without_appimages_parse() {
+        let without = sample_manifest_json("0.6.1", "0.5.0");
+        let manifest = ReleaseManifest::parse_and_validate(&without).unwrap();
+        assert!(manifest.targets.values().all(|t| t.appimage.is_none()));
+
+        let with_appimage = |name: &str| {
+            let mut value: serde_json::Value = serde_json::from_slice(&without).unwrap();
+            for (target, entry) in value["targets"].as_object_mut().unwrap() {
+                let arch = target.split('-').next().unwrap();
+                entry["appimage"] = serde_json::json!({
+                    "name": name.replace("ARCH", arch),
+                    "size": 34567,
+                    "sha256": "b".repeat(64),
+                });
+            }
+            serde_json::to_vec(&value).unwrap()
+        };
+        let manifest =
+            ReleaseManifest::parse_and_validate(&with_appimage("rex-rune-0.6.1-ARCH.AppImage"))
+                .unwrap();
+        assert_eq!(
+            manifest.targets["aarch64-linux-gnu"]
+                .appimage
+                .as_ref()
+                .map(|a| a.name.as_str()),
+            Some("rex-rune-0.6.1-aarch64.AppImage")
+        );
+        for bad in ["../rex-rune-ARCH.AppImage", "rex-rune-0.6.1-ARCH.tar.gz"] {
+            assert!(
+                ReleaseManifest::parse_and_validate(&with_appimage(bad)).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

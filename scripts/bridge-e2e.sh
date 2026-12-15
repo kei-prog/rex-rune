@@ -100,10 +100,11 @@ other="$([[ "$arch" == x86_64 ]] && echo aarch64 || echo x86_64)"
 for name in "rex-rune-$version-$other-linux-gnu.tar.gz" "rex-linux-$version-$other-linux-gnu.tar.gz" \
     "rex-rune_${version}_amd64.deb" "rex-rune_${version}_arm64.deb" \
     "rex-rune-$version-1.x86_64.rpm" "rex-rune-$version-1.aarch64.rpm" \
-    "rex-rune-bin-$version-1-x86_64.pkg.tar.zst" "rex-rune-bin-$version-1-aarch64.pkg.tar.zst"; do
+    "rex-rune-bin-$version-1-x86_64.pkg.tar.zst" "rex-rune-bin-$version-1-aarch64.pkg.tar.zst" \
+    "rex-rune-$version-x86_64.AppImage" "rex-rune-$version-aarch64.AppImage"; do
     echo "fixture $name" > "$site/$name"
 done
-(cd "$site" && sha256sum -- *.tar.gz *.deb *.rpm *.pkg.tar.zst > SHA256SUMS)
+(cd "$site" && sha256sum -- *.tar.gz *.deb *.rpm *.pkg.tar.zst *.AppImage > SHA256SUMS)
 python3 "$new/scripts/release-manifest.py" --dist "$site" --version "$version" --update-from 0.4.2
 # minisign 2.0.0 generates a post-quantum SLH-DSA key pair unless -E asks for
 # Ed25519, and writes <file>.minisig2 unless -x names <file>.minisig. 0.11 and

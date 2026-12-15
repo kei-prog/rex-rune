@@ -11,6 +11,9 @@ compile_error!(
 );
 
 mod app;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[path = "tooling/devtools.rs"]
+mod devtools;
 mod flight;
 mod frame;
 mod haptics;
@@ -53,15 +56,25 @@ pub mod lazy;
 pub mod login_item;
 pub mod memo;
 pub mod message_dialog;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod motion_gate;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[doc(hidden)]
+pub use devtools::motion_gate;
 pub mod native_view;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod playground;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use devtools::playground;
 pub mod popup;
 pub mod power;
 pub mod present;
 pub mod print;
 pub mod render;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod rewind;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use devtools::rewind;
 pub mod runtime;
 pub mod share;
 pub mod spotlight;
@@ -250,6 +263,7 @@ pub use image::heif_available;
 pub use image::heif_release;
 pub use image::probe_raster;
 pub use image::probe_raster_with_format;
+pub use image::raster_rgba_contain;
 pub use image::raster_rgba_cover;
 pub use image::sanitize_svg;
 pub use image::svg_rgba_with_options;
@@ -353,7 +367,10 @@ pub use platform::web;
 /// only this process's threads.
 #[cfg(target_os = "windows")]
 pub use platform::win32::raise_threads;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub use playground::{Play, Playground, Stage, Step, Story};
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use devtools::playground::Playground;
 pub use popup::{
     CommitOrigin, DismissPhase, FrameRetryState, PopupAction, PopupActionSender, PopupAnchorEdge,
     PopupAnchorRect, PopupConstraintAdjustment, PopupContext, PopupDismissReason, PopupEffect,

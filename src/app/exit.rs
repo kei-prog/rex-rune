@@ -33,6 +33,7 @@ const EXIT_WAIT: Duration = Duration::from_secs(2);
 /// What the process still owes at its end.
 struct Pending {
     sounds: sounds::Shutdown,
+    coord: rex_rune::notify_coord::Coordinator,
     target: Target,
     restart: Restart,
 }
@@ -45,9 +46,15 @@ fn take() -> Option<Pending> {
 }
 
 /// Sets up the end of the process, before the app runs.
-pub(super) fn arm(sounds: sounds::Shutdown, target: Target, restart: Restart) {
+pub(super) fn arm(
+    sounds: sounds::Shutdown,
+    coord: rex_rune::notify_coord::Coordinator,
+    target: Target,
+    restart: Restart,
+) {
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pending {
         sounds,
+        coord,
         target,
         restart,
     });
@@ -85,6 +92,7 @@ impl Pending {
     fn finish(self, restart: bool, hosts: impl FnOnce()) {
         // Stopped first, so a player ends while the hosts do.
         self.sounds.stop();
+        self.coord.unregister();
         hosts();
         self.sounds.finish();
         let binary = self.target.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -300,6 +308,7 @@ mod tests {
         let restarted = log.clone();
         Pending {
             sounds: sounds::Shutdown::default(),
+            coord: Default::default(),
             target: Arc::new(Mutex::new(target.map(PathBuf::from))),
             restart: Box::new(move |binary| {
                 restarted
@@ -353,6 +362,7 @@ mod tests {
         let saw = seen.clone();
         Pending {
             sounds: shutdown,
+            coord: Default::default(),
             target,
             restart: Box::new(|_| panic!("nothing to restart")),
         }

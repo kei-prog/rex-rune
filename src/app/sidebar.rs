@@ -1013,6 +1013,7 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         session_search(s, (width - 16.).max(0.)).mx(8.)
     };
     let p = palette();
+    let translucent = s.background_opacity() < 1.0;
     let mut panel = col()
         .w_full()
         .grow(1.)
@@ -1095,23 +1096,29 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 .pr(6.),
             ),
     );
-    col()
-        .key("sidebar")
-        .fill(rgb(p.surface_rail))
-        .w(width)
-        .h_full()
-        .transition(
-            Transition::move_edge(Edge::Leading)
-                .combined(Transition::opacity())
-                .springs(SpringPair::new(SNAPPY, SNAPPY)),
-        )
-        .child(panel)
-        .child(
-            el().pin(None, Some(0.), Some(0.), Some(0.))
-                .w(1.)
-                .fill(border_subtle())
+    let mut rail = col().key("sidebar").w(width).h_full().transition(
+        Transition::move_edge(Edge::Leading)
+            .combined(Transition::opacity())
+            .springs(SpringPair::new(SNAPPY, SNAPPY)),
+    );
+    if !translucent {
+        rail = rail.fill(rgb(p.surface_rail));
+    } else if p.surface_rail != p.ground {
+        // Replace the translucent window ground with the sidebar's colour while keeping
+        // the window's alpha intact (no double-blending).
+        rail = rail.child(
+            el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                .fill(rgb(p.surface_rail))
+                .blend_mode(rune::BlendMode::SrcAtop)
                 .inert(),
-        )
+        );
+    }
+    rail.child(panel).child(
+        el().pin(None, Some(0.), Some(0.), Some(0.))
+            .w(1.)
+            .fill(border_subtle())
+            .inert(),
+    )
 }
 
 /// The sidebar's resize edge, in the gutter beside it.

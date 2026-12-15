@@ -96,6 +96,38 @@ fn startup_size_prefers_cli_then_saved_size_then_default_and_keeps_the_minimum()
     assert_eq!(options.startup_size(&settings), (640., 480.));
 }
 
+#[test]
+fn background_opacity_flag_clamps_to_its_range_and_refuses_non_numbers() {
+    use clap::Parser;
+    assert_eq!(Options::parse_from(["rex-rune"]).background_opacity, None);
+    for (arg, expected) in [
+        ("0", 0.0),
+        ("0.5", 0.5),
+        ("0.85", 0.85),
+        ("1", 1.0),
+        ("1.5", 1.0),
+        ("-0.2", 0.0),
+    ] {
+        let options =
+            Options::try_parse_from(["rex-rune", &format!("--background-opacity={arg}")]).unwrap();
+        let opacity = options.background_opacity.unwrap();
+        assert!((opacity - expected).abs() < 1e-6, "{arg}");
+    }
+    for args in [
+        &["rex-rune", "--background-opacity", "-0.2"][..],
+        &["rex-rune", "--background-opacity=-0.2"][..],
+    ] {
+        let options = Options::try_parse_from(args).unwrap();
+        assert_eq!(options.background_opacity, Some(0.0), "{args:?}");
+    }
+    for invalid in ["NaN", "inf", "-inf", "opaque", ""] {
+        assert!(
+            Options::try_parse_from(["rex-rune", "--background-opacity", invalid]).is_err(),
+            "must reject {invalid:?}"
+        );
+    }
+}
+
 const SESSION: &str = "session:00000000-0000-0000-0000-000000000001";
 
 fn ticket(session: &str, block: &str, expires_in_ms: u64) -> session::DataTicket {

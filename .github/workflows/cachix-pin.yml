@@ -33,7 +33,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-8vcpu' || 'ubuntu-24.04' }}
+          - runner: ubuntu-24.04
             system: x86_64-linux
           - runner: ubuntu-24.04-arm
             system: aarch64-linux

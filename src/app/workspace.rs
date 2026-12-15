@@ -171,8 +171,9 @@ pub struct Workspace {
     /// any close sent with a hold. It keeps Undo close offered while the Undo Close time
     /// limit is Off, and only time changes it.
     pub(super) undo_until: HashMap<HostId, std::time::Instant>,
-    /// Whether the desktop shows what is behind a rounded window's corners
-    /// (`platform::chrome::composited`), as last asked. Only Rounded window corners reads it.
+    /// Whether the desktop shows what is behind the window where it draws nothing
+    /// (`platform::chrome::composited`), as last asked. Only Rounded window corners and
+    /// Background opacity read it.
     pub window_composited: bool,
     /// The blink of the cursor that has the keyboard, steady unless Blink speed is set.
     pub cursor_blink: super::cursor_blink::CursorBlink,
@@ -221,6 +222,8 @@ pub struct Workspace {
     /// Last resize awaiting the one-second settle delay before saving preferences.
     pub resized: Option<std::time::Instant>,
     pub sidebar: rune_kit::PaneState,
+    /// Optional `--background-opacity` override for this launch; cleared when changed in Settings.
+    launch_background_opacity: Option<f32>,
     pub fonts: super::font_picker::FontState,
     pub title: String,
     #[cfg(test)]
@@ -255,6 +258,8 @@ pub struct Workspace {
     pub unseen_bells: HashSet<(HostId, String)>,
     pub activity_epochs: HashMap<HostId, u64>,
     pub notifier: Option<Notifier>,
+    pub notify_coord: rex_rune::notify_coord::Coordinator,
+    pub last_published_seen: rex_rune::notify_coord::SeenSnapshot,
     pub sounds: super::sounds::Sounds,
     pub sound_health: super::sounds::Health,
     /// Notifications headless tests would have sent.
@@ -350,6 +355,7 @@ impl Workspace {
     ) -> Self {
         let mut fonts = super::font_picker::FontState::new(&options, &settings);
         fonts.terminal = terminal_family;
+        let launch_background_opacity = options.background_opacity;
         let explicit_endpoint = options.endpoint.as_deref().or(env_endpoint);
         let explicit_launch =
             explicit_endpoint.is_some() || options.session.is_some() || options.creates_session();
@@ -498,6 +504,7 @@ impl Workspace {
             viewport: [1440., 900.],
             resized: None,
             sidebar,
+            launch_background_opacity,
             fonts,
             title: "Rex".into(),
             #[cfg(test)]
@@ -524,6 +531,10 @@ impl Workspace {
             unseen_bells: HashSet::new(),
             activity_epochs: HashMap::new(),
             notifier: None,
+            // Only native app startup joins the runtime directory. Headless windows
+            // remain independent unless a test explicitly supplies a private one.
+            notify_coord: rex_rune::notify_coord::Coordinator::isolated(),
+            last_published_seen: Default::default(),
             sounds: Default::default(),
             sound_health: Default::default(),
             outbox: Vec::new(),
@@ -695,6 +706,7 @@ impl Workspace {
         self.shared_hosts.last_reconciled.remove(&id);
         self.shared_hosts.last_host_id.remove(&id);
         self.forget_host_prompts(id);
+        self.sync_presence();
     }
 
     /// Stop connecting to saved host `index` and drop it from the workspace. Its server, its
@@ -1260,17 +1272,24 @@ impl Workspace {
             && self.window_composited
     }
 
-    /// Asks the desktop again whether rounded corners can show what is behind them. A
+    /// Whether the window is made able to show the desktop behind it: rounded corners or a
+    /// background opacity below 100% asked for where Rex can draw either.
+    pub fn window_transparent(&self) -> bool {
+        transparent_window(&self.settings, self.launch_background_opacity)
+    }
+
+    /// Asks the desktop again whether the window can show what is behind it. A
     /// compositing manager can start or stop while Rex runs, so this is asked whenever the
     /// window comes forward, and only while the setting is on.
     pub fn check_compositing(&mut self) {
-        if super::platform::chrome::ROUND_WINDOW && self.settings.interface.rounded_window_corners {
+        if self.window_transparent() {
             self.window_composited = super::platform::chrome::composited();
         }
     }
 
     pub fn window_focus(&mut self, focused: bool) {
         self.window_focused = focused;
+        self.sync_presence();
         self.bindings.sequence.clear();
         if focused {
             self.reload_shortcuts();
@@ -1581,6 +1600,48 @@ impl Workspace {
                 .min(self.viewport[1] / 480.)
                 .max(1.),
         )
+    }
+
+    /// The background opacity asked for: this launch's `--background-opacity`, else the
+    /// saved one (`0.0..=1.0`).
+    pub fn background_opacity_setting(&self) -> f32 {
+        opacity_setting(&self.settings, self.launch_background_opacity)
+    }
+
+    /// The background opacity asked for, in whole percent, as Settings shows it.
+    pub fn background_opacity_percent(&self) -> i32 {
+        (self.background_opacity_setting() * 100.).round() as i32
+    }
+
+    /// The opacity the window's background is drawn with: what was asked for where the
+    /// desktop shows what is behind the window, and opaque everywhere else (X11 without a
+    /// compositing manager, macOS and Windows), where a translucent fill would only darken.
+    pub fn background_opacity(&self) -> f32 {
+        if super::platform::chrome::TRANSLUCENT_WINDOW && self.window_composited {
+            self.background_opacity_setting()
+        } else {
+            1.
+        }
+    }
+
+    /// Steps Background opacity (`step` -1 or 1) to the next multiple of 5% below or above
+    /// the value asked for, unrounded, or back to 100% (`step` 0), saves it and ends this
+    /// launch's `--background-opacity`.
+    pub fn change_background_opacity(&mut self, step: i32, tx: &mut Tx) {
+        // In steps of 5%, with a little slack so a saved 0.85 counts as exactly 85%.
+        let steps = self.background_opacity_setting() * 20.;
+        let percent = match step.signum() {
+            0 => 100,
+            1 => ((steps + 1e-3).floor() as i32 + 1) * 5,
+            _ => ((steps - 1e-3).ceil() as i32 - 1) * 5,
+        }
+        .clamp(0, 100);
+        self.launch_background_opacity = None;
+        self.settings.interface.background_opacity = percent as f32 / 100.;
+        self.save();
+        tx.set_window_transparent(self.window_transparent());
+        self.check_compositing();
+        tx.instant();
     }
 
     pub fn change_ui_scale(&mut self, step: i32, tx: &mut Tx) {
@@ -1927,6 +1988,10 @@ impl Workspace {
         TermColors::of(self.term_theme.as_ref(), &self.chrome.palette)
             .with_selection(super::term::SelectionLook::of(&self.settings.terminal))
             .with_program_background(self.settings.terminal.keep_program_background)
+            .with_transparent_cell_bg(
+                self.background_opacity() < 1.0 && self.settings.interface.background_opacity_cells,
+            )
+            .with_translucent_window(self.background_opacity() < 1.0)
     }
 
     /// Declare the theme the user chose, `choice`, from now on, on every host, and remember
@@ -2035,6 +2100,7 @@ impl Workspace {
     /// on, so it ends here rather than at the next key: switching away and back must not bring
     /// back a mode nobody entered again.
     pub fn update_visibility(&mut self) {
+        self.sync_presence();
         self.cancel_rearrange();
         self.revalidate_key_modes();
         self.sync_merged();
@@ -4077,6 +4143,24 @@ impl Workspace {
 
 /// The window's title, for task switchers: the tab on screen, then its session and host.
 /// Until a session is chosen it is the app's name and the host.
+/// The background opacity asked for: `launch` (`--background-opacity`) while it lasts, else
+/// the saved one.
+pub(super) fn opacity_setting(settings: &Settings, launch: Option<f32>) -> f32 {
+    rex_rune::settings::interface::normalize_background_opacity(
+        launch.unwrap_or(settings.interface.background_opacity),
+    )
+}
+
+/// Whether the window should be able to show the desktop behind it: rounded corners or a
+/// background opacity below 100%, where Rex can draw them. Read at launch to create the window
+/// and after either setting changes.
+pub(super) fn transparent_window(settings: &Settings, launch: Option<f32>) -> bool {
+    let chrome = super::platform::chrome::ROUND_WINDOW && settings.interface.rounded_window_corners;
+    let see_through =
+        super::platform::chrome::TRANSLUCENT_WINDOW && opacity_setting(settings, launch) < 1.;
+    chrome || see_through
+}
+
 fn window_title(tab: Option<&str>, session: Option<&str>, host: &str) -> String {
     match (tab, session) {
         (Some(tab), Some(session)) => format!("{tab} - {session} · {host}"),

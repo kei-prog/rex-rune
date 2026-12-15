@@ -471,10 +471,19 @@ fn socket_from_status(stdout: &str) -> Option<String> {
 // A login banner can precede the command. Look for the byte we sent, not just any output.
 const ECHO: u8 = 0;
 
-/// How a forward's `ssh` stays up: `Cat` runs `cat` on the host, which ends when this
-/// process's end of its stdin closes, so a client that dies without dropping the tunnel takes
-/// the forward with it; `NoCommand` (`-N`), what the official client uses, is for a host that
-/// runs no commands, such as a Rex gateway.
+/// The command that holds a forward up and echoes [`ECHO`]: the host's own `cat`, which ends
+/// when its input does. The login shell runs the command after its startup files, and an alias
+/// or function they define for `cat` (fish reads its config for every command, so
+/// `alias cat=bat` applies) can hold the byte back until its input ends (#402). Given only
+/// `sh -c`, the login shell runs `sh`, which reads no startup files and whose `exec` finds
+/// `cat` on the `PATH`. Single quotes mean the same in sh, bash, zsh, fish, csh and tcsh;
+/// `command cat` is not a csh command, and `/bin/cat` is missing on NixOS.
+const HOLD: &str = "sh -c 'exec cat'";
+
+/// How a forward's `ssh` stays up: `Cat` runs `cat` on the host ([`HOLD`]), which ends when
+/// this process's end of its stdin closes, so a client that dies without dropping the tunnel
+/// takes the forward with it; `NoCommand` (`-N`), what the official client uses, is for a host
+/// that runs no commands, such as a Rex gateway.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
     Cat,
@@ -610,7 +619,7 @@ impl Tunnel {
         // behind. Without a command (`-N`) that guard is gone, and only dropping the tunnel
         // ends the forward.
         if hold == Hold::Cat {
-            cmd.arg("cat");
+            cmd.arg(HOLD);
         }
         let child = cmd
             .stdin(Stdio::piped())
@@ -1352,7 +1361,7 @@ for arg in "$@"; do
 done
 echo "$hold" >> '{log}'
 ln -sf '{server}' "${{forward%%:*}}"
-if [ "$last" = cat ]; then
+if [ "$last" = "sh -c 'exec cat'" ]; then
   # A login banner and a working local socket are not proof that cat ran.
   echo "Welcome"
   sleep 0.3
@@ -1417,6 +1426,79 @@ exit 255
                 .lines()
                 .count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_login_shell_that_makes_cat_buffer_still_echoes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("server.sock");
+        let _listener = tokio::net::UnixListener::bind(&server).unwrap();
+        let argv = dir.path().join("argv.log");
+        let ssh = dir.path().join("login-ssh");
+        // The login shell runs the command line with a `cat` function that holds its output
+        // until its input ends, as fish's `alias cat=bat` does (#402).
+        fake_tool::write(
+            &ssh,
+            &format!(
+                r#"#!/bin/sh
+for last in "$@"; do :; done
+case "$last" in
+  "rex server status --json --autostart=false") printf '{{"endpoint":"unix:///run/rex/server.sock"}}\n'; exit 0 ;;
+esac
+printf '%s\n' "$@" > '{argv}'
+forward=""; prev=""
+for arg in "$@"; do
+  [ "$prev" = "-L" ] && forward="$arg"
+  prev="$arg"
+done
+ln -sf '{server}' "${{forward%%:*}}"
+exec sh -c 'cat() {{ held=$(command cat); printf "%s" "$held"; }}; eval "$1"' login "$last"
+"#,
+                argv = argv.display(),
+                server = server.display(),
+            ),
+        );
+        let target = Target::parse("ssh://me@box").unwrap().unwrap();
+        let tunnels = dir.path().join("tunnels");
+        let tunnel = Tunnel::open_with(&target, ssh.as_os_str(), None, Some(&tunnels))
+            .await
+            .unwrap();
+        assert!(tunnel.echoed.load(Ordering::Acquire));
+        let forward = format!("{}:/run/rex/server.sock", tunnel.local.display());
+        assert_eq!(
+            std::fs::read_to_string(&argv)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "UpdateHostKeys=no",
+                "-T",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "StreamLocalBindUnlink=yes",
+                "-L",
+                &forward,
+                "--",
+                "me@box",
+                "sh -c 'exec cat'",
+            ]
         );
     }
 

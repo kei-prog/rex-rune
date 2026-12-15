@@ -65,7 +65,12 @@ use windows::{
 #[cfg(not(target_arch = "wasm32"))]
 mod presenter;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use presenter::Presenter;
+pub(crate) use presenter::{Presenter, register_file_dialog};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use presenter::file_dialog_hook_registered;
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn register_file_dialog() {}
 mod tx;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +129,7 @@ pub struct FileDialogOptions {
 }
 impl Default for FileDialogOptions {
     fn default() -> Self {
+        register_file_dialog();
         Self {
             title: String::new(),
             directory: None,
@@ -210,6 +216,7 @@ impl FileDialogOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileDialogKind { Open, Save, Folder }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl FileDialogKind {
     fn name(self) -> &'static str { match self { Self::Open => "open", Self::Save => "save", Self::Folder => "folder" } }
 }
@@ -252,7 +259,10 @@ impl FileDialogs {
     /// `pollster::block_on`) deadlocks Cocoa's dialog presentation. On Linux, `open`,
     /// `open_files` and `save` return an error when the desktop has no XDG portal FileChooser.
     #[cfg(feature = "native-file-dialog")]
-    pub fn native() -> Self { Self(Backend::Native) }
+    pub fn native() -> Self {
+        register_file_dialog();
+        Self(Backend::Native)
+    }
     pub fn scripted(responses: impl IntoIterator<Item = ScriptedFileDialog>) -> Self {
         let entries = responses.into_iter().map(|r| ScriptedEntry {
             kind: r.kind,
@@ -716,6 +726,7 @@ impl DialogState {
 }
 
 impl Pending {
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         if let Some(photos) = &self.photos { return photos.to_json(); }
         let o = &self.options;

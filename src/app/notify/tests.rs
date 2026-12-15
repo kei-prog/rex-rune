@@ -3,6 +3,7 @@ use rex_rune::connection::activity::ProgramState::*;
 
 fn note(window: &str, kind: Kind) -> Note {
     Note {
+        note_gen: None,
         summary: window.into(),
         body: String::new(),
         kind,
@@ -12,6 +13,42 @@ fn note(window: &str, kind: Kind) -> Note {
             window: Some(window.into()),
         }),
     }
+}
+
+#[test]
+fn a_peer_sees_the_tab_during_send_and_a_late_wake_spares_a_reused_id() {
+    use rex_rune::notify_coord::{Coordinator, SeenSnapshot, Server};
+    let dir = tempfile::tempdir().unwrap();
+    let sender = Coordinator::in_dir(dir.path());
+    let viewer = Coordinator::in_dir(dir.path());
+    let server = Server::new(&Default::default(), "host");
+    let mut seen = SeenSnapshot::default();
+    seen.add(&server, "session", "one", std::iter::empty());
+    let send = |out: &mut Outbox, state| {
+        let mut n = note("one", Kind::Activity(state));
+        n.note_gen = sender
+            .claim_activity(server.activity("session", "one", state), true, false)
+            .note_gen;
+        assert!(n.note_gen.is_some());
+        out.execute(Command::Send(n));
+    };
+    let mut out = Outbox::default();
+    out.ledger.coord = sender.clone();
+    let peer = viewer.clone();
+    let front = seen.clone();
+    out.during_send = Some(Box::new(move || {
+        peer.publish(&front);
+        peer.publish(&SeenSnapshot::default());
+    }));
+    send(&mut out, Blocked);
+    assert_eq!(out.closed, [1]);
+    send(&mut out, Error);
+    viewer.dismiss(&seen);
+    send(&mut out, Done);
+    assert_eq!(out.sent.last().unwrap().1, 2);
+    out.wake();
+    assert_eq!(out.closed, [1]);
+    assert_eq!(out.ledger.remembered(), 1);
 }
 
 #[test]
@@ -40,6 +77,40 @@ fn a_refused_close_is_not_trouble_but_an_unanswered_one_is() {
     assert_eq!(out.closed.len(), 3);
     out.execute(Command::Seen(n.target.unwrap()));
     assert_eq!(out.closed.len(), 3, "and the rest are not tried later");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_record_after_a_wake_is_retried_without_another_datagram() {
+    use rex_rune::notify_coord::{Coordinator, SeenSnapshot, Server};
+    let dir = tempfile::tempdir().unwrap();
+    let sender = Coordinator::in_dir(dir.path());
+    let viewer = Coordinator::in_dir(dir.path());
+    let server = Server::new(&Default::default(), "host");
+    let mut n = note("one", Kind::Activity(Blocked));
+    n.note_gen = sender
+        .claim_activity(server.activity("session", "one", Blocked), true, false)
+        .note_gen;
+    let mut out = Outbox::default();
+    out.ledger.coord = sender;
+    out.execute(Command::Send(n));
+    let mut front = SeenSnapshot::default();
+    front.add(&server, "session", "one", std::iter::empty());
+    viewer.publish(&front);
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("notifications-v1/state.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    out.wake();
+    assert!(out.closed.is_empty());
+    drop(lock);
+    let now = tokio::time::Instant::now();
+    wait_for_dismissal(None, out.ledger.retry_at).await;
+    assert_eq!(now.elapsed(), std::time::Duration::from_millis(250));
+    out.wake();
+    assert_eq!(out.closed, [1]);
+    assert!(out.ledger.retry_at.is_none());
 }
 
 #[test]

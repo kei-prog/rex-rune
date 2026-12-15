@@ -4,6 +4,7 @@
 //! `laptop`, the saved host on this user's own socket ("home"). Both workers' commands are
 //! captured, so a test sees everything that would reach either server.
 use super::key_mode_tests::ctrl;
+use super::mock_rex_tests::MockRex;
 use super::*;
 use crate::app::{
     actions::{self, Kind, Scope, Unreachable},
@@ -1201,6 +1202,8 @@ struct Fake {
     /// Take keymap requests but answer none until this is cleared.
     hold: Arc<std::sync::atomic::AtomicBool>,
     events: tokio::sync::mpsc::UnboundedSender<Value>,
+    /// Stopped and joined when this drops (#404).
+    _server: MockRex,
 }
 
 impl Fake {
@@ -1209,16 +1212,10 @@ impl Fake {
         use futures_util::{SinkExt, StreamExt};
         use std::sync::atomic::Ordering;
         use tokio_tungstenite::tungstenite::{Message, handshake::server::Response};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Value>();
-        let fake = Self {
-            endpoint: format!("http://{}", listener.local_addr().unwrap()),
-            hash: Arc::new(std::sync::Mutex::new("h1".into())),
-            hold: Default::default(),
-            events,
-        };
-        let (hash, hold) = (fake.hash.clone(), fake.hold.clone());
+        let hash = Arc::new(std::sync::Mutex::new(String::from("h1")));
+        let hold = Arc::<std::sync::atomic::AtomicBool>::default();
+        let (served_hash, served_hold) = (hash.clone(), hold.clone());
         let answer = move |asked: &Value, hash: &str| {
             let mut reply = KeymapResponse {
                 bindings: config.clone(),
@@ -1241,70 +1238,69 @@ impl Fake {
             reply.config.instance_id = "fake".into();
             reply
         };
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
+        let server = MockRex::serve(move |listener| async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(tcp, |_: &_, mut response: Response| {
+                    let name = "rex.control.v1".parse().unwrap();
+                    response
+                        .headers_mut()
+                        .insert("Sec-WebSocket-Protocol", name);
+                    Ok(response)
+                })
+                .await
                 .unwrap();
-            runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let Ok((tcp, _)) = listener.accept().await else {
-                    return;
-                };
-                let mut ws =
-                    tokio_tungstenite::accept_hdr_async(tcp, |_: &_, mut response: Response| {
-                        let name = "rex.control.v1".parse().unwrap();
-                        response
-                            .headers_mut()
-                            .insert("Sec-WebSocket-Protocol", name);
-                        Ok(response)
-                    })
-                    .await
-                    .unwrap();
-                let text = |value: Value| Message::Text(value.to_string().into());
-                let _hello = ws.next().await;
-                let welcome = json!({"type": "welcome", "protocol": "rex.control.v1",
-                    "api_revision": 21, "limits": {"max_message_bytes": 65536},
-                    "client": {"id": "client:test", "reconnect_token": "test-token"}});
-                ws.send(text(welcome)).await.unwrap();
-                loop {
-                    tokio::select! {
-                        frame = ws.next() => {
-                            let Some(Ok(Message::Text(frame))) = frame else {
-                                return;
-                            };
-                            let request: Value = serde_json::from_str(&frame).unwrap();
-                            let payload = match request["method"].as_str().unwrap_or_default() {
-                                "session.bootstrap" => {
-                                    json!(rexrs::api::session::BootstrapResponse {
-                                        client_id: "client:test".into(),
-                                        ..Default::default()
-                                    })
-                                }
-                                "client.keymap" => {
-                                    while hold.load(Ordering::SeqCst) {
-                                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                                    }
-                                    json!(answer(&request["payload"], &hash.lock().unwrap()))
-                                }
-                                _ => json!({}),
-                            };
-                            let reply = json!({"type": "response", "id": request["id"],
-                                "seq": 10, "payload": payload});
-                            if ws.send(text(reply)).await.is_err() {
-                                return;
+            let text = |value: Value| Message::Text(value.to_string().into());
+            let _hello = ws.next().await;
+            let welcome = json!({"type": "welcome", "protocol": "rex.control.v1",
+                "api_revision": 21, "limits": {"max_message_bytes": 65536},
+                "client": {"id": "client:test", "reconnect_token": "test-token"}});
+            ws.send(text(welcome)).await.unwrap();
+            loop {
+                tokio::select! {
+                    frame = ws.next() => {
+                        let Some(Ok(Message::Text(frame))) = frame else {
+                            return;
+                        };
+                        let request: Value = serde_json::from_str(&frame).unwrap();
+                        let payload = match request["method"].as_str().unwrap_or_default() {
+                            "session.bootstrap" => {
+                                json!(rexrs::api::session::BootstrapResponse {
+                                    client_id: "client:test".into(),
+                                    ..Default::default()
+                                })
                             }
+                            "client.keymap" => {
+                                while served_hold.load(Ordering::SeqCst) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                                }
+                                json!(answer(&request["payload"], &served_hash.lock().unwrap()))
+                            }
+                            _ => json!({}),
+                        };
+                        let reply = json!({"type": "response", "id": request["id"],
+                            "seq": 10, "payload": payload});
+                        if ws.send(text(reply)).await.is_err() {
+                            return;
                         }
-                        Some(event) = receiver.recv() => {
-                            if ws.send(text(event)).await.is_err() {
-                                return;
-                            }
+                    }
+                    Some(event) = receiver.recv() => {
+                        if ws.send(text(event)).await.is_err() {
+                            return;
                         }
                     }
                 }
-            });
+            }
         });
-        fake
+        Self {
+            endpoint: server.endpoint.clone(),
+            hash,
+            hold,
+            events,
+            _server: server,
+        }
     }
 
     /// The server's config changes to one with `hash`; its new keymap is held back or not.

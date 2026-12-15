@@ -486,6 +486,7 @@ fn pane_card(
     toasts: &mut Option<Toasts>,
 ) -> (El, Option<[f32; 2]>) {
     let floating = layers::layer_of(window, block).is_some_and(layers::floating);
+    let translucent = s.background_opacity() < 1.0 && !floating;
     let flat = card_bleed || cx.id.is_some() && !floating;
     let compact = s.settings.pane_density == PaneDensity::Compact;
     let bleed = !floating && (flat || compact);
@@ -529,7 +530,6 @@ fn pane_card(
         .key(format!("pane:{block}"))
         .absolute(rect[0], rect[1])
         .size(rect[2], rect[3])
-        .fill(rgb(card()))
         .motion(SNAPPY)
         // Cards appear and leave at once (a tab or session switch never crossfades terminals);
         // only a card that stays springs to its new place.
@@ -554,6 +554,18 @@ fn pane_card(
             s.drop_hover = None;
             s.drop_files(&drop_id, paths);
         });
+    if !translucent {
+        c = c.fill(rgb(card()));
+    } else if card() != ground() {
+        c = c.child(
+            el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                .fill(rgb(card()))
+                .blend_mode(rune::BlendMode::SrcAtop)
+                .instant_changes()
+                .motion(STILL)
+                .inert(),
+        );
+    }
     let top = pane_header::clearance_in(cx.area, rect);
     let reveal = s.settings.pane_header == PaneHeader::OnHover && !searching;
     if reveal {
@@ -1020,22 +1032,43 @@ fn pane_card(
                 } else {
                     [0.; 4]
                 };
-                pane_focus::veil(block, fill, inset, [crown, crown, radius, radius])
+                let veil = pane_focus::veil(block, fill, inset, [crown, crown, radius, radius]);
+                // Over a translucent background the veil fades what is drawn and leaves the
+                // background's opacity as it is.
+                if translucent {
+                    veil.blend_mode(rune::BlendMode::SrcAtop)
+                } else {
+                    veil
+                }
             });
             let (body, top, side, lead, foot) = if fill == card() {
                 (col().w_full().px(pad_x).pb(pad_y), pad_y, pad_x, 0., pad_y)
             } else {
+                let mut body = col()
+                    .self_stretch()
+                    .mx(edge)
+                    .mb(edge)
+                    .mt(above)
+                    .px((pad_x - edge).max(0.))
+                    .pb((pad_y - edge).max(0.))
+                    .corners([crown, crown, radius, radius])
+                    .continuous_corners();
+                if translucent {
+                    body = body.child(
+                        el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                            .corners([crown, crown, radius, radius])
+                            .continuous_corners()
+                            .fill(rgb(fill))
+                            .blend_mode(rune::BlendMode::SrcAtop)
+                            .instant_changes()
+                            .motion(STILL)
+                            .inert(),
+                    );
+                } else {
+                    body = body.fill(rgb(fill));
+                }
                 (
-                    col()
-                        .self_stretch()
-                        .mx(edge)
-                        .mb(edge)
-                        .mt(above)
-                        .px((pad_x - edge).max(0.))
-                        .pb((pad_y - edge).max(0.))
-                        .corners([crown, crown, radius, radius])
-                        .continuous_corners()
-                        .fill(rgb(fill)),
+                    body,
                     (pad_y - above).max(0.),
                     edge + (pad_x - edge).max(0.),
                     above,
@@ -1079,7 +1112,17 @@ fn pane_card(
                         ]);
                     }
                     content
-                        .child(find::apron(block, t, pane, fill))
+                        .child(find::apron(
+                            block,
+                            t,
+                            pane,
+                            fill,
+                            if translucent {
+                                s.background_opacity()
+                            } else {
+                                1.
+                            },
+                        ))
                         .child(find::bar(s, block, &key, edit, t, pane))
                 }
                 None => content,
@@ -1562,7 +1605,9 @@ pub fn area(s: &Workspace, px: f32, toasts: &mut Option<Toasts>) -> El {
             outline.border(1., border_subtle())
         };
         let (body, front) = slot_area(s, cx, body, &m, toasts);
-        let card = el()
+        let translucent = s.background_opacity() < 1.0;
+        let card_color = card();
+        let mut slot = el()
             .key(format!("slot:{}", id.0))
             .absolute(rect[0], rect[1])
             .size(rect[2], rect[3])
@@ -1571,8 +1616,20 @@ pub fn area(s: &Workspace, px: f32, toasts: &mut Option<Toasts>) -> El {
             .radius(radius)
             .continuous_corners()
             .clip_rounded(radius)
-            .fill(rgb(card()))
-            .on_press(move |s: &mut Workspace, tx: &mut Tx| s.focus_slot(id, tx))
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| s.focus_slot(id, tx));
+        if !translucent {
+            slot = slot.fill(rgb(card_color));
+        } else if card_color != ground() {
+            slot = slot.child(
+                el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                    .fill(rgb(card_color))
+                    .blend_mode(rune::BlendMode::SrcAtop)
+                    .instant_changes()
+                    .motion(STILL)
+                    .inert(),
+            );
+        }
+        let card = slot
             .child(body)
             .child(slot_header(
                 s,
@@ -1908,8 +1965,14 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32, m: &Metr
         } else {
             3.
         })
-        .center_y()
-        .fill(rgb(surface))
+        .center_y();
+    // Under a translucent window the header keeps the window's opacity, as its slot does.
+    let header = if s.background_opacity() < 1. {
+        header.child(see_through(surface, 0., 0.))
+    } else {
+        header.fill(rgb(surface))
+    };
+    let header = header
         .on_hover_change(move |s: &mut Workspace, inside, _| {
             if inside {
                 s.slots.hovered_header = Some(id);

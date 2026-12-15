@@ -39,15 +39,17 @@ impl RuntimeCore {
             }
             self.marks.clear();
             self.paint.icon_aprons.clear();
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
             self.surfaces.clear();
             self.paint.clear_materials();
             self.paint.clear_web_images();
             self.paint.clear_native_views();
             self.paint.clear_dot_cycles();
-            self.hit.clear_frame_hits();
+            self.hit.clear_frame_hits(retry);
             self.hit.clear_help_hits();
             self.clear_drop_hits();
+            self.hit.sync_pending_packed_seq();
             self.motion.reset_loops_active();
             self.paint.scale_frame = None;
             self.paint.videos_active = false;
@@ -267,6 +269,8 @@ impl RuntimeCore {
         self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.paint.layer_scratch = layers;
         self.finish_retained_paint();
+        self.hit
+            .finish_frame_packed_hits(self.tree.nodes_gen(), self.commit.commit_gen());
         let was_built = self.tree.built && self.tree.built_matches();
         let hit_changed = self.update_hit_geom_gens(was_built) || self.paint.has_active_retained_layers();
         // A moving chip can enter a stationary pointer. Re-evaluate against this frame's

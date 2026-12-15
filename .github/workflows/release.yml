@@ -14,16 +14,16 @@ concurrency:
 
 jobs:
   release-tools:
-    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install release test tools
-        run: sudo apt-get update && sudo apt-get install -y minisign dpkg
+        run: sudo apt-get update && sudo apt-get install -y minisign dpkg squashfs-tools desktop-file-utils
       - name: Manifest, package payload and throwaway-key signing tests
         run: python3 scripts/test-release.py
 
   install-script:
-    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -53,7 +53,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-8vcpu' || 'ubuntu-24.04' }}
+          - runner: ubuntu-24.04
             arch: x86_64
           - runner: ubuntu-24.04-arm
             arch: aarch64
@@ -63,7 +63,7 @@ jobs:
       - name: Native build and runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config dpkg-dev desktop-file-utils libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers
+          sudo apt-get install -y build-essential pkg-config dpkg-dev desktop-file-utils libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers squashfs-tools
       # No Actions cache in a release build, the toolchains included.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
@@ -108,9 +108,18 @@ jobs:
           mkdir nfpm-bin
           tar -xzf "$archive" -C nfpm-bin nfpm
           echo "$RUNNER_TEMP/nfpm-bin" >> "$GITHUB_PATH"
+      # AppImage/type2-runtime's static runtime, pinned by tag and SHA-256 in
+      # scripts/appimage_runtime.py, which refuses any other file and is checked again
+      # by package-release.py before it is used.
+      - name: Fetch pinned AppImage runtime
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          python3 scripts/appimage_runtime.py --arch "$ARCH" --output "$RUNNER_TEMP/appimage-runtime"
+          echo "REX_APPIMAGE_RUNTIME=$RUNNER_TEMP/appimage-runtime" >> "$GITHUB_ENV"
       - name: Package
         run: |
-          python3 scripts/package-release.py --deb --rpm
+          python3 scripts/package-release.py --deb --rpm --appimage
           desktop-file-validate resources/dev.shuv.rex-rune.desktop
           # The second tarball is for the updater inside 0.7.x clients, which knows the client
           # as rex-linux: check it against that updater's rules.
@@ -132,6 +141,41 @@ jobs:
           bash "$package/scripts/install-desktop.sh" --uninstall
           test ! -e "$XDG_BIN_HOME/rex-rune"
           test ! -e "$XDG_DATA_HOME/rex-rune/install.json"
+      - name: Test the AppImage without FUSE or root, in a temporary home
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          appimage="$PWD/dist/rex-rune-$version-$ARCH.AppImage"
+          test -x "$appimage"
+          export HOME="$RUNNER_TEMP/appimage-test"
+          export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache"
+          export TMPDIR="$HOME/tmp"
+          mkdir -p "$HOME" "$TMPDIR"
+          test "$(id -u)" != 0
+          test "$("$appimage" --appimage-extract-and-run --version)" = "rex-rune $version"
+          cd "$HOME"
+          "$appimage" --appimage-extract > /dev/null
+          root="$HOME/squashfs-root"
+          test "$("$root/AppRun" --version)" = "rex-rune $version"
+          test "$(readlink "$root/usr/bin/rex-linux")" = rex-rune
+          test "$("$root/usr/bin/rex-linux" --version)" = "rex-linux $version"
+          test "$(cat "$root/usr/share/rex-rune/channel")" = channel=appimage
+          desktop-file-validate "$root/dev.shuv.rex-rune.desktop"
+          desktop-file-validate "$root/usr/share/applications/dev.shuv.rex-rune.desktop"
+          grep -qx "X-AppImage-Version=$version" "$root/dev.shuv.rex-rune.desktop"
+          for size in 32 128 256; do
+            test -s "$root/usr/share/icons/hicolor/${size}x${size}/apps/dev.shuv.rex-rune.png"
+          done
+          test -s "$root/dev.shuv.rex-rune.png" && test -s "$root/.DirIcon"
+          if grep -q LD_LIBRARY_PATH "$root/AppRun"; then echo 'AppRun must not set LD_LIBRARY_PATH'; exit 1; fi
+          # The host's graphics, windowing, font and C libraries are used: none is bundled.
+          test -z "$(find "$root" -name '*.so*' -print -quit)"
+          ldd "$root/usr/bin/rex-rune" | tee "$RUNNER_TEMP/appimage-ldd.txt"
+          if grep -v -E '^\s*(linux-vdso|/lib/ld-linux|/lib64/ld-linux|lib(c|m|gcc_s)\.so)' "$RUNNER_TEMP/appimage-ldd.txt" | grep -q .; then
+            echo 'rex-rune links more than the C runtime directly'; exit 1
+          fi
+          if grep "$root" "$RUNNER_TEMP/appimage-ldd.txt"; then echo 'a library resolved inside the AppImage'; exit 1; fi
       - name: Take over real rex-linux 0.7.5 installs (tarball and .deb), in a temporary home
         env:
           ARCH: ${{ matrix.arch }}
@@ -185,12 +229,13 @@ jobs:
             dist/*.tar.gz
             dist/*.deb
             dist/*.rpm
+            dist/*.AppImage
           if-no-files-found: error
 
   rpm-tests:
     name: rpm-tests (${{ matrix.distro }})
     needs: build
-    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -237,7 +282,7 @@ jobs:
 
   arch-package:
     needs: build
-    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -286,13 +331,14 @@ jobs:
             dist/*.tar.gz
             dist/*.deb
             dist/*.rpm
+            dist/*.AppImage
             dist/install.sh
             dist/*.pkg.tar.zst
 
   manual-signing-test:
     if: github.event_name == 'workflow_dispatch'
     needs: [build, arch-package, arch-tests, rpm-tests, release-tools, install-script]
-    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -308,7 +354,7 @@ jobs:
         id: metadata
         run: |
           cp packaging/install/install.sh dist/install.sh
-          (cd dist && sha256sum -- *.tar.gz *.deb *.rpm *.pkg.tar.zst > SHA256SUMS)
+          (cd dist && sha256sum -- *.tar.gz *.deb *.rpm *.pkg.tar.zst *.AppImage > SHA256SUMS)
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           python3 scripts/release-manifest.py --version "$version" --update-from 0.4.2
@@ -353,7 +399,7 @@ jobs:
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     needs: [build, arch-package, arch-tests, rpm-tests, release-tools, install-script, attest]
-    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     # Default for plan question 6 (key custody): one reviewed job holds the signing secrets. See docs/releases.md.
     environment: release
     # Shared with repo.yml: two signed site rebuilds must never interleave.
@@ -377,7 +423,7 @@ jobs:
         id: metadata
         run: |
           cp packaging/install/install.sh dist/install.sh
-          (cd dist && sha256sum -- *.tar.gz *.deb *.rpm *.pkg.tar.zst > SHA256SUMS)
+          (cd dist && sha256sum -- *.tar.gz *.deb *.rpm *.pkg.tar.zst *.AppImage > SHA256SUMS)
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           # Oldest compatible tarball layout; raise only for an incompatible install change.
@@ -439,6 +485,7 @@ jobs:
           - **Signed RPM repository:** [Set up dnf or zypper](https://github.com/shuv1337/rex-rune/blob/master/docs/install.md#signed-rpm-repository) for package-manager updates. The RPM downloads below are separate release assets.
           - **Fedora:** `sudo dnf install ./rex-rune-*.rpm` (choose your architecture and verify the signed checksums first).
           - **openSUSE:** `sudo zypper install --allow-unsigned-rpm ./rex-rune-*.rpm` (choose your architecture and verify the signed checksums first).
+          - **AppImage (Bazzite, Fedora Kinoite and other immutable or atomic systems, or any glibc 2.39+ distribution):** download the matching `rex-rune-*-x86_64.AppImage` or `rex-rune-*-aarch64.AppImage`, verify it against the signed checksums, then `chmod +x` it and run it, or add it with Gear Lever. No root or `rpm-ostree` layering. Without FUSE, run it with `--appimage-extract-and-run`. Settings → Updates points AppImage users at the next AppImage instead of replacing the file. See [AppImage](https://github.com/shuv1337/rex-rune/blob/master/docs/install.md#appimage).
           - **User install/upgrade:** `curl --proto '=https' --tlsv1.2 -fsSL https://github.com/shuv1337/rex-rune/releases/latest/download/install.sh | sh`. Verifies the release before installing; needs `desktop-file-utils` and minisign or OpenSSL 3+.
           - **Manual tarball:** extract the matching `rex-rune-*.tar.gz` and run `bash install.sh` inside it. No root needed; requires `desktop-file-utils`.
           - **`rex-linux-*.tar.gz` is not for installing by hand.** Rex Rune was Rex Linux through 0.7.x; these two archives are this release in the layout the updater inside those clients expects, so **Update now** in 0.7.x still works.
@@ -446,12 +493,12 @@ jobs:
           - Verify `SHA256SUMS.minisig` with a trusted release public key first, then run `sha256sum --ignore-missing -c SHA256SUMS`. See the README's **Verify a download** section.
           - `latest.json` and `latest.json.minisig` describe this release for future update clients; metadata has no expiry.
 
-          Built natively on Ubuntu 24.04; requires glibc 2.39 or newer, graphics drivers, fontconfig, xkbcommon, and Wayland/X11 libraries. These are dynamically linked builds, not self-contained AppImages. See the bundled README for dependencies and installation.
+          Built natively on Ubuntu 24.04; every format, the AppImage included, requires glibc 2.39 or newer and uses the system's graphics drivers (OpenGL/EGL or Vulkan), fontconfig, xkbcommon, and Wayland or X11 libraries. The AppImage bundles none of these and uses the host's own drivers; its static runtime mounts the image with FUSE 3 (or FUSE 2) without a libfuse package, and `--appimage-extract-and-run` needs no FUSE at all. See the bundled README for dependencies and installation.
 
           Requires an existing Rex server with API revisions 0 through 41. Installing the client does not start, stop, or modify a Rex server.
           EOF
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Rex Rune ${GITHUB_REF_NAME#v}" --notes-file RELEASE-NOTES.md
-          gh release upload "$GITHUB_REF_NAME" ./*.tar.gz ./*.deb ./*.rpm ./*.pkg.tar.zst ./*.pkg.tar.zst.sig SHA256SUMS SHA256SUMS.minisig latest.json latest.json.minisig install.sh install.sh.minisig
+          gh release upload "$GITHUB_REF_NAME" ./*.tar.gz ./*.deb ./*.rpm ./*.AppImage ./*.pkg.tar.zst ./*.pkg.tar.zst.sig SHA256SUMS SHA256SUMS.minisig latest.json latest.json.minisig install.sh install.sh.minisig
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
       - name: Rebuild signed repository from immutable releases
         env:
@@ -499,7 +546,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-8vcpu' || 'ubuntu-24.04' }}
+          - runner: ubuntu-24.04
             system: x86_64-linux
           - runner: ubuntu-24.04-arm
             system: aarch64-linux

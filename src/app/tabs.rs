@@ -389,7 +389,9 @@ impl Workspace {
         let key = (host_id, target.window.clone());
         self.unseen_done.remove(&key);
         self.unseen_bells.remove(&key);
+        self.sync_presence();
         if muted {
+            self.dismiss_shared_tab(target.host, &target.session, &target.window);
             self.close_tab_notification(super::notify::NoteTarget {
                 host: host_id,
                 session: target.session.clone(),

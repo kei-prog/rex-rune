@@ -328,6 +328,12 @@ impl RuntimeCore {
         }
         let k = &self.paint.keep;
         if !k.on || !k.scan_flag(i, SCAN_CLEAN) {
+            if k.on && k.scan_flag(i, SCAN_LAYOUT_CAND)
+                && let Some(res) = self.try_keep_layout_shifted(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
+            {
+                return res;
+            }
+            let k = &self.paint.keep;
             if k.track_reasons {
                 let reason = if !k.on {
                     k.global_miss_reason.unwrap_or(PaintKeepMissReason::Other)
@@ -360,6 +366,7 @@ impl RuntimeCore {
         // horizontal integer-pixel reuse is validated strictly inside `shift::plan`.
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let layer = pcold.snap_layer;
+        let vp_changed = r.capture_slot == 0 && k.vp_changed();
         let plan = if r.inh == inh {
             if layer != 0
                 && (pinh.scale_motion != ScaleMotion::Still
@@ -387,6 +394,12 @@ impl RuntimeCore {
                     return None;
                 }
             }
+            if vp_changed && !shift::vp_change_unshifted_ok(self, i, o, pinh_clips, pcold) {
+                if self.paint.keep.track_reasons {
+                    self.paint.keep.bump_pass_miss_reason(PaintKeepMissReason::ClipChanged);
+                }
+                return None;
+            }
             None
         } else {
             match shift::plan(self, i, o, pinh, pinh_clips, pcold, inh, inh_base) {
@@ -401,6 +414,15 @@ impl RuntimeCore {
             }
         };
         if r.capture_slot != 0 {
+            if self.paint.keep.vp_changed()
+                && !self.paint.keep.prev_dot_cycles.is_empty()
+                && self.paint.keep.prev_dot_cycles.iter().any(|kd| kd.node >= o && kd.node < o + (end - i))
+            {
+                if self.paint.keep.track_reasons {
+                    self.paint.keep.bump_pass_miss_reason(PaintKeepMissReason::ClipChanged);
+                }
+                return None;
+            }
             let sr = self.paint.keep.prev_shift[o];
             let shift_px = plan.map_or([0.0; 2], |p| [p.ddx_px, p.ddy_px]);
             if !self.retained_keep_can_copy(r, (i, o, end), ((sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px)) {
@@ -469,6 +491,7 @@ impl RuntimeCore {
         if let Some(p) = self.tree.nodes[i].parent() {
             let closed = k.recs[i];
             k.recs[p].keep &= closed.keep;
+            if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }
             shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, i, p);
         }
         k.kept += len;
@@ -577,4 +600,5 @@ impl RuntimeCore {
         k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add(len as u64);
         self.finish_kept_copy(i, o, len, r.inst[0], bases[0], Some([0.0, 0.0]));
     }
+
 }

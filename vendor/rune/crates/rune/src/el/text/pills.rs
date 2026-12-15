@@ -101,6 +101,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &InputPress, &mut Tx) -> bool + 'static,
     ) -> Self {
+        crate::runtime::hooks::register_edit();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.on_input_press = Some(Rc::new(move |s, press, tx| f(downcast::<S>(s), press, tx)));
         }
@@ -136,6 +137,7 @@ impl El {
     /// The closure may capture state; it runs each time the field is built, so a pill follows
     /// whatever it captured. For colours too, see [`El::pill_style`].
     pub fn pill_icon(mut self, icon: impl Fn(&str) -> Option<&'static crate::Icon> + 'static) -> Self {
+        crate::runtime::hooks::register_icon();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.pill_icon = Some(Rc::new(icon));
             self.sync_input_pills();
@@ -263,6 +265,7 @@ impl El {
         build: impl Fn(&mut S, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu + 'static,
         on_pick: impl Fn(&mut S, &str, &crate::FieldMenuContext, &mut Tx) + 'static,
     ) -> Self {
+        crate::runtime::hooks::register_edit();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             let build: FieldMenuBuildFn = Rc::new(move |s, ctx, menu| build(downcast::<S>(s), ctx, menu));
             let on_pick: FieldMenuPickFn = Rc::new(move |s, id, ctx, tx| on_pick(downcast::<S>(s), id, ctx, tx));
@@ -292,6 +295,8 @@ impl El {
     }
     pub(in crate::el) fn sync_input_pills(&mut self) {
         let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
+        crate::clipboard::register_clipboard();
+        crate::drag_out::register_drag_out();
         if inp.edit.is_plain() {
             t.cold.pills.clear();
             return;
@@ -325,6 +330,9 @@ impl El {
                 } else {
                     st.icon.or_else(|| inp.pill_icon.as_ref().and_then(|f| f(id)))
                 };
+                if icon.is_some() {
+                    crate::runtime::hooks::register_icon();
+                }
                 crate::text::PillChip { start, end, icon, icon_anim_rate: st.icon_anim_rate, icon_playback: st.icon_playback, image, bg: st.bg, fg: st.fg, ring: st.ring, radius: st.radius, pad_x: st.pad_x, margin_x: st.margin_x, bare: None }
             })
             .collect();

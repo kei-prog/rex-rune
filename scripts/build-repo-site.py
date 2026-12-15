@@ -65,6 +65,13 @@ def rpm_assets(tag, base):
     return set()
 
 
+def appimage_assets(tag, base):
+    # 0.21.0 was the last release without AppImages. They are checksummed, not repackaged.
+    if base == 'rex-rune-bin' and version(tag) > (0, 21, 0):
+        return {f'rex-rune-{tag[1:]}-{a}.AppImage' for a in ARCHES}
+    return set()
+
+
 def release_packages(v, base):
     """Exactly what a release's SHA256SUMS lists for its generation."""
     client = base.removesuffix('-bin')
@@ -74,7 +81,7 @@ def release_packages(v, base):
     if client != 'rex-linux':
         # The tarballs the 0.7.x updater installs (scripts/package-release.py, bridge).
         expected |= {f'rex-linux-{v}-{a}-linux-gnu.tar.gz' for a in ARCHES}
-    return expected | rpm_assets(f'v{v}', base)
+    return expected | rpm_assets(f'v{v}', base) | appimage_assets(f'v{v}', base)
 
 
 def select(releases, exclude, require_tag=None):

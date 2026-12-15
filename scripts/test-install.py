@@ -159,7 +159,7 @@ os.execv("/usr/bin/curl", ["curl", *args])
             import tomllib  # noqa: F401
         except ImportError:
             (build / "scripts/tomllib.py").write_text("from tomli import *\n")
-        for name in ("package-release.py", "install-desktop.sh"):
+        for name in ("package-release.py", "appimage_runtime.py", "install-desktop.sh"):
             shutil.copy2(ROOT / "scripts" / name, build / "scripts" / name)
         for name in ("resources", "vendor/rune/crates/rune/assets"):
             dest = build / name

@@ -40,10 +40,10 @@ pub mod downloads;
 pub mod fs;
 pub mod local;
 pub mod net;
-pub mod pty;
-// Process identity is only needed by Unix tunnel and download cleanup.
+pub(crate) mod notifications;
 #[cfg(unix)]
 pub mod process;
+pub mod pty;
 pub mod tools;
 
 /// Tests: `prefix` followed by something that is not Unicode, as this platform's arguments

@@ -64,12 +64,18 @@ mod key_mode_tests;
 mod launch_tests;
 #[path = "menu_tests.rs"]
 mod menu_tests;
+#[path = "mock_rex_tests.rs"]
+mod mock_rex_tests;
 #[path = "navigation_tests.rs"]
 mod navigation_tests;
 #[path = "nerd_symbols_tests.rs"]
 mod nerd_symbols_tests;
 #[path = "notification_tests.rs"]
 mod notification_tests;
+#[path = "notify_coord_tests.rs"]
+mod notify_coord_tests;
+#[path = "opacity_tests.rs"]
+mod opacity_tests;
 #[path = "pane_ergonomics_tests.rs"]
 mod pane_ergonomics_tests;
 #[path = "pane_focus_tests.rs"]
@@ -1115,6 +1121,10 @@ fn pane_density_switch_saves_and_keeps_split_geometry_and_reconnect_controls() {
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     let mut rt = runtime(ws);
     assert!(has(&rt, "pane-density"));
+    rt.update(|_, tx| tx.scroll_center("pane-density"));
+    for _ in 0..30 {
+        rt.frame(1. / 60.);
+    }
     for (label, density) in [
         ("Compact", PaneDensity::Compact),
         ("Comfortable", PaneDensity::Comfortable),

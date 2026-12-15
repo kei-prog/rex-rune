@@ -24,6 +24,7 @@ rex-rune --session work --font 'JetBrainsMono Nerd Font' --font-size 15
 | `--font <FAMILY>` | Override the saved terminal family for this launch. Fonts are resolved through the system's font list (fontconfig on Linux, Core Text on macOS, DirectWrite on Windows); an unavailable primary family uses the platform's monospaced font (SF Mono, else Menlo, on macOS; Cascadia Mono, else Consolas, on Windows) or else bundled IBM Plex Mono, and reports it on stderr. |
 | `--font-fallback <FAMILY>` | Override the saved fallback list for this launch. Repeat for an ordered list. System script/symbol fallbacks remain available. |
 | `--font-size <PT>` | Override the saved terminal size (8–48 pt; default 11 pt off macOS, 15 pt on macOS, about 15 logical px either way). |
+| `--background-opacity <0.0..=1.0>` | Override the saved background opacity for this launch on Linux (0.0 fully transparent, 1.0 opaque; values outside the range are clamped). Changing Background opacity in Settings ends the override. |
 | `--config <PATH>` | Use a separate workspace preferences file. |
 | `--window-size <WxH>` | Override the saved startup size (default: the last non-maximized size, else `1440x900`); tiling compositors may override it. |
 | `--check-update` | Verify the latest signed release manifest, print channel-specific upgrade guidance, and exit without starting the UI. |
@@ -79,7 +80,10 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   Ghostty theme's file name), whether you have picked a
   terminal theme yourself (`terminal_theme_chosen`) and whether this client has
   ever declared one (`terminal_theme_declared`);
-- interface zoom (`ui_scale`), the corner notices appear in (`notice_position`),
+- interface zoom (`ui_scale`), the background opacity
+  (`interface.background_opacity`, 0.0 to 1.0, omitted at the default 1.0, and
+  `interface.background_opacity_cells`, written as `true` only when on; see
+  below), the corner notices appear in (`notice_position`),
   and the prompt cool-down (`prompt_cancel_cooldown`, on by default and omitted
   when on). Set it to `false` or turn off **Prompt cool-down** in Settings →
   Interface → Prompts to skip the 10-second per-host wait after cancelling a
@@ -110,8 +114,8 @@ these pages:
   connected, confirmed **Stop server…**, credential-free address copy and **Pair**
   beside an available Tailscale HTTPS address; [scope and
   evidence](parity-2026-11/M3.3-server-settings.md).
-- **Interface**: chrome theme, zoom, toolbar visibility, pane density, pane
-  headers, active-pane outline, header fading, sidebar, tab position, tab icon
+- **Interface**: chrome theme, zoom, rounded window corners, background
+  opacity, toolbar visibility, pane density, pane headers, active-pane outline, header fading, sidebar, tab position, tab icon
   count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
@@ -264,6 +268,21 @@ transparent X11 surface; otherwise the window stays square in its own colour.
 The switch is off by default and is not offered on macOS or Windows, which
 shape their own windows. Rex saves `interface.rounded_window_corners: true`
 locally only when you turn it on.
+
+On Linux, **Settings → Interface → Appearance → Background opacity** lets the
+desktop show through the window's background, as Ghostty's
+`background-opacity` does: 100% (opaque, the default) down to 0% in 5% steps,
+and any value from 0.0 to 1.0 in `interface.background_opacity`. The toolbar's
+empty space, the sidebar and each pane's background take it; text, the cursor,
+selections, buttons, popups, dialogs and floating layers stay opaque. Cells a
+program gives a background colour stay opaque too unless **Background opacity
+for coloured cells** is on (Ghostty's `background-opacity-cells`, saved as
+`interface.background_opacity_cells: true`); inverse video always stays opaque.
+It needs the same transparent window as rounded corners: on X11 without a
+compositing manager, or with a driver that offers no transparent surface, the
+background is drawn opaque and the saved value is kept. Nothing about it is
+sent to the server, and the terminal theme this client declares is unchanged.
+`--background-opacity` overrides the saved value for one launch.
 
 **Window buttons** on Linux follow the desktop's button layout; there is no setting
 in Rex. The toolbar ends in Close alone by default. Where the desktop's Settings

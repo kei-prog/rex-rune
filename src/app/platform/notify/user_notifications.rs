@@ -390,6 +390,7 @@ pub fn restart_failure(message: &str) -> anyhow::Result<()> {
             anyhow::bail!("{}", problem.reason());
         }
         let note = Note {
+            note_gen: None,
             summary: "Rex restart failed".into(),
             body: message.into(),
             target: None,

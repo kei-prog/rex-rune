@@ -23,6 +23,7 @@ pub mod layers;
 pub mod layout;
 pub mod legacy;
 pub mod links;
+pub mod notify_coord;
 pub mod platform;
 pub mod ports;
 pub mod program_resume;

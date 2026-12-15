@@ -13,9 +13,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: arch-test-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   pacman:
-    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,6 +32,4 @@ jobs:
       - name: Real makepkg, signed rebuild, pacman install/upgrade and tamper refusals
         run: python3 scripts/test-arch-repo.py
       - name: Root update helper, every refusal and a real upgrade, then through pkexec under systemd
-        env:
-          REX_HELPER_TEST_VM: ${{ startsWith(runner.name, 'jog-') && 'disposable' || '' }}
         run: python3 scripts/test-arch-helper.py
