@@ -51,6 +51,11 @@ for the in-app update notice (never self-updating or downloading binaries).
 - Subkey expires **2029-11-09 12:14 PST**; signing refuses under 180 days remaining.
 - Public download: <https://pkg.shuv.dev/rex-linux-archive-key.asc>.
 
+The same certificate authenticates pacman packages and databases, the RPM
+repository copies and their signed metadata. GitHub's original RPM assets
+are covered by the signed checksums and attestations. See [RPM repository
+signing](../../docs/releases.md#signed-rpm-repository).
+
 Generated on shuvbot on 2026-11-10. The encrypted primary and revocation certificate
 stay in `~/rex-signing-backup/openpgp/gnupg/` as the working copy. Since 2026-11-10
 its independent passphrase is in the owner's **1Password Personal vault** (item

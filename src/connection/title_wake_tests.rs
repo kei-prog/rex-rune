@@ -66,7 +66,7 @@ async fn title_events_store_immediately_and_only_wake_when_due() {
                 &mut workers,
                 &mut state,
                 &mut sweep,
-                None,
+                &keymap::Declared::default(),
                 &mut Default::default(),
                 &mut Default::default(),
             )

@@ -1,5 +1,5 @@
 //! Live worker probe for scripts/api-compat-private.py.
-//! Exercises down-negotiation, creation keys and the API 32-37 wire changes against a private
+//! Exercises down-negotiation, creation keys and the API 32-41 wire changes against a private
 //! disposable server.
 use anyhow::{Context, Result, bail, ensure};
 use rex_rune::{
@@ -212,17 +212,28 @@ async fn block_closed(control: &mut transport::Client, block: &str) -> Result<Va
     }
 }
 
-/// The API 32 through 37 wire changes, checked at each negotiated revision.
-async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
+/// The wire changes since API 31, checked at each negotiated revision.
+async fn verify_wire_changes(endpoint: &str, revision: u32) -> Result<()> {
     let mut control =
-        transport::control_with_max_revision(endpoint, None, "private API 32-37 fixture", revision)
+        transport::control_with_max_revision(endpoint, None, "private wire fixture", revision)
             .await?;
     ensure!(control.welcome().api_revision == revision);
     // An older server (snapshot 2870 and before) does not know the newer methods at all.
     let server_max = control.welcome().api_server_revision;
 
+    // 39: policy may be absent even on a supported server. Both replies must agree.
+    let boot = control
+        .call(
+            rexrs::api::session::Bootstrap::new("session").attach_session_ids(Vec::<String>::new()),
+        )
+        .await?;
     // 32: outbound is part of the Tailscale status, left out while built-in Tailscale is off.
     let status = control.call(rexrs::api::server::Status::new()).await?;
+    ensure!(
+        boot.server_status.device_policy.is_some() == status.device_policy.is_some()
+            && (revision >= 39 || status.device_policy.is_none()),
+        "API {revision}: inconsistent device policy in bootstrap and status"
+    );
     ensure!(
         status
             .tailscale
@@ -240,6 +251,9 @@ async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
         undone == (20..33).contains(&revision),
         "API {revision}: `undoable: true` undo was {undone}"
     );
+    // Closing the last block leaves an empty session. Retire each case before
+    // the next pin so the matrix fits the server's 64-session limit.
+    control.call(rexrs::api::session::Destroy::new(sid)).await?;
     if revision >= 33 {
         let (sid, block) = command_session(&mut control, "compat-ttl", &["sleep", "60"]).await?;
         let short = json!({"session_id": sid, "block_id": block, "undoable_for_secs": 1});
@@ -249,6 +263,7 @@ async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
             !undo_close(&mut control).await?,
             "API {revision}: a one-second hold was still undoable"
         );
+        control.call(rexrs::api::session::Destroy::new(sid)).await?;
         let (sid, block) = command_session(&mut control, "compat-held", &["sleep", "60"]).await?;
         let held = json!({"session_id": sid, "block_id": block, "undoable_for_secs": 60});
         control.call_raw("block.close", held).await?;
@@ -256,6 +271,7 @@ async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
             undo_close(&mut control).await?,
             "API {revision}: `undoable_for_secs: 60` could not be undone"
         );
+        control.call(rexrs::api::session::Destroy::new(sid)).await?;
     }
 
     // 35: terminal input; 37: partial format.
@@ -269,6 +285,22 @@ async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
         ],
     )
     .await?;
+    // A terminal is deliberately the wrong creator. At 40 the status request reaches
+    // that check, without creating an audio block or ever opening an audio stream.
+    if server_max >= 40 {
+        let result = control
+            .call(rexrs::api::audio::Status::new().on(&sid, &block))
+            .await;
+        let expected = if revision < 40 {
+            "revision_too_low"
+        } else {
+            "conflict"
+        };
+        ensure!(
+            matches!(result, Err(rexrs::Error::Api(ref error)) if error.code() == expected),
+            "API {revision}: expected audio.status to return {expected}"
+        );
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     while !format_text(&mut control, &sid, &block, None)
         .await?
@@ -384,6 +416,11 @@ async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
         },
         "API {revision}: requested close {closed}"
     );
+    for session in [sid, exit_sid] {
+        control
+            .call(rexrs::api::session::Destroy::new(session))
+            .await?;
+    }
     control.close().await?;
     Ok(())
 }
@@ -681,7 +718,7 @@ fn main() -> Result<()> {
             .build()?
             .block_on(async {
                 verify_creation(&endpoint, pinned_rev).await?;
-                verify_api32_37(&endpoint, pinned_rev).await
+                verify_wire_changes(&endpoint, pinned_rev).await
             })?;
     }
     println!("{summary}");

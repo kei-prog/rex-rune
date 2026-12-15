@@ -24,20 +24,20 @@ pub(crate) enum SelectBudget<'a> {
     /// to `INDEXED_BUDGET.max(overscan_vp / 6.0)` per side whenever the viewport is uncovered,
     /// buffer falls below the floor, or an active [`OverscanFill`] run is still completing;
     /// pinned lists stay unbudgeted on normal non-deferred commits.
-    Scroll(&'a HashSet<String>),
+    Scroll(&'a HashSet<RowKey>),
     /// Freshly mounted, restored, or replaced bottom-pinned pass (including `!lands` tab switches
     /// and early fresh-window retries): mount 100% of visible rows plus `PINNED_FIRST_GUARD` above
     /// and mark [`OverscanFill::Deferred`] if any rows remain.
-    PinnedFirst(&'a HashSet<String>),
+    PinnedFirst(&'a HashSet<RowKey>),
     /// Freshly mounted, restored, or replaced unpinned pass (including instant/unprompted opens
     /// and early fresh-window retries) on anchored lists: mount 100% of visible rows plus
     /// `PINNED_FIRST_GUARD` around the viewport on Frame 0 and mark [`OverscanFill::Deferred`] so
     /// offscreen overscan hydrates progressively via `virtual_fill`.
-    UnpinnedFirst(&'a HashSet<String>),
+    UnpinnedFirst(&'a HashSet<RowKey>),
     /// Incremental bottom-pinned overscan fill: mount 100% of visible rows plus up to
     /// `INDEXED_BUDGET` (at least one unmounted row) above per frame while keeping
     /// [`OverscanFill::Deferred`] until `start == full_start`.
-    PinnedFill(&'a HashSet<String>),
+    PinnedFill(&'a HashSet<RowKey>),
 }
 
 impl<'a> SelectBudget<'a> {
@@ -56,16 +56,17 @@ impl<'a> SelectBudget<'a> {
         force_all: bool,
         fresh_window: bool,
         deferred_overscan_fill: bool,
-        shown: &'a HashSet<String>,
+        fill_mode: VirtualFill,
+        shown: &'a HashSet<RowKey>,
     ) -> Self {
-        if !indexed || rescaled || force_all {
+        if !indexed || rescaled || force_all || fill_mode == VirtualFill::Eager {
             return Self::None;
         }
         if (spreads || budgets_fresh_retry) && committing && fresh_window {
             if pinned {
                 return Self::PinnedFirst(shown);
             }
-            if !no_anchor {
+            if !no_anchor || fill_mode == VirtualFill::Lazy {
                 return Self::UnpinnedFirst(shown);
             }
         }
@@ -202,16 +203,23 @@ impl VirtualList {
                         let first_k = self.first_item_of_row(r);
                         first_k < self.keys.len() && !shown.contains(self.keys[first_k].as_str())
                     });
-                let buffer_floor = vp * f64::from((overscan_vp * 0.5).min(1.0));
+                let buffer_floor = vp * f64::from((self.edge_vp() * 0.5).min(1.0));
                 let low_buffer = buffer_floor > 0.0
                     && ((full_start < cur.start
                         && (offset - (pad + self.row_end(cur.start.min(rows)))) < buffer_floor)
                         || (cur.end < full_end
                             && ((pad + self.prefix(cur.end.min(rows))) - (offset + vp)) < buffer_floor));
-                scroll_fill = uncovered || low_buffer;
-                let cap = if scroll_fill || continuing_fill { fill_cap } else { INDEXED_PACED_BUDGET };
-                let budget_px = vp * f64::from(cap.min(overscan_vp));
-                self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
+                let burst = uncovered || low_buffer;
+                let cap = if burst || continuing_fill { fill_cap } else { INDEXED_PACED_BUDGET };
+                let picked = if cap >= overscan_vp {
+                    scroll_fill = false;
+                    (full_start, full_end)
+                } else {
+                    scroll_fill = burst;
+                    let budget_px = vp * f64::from(cap);
+                    self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
+                };
+                self.expand_for_undershoot(offset, false, pad, gap, vp, est, picked)
             }
             SelectBudget::PinnedFirst(shown) if pinned => {
                 self.select_viewport_first(offset, true, full_start, full_end, pad, gap, vp, est, shown)
@@ -220,15 +228,19 @@ impl VirtualList {
                 self.select_viewport_first(offset, false, full_start, full_end, pad, gap, vp, est, shown)
             }
             SelectBudget::PinnedFill(shown) if pinned => {
-                let budget_px = if vp > 0.0 && overscan_vp > 0.0 {
-                    (vp * f64::from(fill_cap.min(overscan_vp))).max(PINNED_FILL_MIN_BUDGET_PX)
+                if self.pinned_rows() == 0 && fill_cap >= overscan_vp {
+                    (full_start, full_end)
                 } else {
-                    0.0
-                };
-                self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
+                    let budget_px = if vp > 0.0 && overscan_vp > 0.0 {
+                        (vp * f64::from(fill_cap.min(overscan_vp))).max(PINNED_FILL_MIN_BUDGET_PX)
+                    } else {
+                        0.0
+                    };
+                    self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
+                }
             }
             _ => {
-                if self.mounted.is_none() {
+                if self.mounted.is_none() || self.fill_mode == VirtualFill::Eager {
                     self.expand_for_undershoot(offset, pinned, pad, gap, vp, est, (full_start, full_end))
                 } else {
                     (full_start, full_end)
@@ -291,7 +303,7 @@ impl VirtualList {
         gap: f64,
         vp: f64,
         est: f64,
-        shown: &HashSet<String>,
+        shown: &HashSet<RowKey>,
     ) -> (usize, usize) {
         let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
         let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
@@ -300,7 +312,7 @@ impl VirtualList {
                 let first_k = self.first_item_of_row(r);
                 first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
             });
-        if any_visible {
+        if any_visible && self.fill_mode != VirtualFill::Lazy {
             (full_start, full_end)
         } else {
             let budget_px = vp * f64::from(PINNED_FIRST_GUARD.min(self.overscan_vp()));
@@ -354,25 +366,67 @@ impl VirtualList {
         }
         let avg_measured = measured_sum / measured_count as f64;
         let remaining_vp = (vp - covered_vp).max(0.0);
-        if remaining_vp <= 0.5 || avg_measured >= est {
-            return (from, to);
+        if remaining_vp > 0.5 && avg_measured < est {
+            let avg_stride = (avg_measured + gap).max(4.0);
+            let safety = if self.overscan_vp() > 0.0 { 2 } else { 0 };
+            let need = ((remaining_vp / avg_stride).ceil() as usize + safety).min(256);
+            let (Some(first_m), Some(last_m)) = (first_measured, last_measured) else {
+                return (from, to);
+            };
+            if pinned {
+                from = from.min(first_m.saturating_sub(need));
+            } else {
+                let next_to = (last_m + 1).saturating_add(need).min(rows);
+                to = to.max(next_to);
+                if to == rows && first_m > 0 {
+                    let added_below = to.saturating_sub(last_m + 1);
+                    let rem_above = need.saturating_sub(added_below);
+                    if rem_above > 0 {
+                        from = from.min(first_m.saturating_sub(rem_above));
+                    }
+                }
+            }
         }
-        let avg_stride = (avg_measured + gap).max(4.0);
-        let safety = if self.overscan_vp() > 0.0 { 2 } else { 0 };
-        let need = ((remaining_vp / avg_stride).ceil() as usize + safety).min(256);
-        let (Some(first_m), Some(last_m)) = (first_measured, last_measured) else {
-            return (from, to);
-        };
-        if pinned {
-            from = from.min(first_m.saturating_sub(need));
-        } else {
-            let next_to = (last_m + 1).saturating_add(need).min(rows);
-            to = to.max(next_to);
-            if to == rows && first_m > 0 {
-                let added_below = to.saturating_sub(last_m + 1);
-                let rem_above = need.saturating_sub(added_below);
-                if rem_above > 0 {
-                    from = from.min(first_m.saturating_sub(rem_above));
+        // For VirtualFill::Eager, also project remaining offscreen overscan using measured row
+        // heights so overestimated lists converge to their target window in ~2 passes instead of
+        // creeping row-by-row into the measurement retry ceiling.
+        if self.fill_mode == VirtualFill::Eager && self.overscan_vp() > 0.0 {
+            let overscan_px = vp * f64::from(self.overscan_vp());
+            let mut win_first_m = first_measured;
+            let mut win_last_m = last_measured;
+            let mut win_count = 0usize;
+            let mut win_sum = 0.0_f64;
+            for r in from.min(rows)..to.min(rows) {
+                if let Some(h) = self.measured.get(r).and_then(|m| m.to_option()) {
+                    win_count += 1;
+                    win_sum += f64::from(h);
+                    win_first_m = Some(win_first_m.map_or(r, |x| x.min(r)));
+                    win_last_m = Some(win_last_m.map_or(r, |x| x.max(r)));
+                }
+            }
+            let eager_avg = if win_count > 0 { win_sum / win_count as f64 } else { avg_measured };
+            if eager_avg < est {
+                let eager_stride = (eager_avg + gap).max(4.0);
+                if let Some(first_m) = win_first_m
+                    && first_m > 0
+                {
+                    let target_lo = (offset - overscan_px).max(pad);
+                    let rem_above = (pad + self.prefix(first_m) - target_lo).max(0.0);
+                    if rem_above > 0.5 {
+                        let need = ((rem_above / eager_stride).ceil() as usize + 1).min(256);
+                        from = from.min(first_m.saturating_sub(need));
+                    }
+                }
+                if !pinned
+                    && let Some(last_m) = win_last_m
+                    && last_m + 1 < rows
+                {
+                    let target_hi = offset + vp + overscan_px;
+                    let rem_below = (target_hi - (pad + self.row_end(last_m + 1))).max(0.0);
+                    if rem_below > 0.5 {
+                        let need = ((rem_below / eager_stride).ceil() as usize + 1).min(256);
+                        to = to.max((last_m + 1).saturating_add(need).min(rows));
+                    }
                 }
             }
         }
@@ -389,7 +443,7 @@ impl VirtualList {
         gap: f64,
         vp: f64,
         est: f64,
-        shown: &HashSet<String>,
+        shown: &HashSet<RowKey>,
         budget: f64,
     ) -> (usize, usize) {
         let row_mounted = |r: usize| {
@@ -443,8 +497,8 @@ impl VirtualList {
         let capacity = (self.range.len().saturating_add(1).saturating_mul(4)).max(64);
         if shown.capacity() > capacity { shown.shrink_to(capacity); }
         for i in self.mounted_indices() {
-            let key = self.keys[i].as_str();
-            if !shown.contains(key) { shown.insert(key.to_owned()); }
+            let key = &self.keys[i];
+            if !shown.contains(key) { shown.insert(key.clone()); }
         }
         self.shown = shown;
         let next_mounted = self.indexed.then(|| Mounted::of(self));
@@ -533,17 +587,14 @@ impl VirtualList {
     /// key string bytes (`O(1)` per row key), extent B-tree nodes, and offscreen selection pins,
     /// omitting shared `Rc<[usize]>` sticky headers already accounted elsewhere.
     pub(crate) fn estimated_bytes(&self) -> usize {
-        let entering = self.entering.iter().fold(
-            self.entering.capacity().saturating_mul(size_of::<String>() + 1),
-            |acc, s| acc.saturating_add(s.capacity()),
-        );
+        let entering = self.entering.estimated_bytes();
         let shown = self.shown.iter().fold(
-            self.shown.capacity().saturating_mul(size_of::<String>() + 1),
-            |acc, s| acc.saturating_add(s.capacity()),
+            self.shown.capacity().saturating_mul(size_of::<RowKey>() + 1),
+            |acc, k| acc.saturating_add(k.heap_bytes()),
         );
         let drawn = self.drawn.iter().fold(
-            self.drawn.capacity().saturating_mul(size_of::<String>()),
-            |acc, s| acc.saturating_add(s.capacity()),
+            self.drawn.capacity().saturating_mul(size_of::<RowKey>()),
+            |acc, k| acc.saturating_add(k.heap_bytes()),
         );
         let strings = [
             self.scroll_path.capacity(),

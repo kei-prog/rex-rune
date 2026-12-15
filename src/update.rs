@@ -458,6 +458,7 @@ pub enum InstallChannel {
     Deb {
         custom_hint: Option<String>,
     },
+    Rpm,
     OtherPackage {
         channel: String,
         hint: Option<String>,
@@ -556,6 +557,7 @@ impl InstallChannel {
             Self::Nix => "nix",
             Self::Pacman { .. } => "pacman",
             Self::Deb { .. } => "deb",
+            Self::Rpm => "rpm",
             Self::OtherPackage { channel, .. } => channel,
             Self::Tarball | Self::ManualTarball => "tarball",
             Self::Unmanaged => "unmanaged",
@@ -569,6 +571,7 @@ impl InstallChannel {
             Self::Pacman { omarchy: true, .. } => "Arch / Omarchy package (pacman)".into(),
             Self::Pacman { omarchy: false, .. } => "Arch Linux package (pacman)".into(),
             Self::Deb { .. } => "Debian / Ubuntu package (.deb)".into(),
+            Self::Rpm => "System package (.rpm)".into(),
             Self::OtherPackage { channel, .. } => format!("System package ({channel})"),
             Self::Tarball | Self::ManualTarball => "Release installer (install.sh)".into(),
             Self::Unmanaged => "Standalone binary".into(),
@@ -658,6 +661,13 @@ impl InstallChannel {
                     command: Some(cmd),
                 }
             }
+            Self::Rpm => ChannelGuidance {
+                summary: format!(
+                    "Rex Rune {version} is available. Update with your system package manager."
+                ),
+                detail: "Managed by your system package manager. To update, download the matching RPM from GitHub Releases and install it with your package manager.".into(),
+                command: None,
+            },
             Self::Nix => ChannelGuidance {
                 summary: format!(
                     "Rex Rune {version} is available. Run `nix flake update rex-rune` (or `nix profile upgrade rex-rune`)."
@@ -746,6 +756,7 @@ fn parse_channel_marker(marker_path: &Path, os_release: Option<&str>) -> Option<
             let custom_hint = hint.filter(|h| h != "Install the latest .deb from GitHub Releases");
             InstallChannel::Deb { custom_hint }
         }
+        "rpm" => InstallChannel::Rpm,
         "nix" => InstallChannel::Nix,
         _ => InstallChannel::OtherPackage { channel, hint },
     })
@@ -1821,6 +1832,15 @@ mod tests {
             tarball.guidance("0.6.1").command.as_deref(),
             Some(INSTALL_SCRIPT_COMMAND)
         );
+
+        // A verified receipt cannot override an RPM package marker.
+        fs::write(share_dir.join("channel"), "channel=rpm\n").unwrap();
+        let rpm = InstallChannel::detect_with("official", Some(&exe), &data_dir, None);
+        assert_eq!(rpm, InstallChannel::Rpm);
+        assert_eq!(rpm.id(), "rpm");
+        assert!(rpm.checks_by_default());
+        assert!(rpm.guidance("0.6.1").command.is_none());
+        fs::remove_file(share_dir.join("channel")).unwrap();
 
         // Tampered binary hash invalidates receipt -> Unmanaged
         fs::write(&exe, b"#!/bin/sh\necho modified\n").unwrap();

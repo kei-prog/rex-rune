@@ -210,11 +210,19 @@ impl RuntimeCore {
             return Err(());
         };
         let eval_y = target_offset_y.map_or(st.offset, f64::from);
+        let live_held = if st.pinned() || st.laid().is_some() {
+            st.held
+        } else if let Some(p) = self.scene.presented(viewport_id) {
+            self.bottom_offset(viewport_idx, p.rect.edges()[3])
+                .is_some_and(|b| (eval_y - b).abs() < 0.5)
+        } else {
+            st.held
+        };
         if st.pinned()
             || (sc.stick_bottom
                 && (st.slack.moving()
                     || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
-            || st.held
+            || live_held
             || st.slack.height() != 0.0
             || st.laid().is_some()
             || st.glide().is_some()
@@ -271,7 +279,6 @@ impl RuntimeCore {
             || !list_node.virtual_list()
             || list_node.virtual_items()
             || list_node.scroll.is_some()
-            || list_node.growth.is_none()
             || list_node.flow() != crate::el::Flow::Ltr
         {
             return Err(());
@@ -288,8 +295,6 @@ impl RuntimeCore {
         if v.scroll_path != scroll_node.path.as_str()
             || !v.indexed
             || v.horizontal
-            || v.is_grid()
-            || !v.uses_growth_rows()
             || v.nested
             || v.passed()
             || v.is_rebased()
@@ -359,7 +364,8 @@ impl RuntimeCore {
             return Ok(None);
         };
         let list_path = self.tree.nodes[list_idx].path.as_str();
-        if (self.commit.virtual_fill.is_active() && self.virtual_window_changed())
+        if (self.commit.virtual_fill.is_active()
+            && ((!v.indexed && self.virtual_window_changed()) || self.wants_window(list_path, v)))
             || v.has_deferred_overscan_fill()
             || v.has_stale_extents()
             || v.is_restored_pending()
@@ -466,6 +472,13 @@ impl RuntimeCore {
             .handlers
             .get()
             .is_some_and(|h| h.on_visible_rows.is_some());
+        if has_vis_obs && v.is_grid() {
+            // `VirtualWindowCertificate::observed_visible_*` compares row indices directly against
+            // `0..total_rows`, whereas `virtual_grid` reports item ranges (`0..keys.len()`); fail
+            // closed only when a grid attaches `on_visible_rows`.
+            painted_coverage.has_pose_blocking_descendants = true;
+            return None;
+        }
 
         let (obs_start, obs_end, vis_off_min, vis_off_max_excl, vis_bot_min_excl, vis_bot_max_incl) =
             if has_vis_obs {
@@ -545,11 +558,12 @@ impl RuntimeCore {
         let tb = painted_coverage.threshold_bounds;
 
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+        let subtree_digest = self.scrollport_subtree_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
             owner_node: cap.root_node,
             list_node: self.tree.nodes[list_idx].id,
             commit_gen: self.commit.commit_gen(),
-            nodes_gen: self.tree.nodes_gen(),
+            nodes_gen: subtree_digest,
             keys_gen: v.keys_gen(),
             layout_gen: v.layout_gen(),
             extents_gen: v.extents_gen(),
@@ -637,16 +651,33 @@ impl RuntimeCore {
             }
             return Ok(());
         };
-        if self.commit.commit_gen() != cert.commit_gen || self.tree.nodes_gen() != cert.nodes_gen {
-            return Err(PoseRejectReason::GenerationMismatch);
-        }
         let Some(&vi) = self.tree.node_index.get(&armed.root_node) else {
             return Err(PoseRejectReason::GenerationMismatch);
         };
         let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else {
             return Err(PoseRejectReason::GenerationMismatch);
         };
-        let lp = self.tree.nodes[list_idx].path.as_str();
+        let vp_node = &self.tree.nodes[vi];
+        let list_node = &self.tree.nodes[list_idx];
+        let live_digest = self.scrollport_subtree_digest(vi, list_idx);
+        let target_w = (vp_node.target[2] - vp_node.target[0]).max(0.0);
+        let target_h = (vp_node.target[3] - vp_node.target[1]).max(0.0);
+        let drawn_ok = self.paint.drawn.get(vi).is_some_and(|d| {
+            (d[0] - armed.base_bounds.x).abs() <= 0.5
+                && (d[1] - armed.base_bounds.y).abs() <= 0.5
+                && (d[2] - armed.base_bounds.w).abs() <= 0.5
+                && (d[3] - armed.base_bounds.h).abs() <= 0.5
+        });
+        if vp_node.id != cert.owner_node
+            || list_node.id != cert.list_node
+            || live_digest != cert.nodes_gen
+            || (target_w - armed.base_bounds.w).abs() > 0.5
+            || (target_h - armed.base_bounds.h).abs() > 0.5
+            || !drawn_ok
+        {
+            return Err(PoseRejectReason::GenerationMismatch);
+        }
+        let lp = list_node.path.as_str();
         let Some(v) = self.commit.virtuals.get(lp) else {
             return Err(PoseRejectReason::GenerationMismatch);
         };
@@ -655,8 +686,7 @@ impl RuntimeCore {
             .scrolls
             .get(&armed.root_node)
             .map(|st| st.max.to_bits());
-        if self.tree.nodes[list_idx].id != cert.list_node
-            || v.keys_gen() != cert.keys_gen
+        if v.keys_gen() != cert.keys_gen
             || v.layout_gen() != cert.layout_gen
             || v.extents_gen() != cert.extents_gen
             || v.row_count() != cert.total_rows
@@ -712,4 +742,5 @@ impl RuntimeCore {
         }
         Ok(())
     }
+
 }

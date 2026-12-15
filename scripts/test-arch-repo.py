@@ -5,7 +5,7 @@ The oldest fixture release is the package as it was before the rename, rex-linux
 the consumer starts where existing installs are and pacman carries it to rex-rune-bin.
 
 Only throwaway signing keys and stub executables, no production secrets, releases,
-server sessions or host package installs. Requires Docker, gpg, minisign, zstd.
+server sessions or host package installs. Requires Docker, gpg, minisign, zstd, rpm and createrepo_c.
 aarch64 is repackaged and inspected; the official Arch image is x86_64 only.
 """
 import hashlib
@@ -18,6 +18,8 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+
+from package_fixtures import archive_key, fixture_rpm
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / 'scripts'
@@ -73,7 +75,7 @@ package() {
 
 
 def fixture(dist, version, client='rex-rune', certificate=None, recipe=None):
-    """A release's packages: under the old name it has six, since the rename eight.
+    """A release fixture before adding any RPMs.
     `certificate` is the package-signing certificate the renamed package's update helper
     is built to trust, as the release tarball carries the real one."""
     dist.mkdir()
@@ -109,10 +111,47 @@ def release(tag, immutable=True, complete=True, prerelease=False, pacman=True, b
             assets.append({'name': f'{base}-{tag[1:]}-1-{a}.pkg.tar.zst'})
             if complete:
                 assets.append({'name': f'{base}-{tag[1:]}-1-{a}.pkg.tar.zst.sig'})
+        if '-' not in tag:
+            assets.extend({'name': name} for name in site_builder.rpm_assets(tag, base))
     return {'tag_name': tag, 'draft': False, 'prerelease': prerelease, 'immutable': immutable, 'assets': assets}
 
 
 class SelectionTests(unittest.TestCase):
+    def test_bootstrap_has_no_repository_config(self):
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp) / 'site'
+            site_builder.build(site, ROOT / 'packaging/keys', set(), bootstrap=True)
+            assert not (site / 'rpm').exists()
+            self.assertIn('RPM repository pending', (site / 'index.html').read_text())
+
+    def test_pages_budget_includes_all_site_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp)
+            certificate = ROOT / 'packaging/keys' / site_builder.CERTIFICATE
+            (site / 'rpm').mkdir()
+            # A sparse file exercises the real limit without allocating 900 MB.
+            site_builder.landing(site, certificate, [])
+            overhead = sum(p.stat().st_size for p in site.iterdir() if p.is_file())
+            with (site / 'rpm/package.rpm').open('wb') as package:
+                package.truncate(site_builder.PAGES_BUDGET - overhead)
+                site_builder.landing(site, certificate, [])
+                package.truncate(site_builder.PAGES_BUDGET - overhead + 1)
+                with self.assertRaisesRegex(ValueError, '900,000,001 bytes.*900,000,000 byte budget'):
+                    site_builder.landing(site, certificate, [])
+
+    def test_rpm_generation_requires_and_downloads_both_assets(self):
+        before = release('v0.20.1')
+        after = release('v0.20.2')
+        selected = site_builder.select([before, after], set())
+        self.assertEqual([tag for _, tag, _ in selected], ['v0.20.2', 'v0.20.1'])
+        self.assertEqual(len(site_builder.release_packages('0.20.1', 'rex-rune-bin')), 8)
+        self.assertEqual(len(site_builder.release_packages('0.20.2', 'rex-rune-bin')), 10)
+        self.assertEqual({name for name in selected[0][2] if name.endswith('.rpm')},
+                         {'rex-rune-0.20.2-1.x86_64.rpm', 'rex-rune-0.20.2-1.aarch64.rpm'})
+        self.assertFalse(any(name.endswith('.rpm') for name in selected[1][2]))
+        after['assets'] = [asset for asset in after['assets'] if not asset['name'].endswith('.aarch64.rpm')]
+        self.assertRaises(ValueError, self.tags, [before, after])
+
     def tags(self, releases, exclude=(), require_tag=None):
         return [tag for _, tag, _ in site_builder.select(releases, set(exclude), require_tag)]
 
@@ -154,49 +193,60 @@ class SelectionTests(unittest.TestCase):
 
 
 def main():
-    unittest.main(module=__name__, argv=['selection'], exit=False, verbosity=1)
+    tests = unittest.main(module=__name__, argv=['selection'], exit=False, verbosity=1)
+    if not tests.result.wasSuccessful():
+        raise SystemExit(1)
     with tempfile.TemporaryDirectory(prefix='rex-arch-test-') as temp:
         root = Path(temp); root.chmod(0o755)
         keys = root / 'keys'; keys.mkdir()
-        home = root / 'gpg'; home.mkdir(mode=0o700)
-        env = {**os.environ, 'GNUPGHOME': str(home)}
-        password = 'throwaway-package-test-password'
-        gpg = ['gpg', '--batch', '--pinentry-mode', 'loopback', '--passphrase', password]
-        run(*gpg, '--quick-generate-key', 'Rex fixture <fixture@example.invalid>', 'ed25519', 'cert', 'never', env=env)
-        primary = next(l.split(':')[9] for l in run(*gpg, '--with-colons', '--list-keys', env=env).decode().splitlines() if l.startswith('fpr:'))
-        run(*gpg, '--quick-add-key', primary, 'ed25519', 'sign', '3y', env=env)
-        (keys / site_builder.CERTIFICATE).write_bytes(run(*gpg, '--armor', '--export', primary, env=env))
-        secret = run(*gpg, '--armor', '--export-secret-subkeys', primary, env=env).decode()
-        sign_env = {**os.environ, 'PACKAGE_SIGNING_KEY': secret, 'PACKAGE_SIGNING_PASSPHRASE': password}
         run('minisign', '-G', *minisign_compat.generate_args(), '-W',
             '-p', str(keys / 'release.pub'), '-s', str(root / 'minisign.key'))
         shutil.copy2(keys / 'release.pub', keys / 'release-backup.pub')
         releases = root / 'releases'; releases.mkdir()
         metadata = []
-        try:
+        with archive_key(root / 'gpg', keys / site_builder.CERTIFICATE) as (primary, credentials):
+            sign_env = {**os.environ, **credentials}
             # 99.0.0 is the last release under the old name; the two after it are renamed.
             for v, client in (('99.0.0', 'rex-linux'), ('99.0.1', 'rex-rune'), ('99.0.2', 'rex-rune')):
                 dist = releases / ('v' + v)
                 fixture(dist, v, client, keys / site_builder.CERTIFICATE)
+                if client == 'rex-rune':
+                    for a in arch.ARCHES:
+                        fixture_rpm(dist, v, a)
                 subprocess.run(['python3', str(SCRIPTS / 'sign-packages.py'), '--dist', str(dist),
                                 '--certificate', str(keys / site_builder.CERTIFICATE)], env=sign_env, check=True)
-                packages = sorted(p for p in dist.iterdir() if p.name.endswith(('.tar.gz', '.deb', '.pkg.tar.zst')))
+                packages = sorted(p for p in dist.iterdir() if p.name.endswith(('.tar.gz', '.deb', '.rpm', '.pkg.tar.zst')))
                 (dist / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in packages))
                 # The signing product id is the same before and after the rename.
                 run('minisign', '-S', '-s', str(root / 'minisign.key'),
                     '-m', str(dist / 'SHA256SUMS'), '-x', str(dist / 'SHA256SUMS.minisig'),
                     '-t', f'rex-linux v{v} SHA256SUMS')
                 if client == 'rex-rune':
-                    # Exercise the eight-package manifest, too.
+                    # Exercise the ten-package manifest, too.
                     manifest = load('release-manifest').generate(dist, v, '0.4.2', '2026-11-10T12:00:00-08:00')
                     assert all(entry['pacman']['name'].startswith('rex-rune-bin-') for entry in manifest['targets'].values())
                     assert all(entry['tarball']['url'].rsplit('/', 1)[1].startswith('rex-linux-') for entry in manifest['targets'].values())
                 metadata.append({'tag_name': 'v' + v, 'draft': False, 'prerelease': False, 'immutable': True,
                                  'assets': [{'name': p.name} for p in dist.iterdir()]})
             (releases / 'releases.json').write_text(json.dumps(metadata))
-            for label, exclude in (('old', '99.0.1,99.0.2'), ('new', '99.0.2'), ('newer', '')):
+            for label, exclude in (('old', '99.0.1,99.0.2'), ('new', '99.0.2'), ('newer', ''), ('rebuilt', '')):
                 subprocess.run(['python3', str(SCRIPTS / 'build-repo-site.py'), '--site', str(root / label),
                                 '--keys-dir', str(keys), '--releases-dir', str(releases), '--exclude', exclude], env=sign_env, check=True)
+            assert not (root / 'old/rpm').exists()
+            assert 'RPM repository pending' in (root / 'old/index.html').read_text()
+            for a in arch.ARCHES:
+                target = root / 'newer/rpm' / a
+                assert len(list(target.glob('*.rpm'))) == 2
+                assert len(list((root / 'new/rpm' / a).glob('*.rpm'))) == 1
+                assert (target / 'repodata/repomd.xml.asc').is_file()
+                rebuilt = root / 'rebuilt/rpm' / a
+                for rpm in target.glob('*.rpm'):
+                    assert rpm.read_bytes() == (rebuilt / rpm.name).read_bytes(), rpm.name
+                # The compressed primary index includes every RPM digest and file mtime.
+                primary_xml = next((target / 'repodata').glob('*-primary.xml.gz'))
+                other = next((rebuilt / 'repodata').glob('*-primary.xml.gz'))
+                assert hashlib.sha256(primary_xml.read_bytes()).digest() == hashlib.sha256(other.read_bytes()).digest()
+                print(f'PASS: {a} identical RPM copies and primary index across two site builds')
             # Invalid upstream content must fail BEFORE creating any database.
             damaged = releases / 'v99.0.2/rex-rune-bin-99.0.2-1-x86_64.pkg.tar.zst'
             original = damaged.read_bytes(); damaged.write_bytes(original + b'tamper')
@@ -204,8 +254,9 @@ def main():
                                      '--keys-dir', str(keys), '--releases-dir', str(releases)], env=sign_env, capture_output=True)
             assert result.returncode != 0 and not list((root / 'bad').rglob('*.db'))
             damaged.write_bytes(original)
-            # A tampered detached signature alone, with a wrong-tag checksum comment, both refuse.
+            # Reject RPM tampering, a damaged pacman signature and a wrong-tag checksum comment.
             for path, mutate in (
+                (releases / 'v99.0.2/rex-rune-99.0.2-1.aarch64.rpm', lambda b: b + b'tamper'),
                 (damaged.with_name(damaged.name + '.sig'), lambda b: b[:-4] + bytes(x ^ 1 for x in b[-4:])),
                 (releases / 'v99.0.2/SHA256SUMS.minisig', lambda b: b.replace(b'v99.0.2 SHA256SUMS', b'v99.0.0 SHA256SUMS')),
             ):
@@ -213,6 +264,8 @@ def main():
                 result = subprocess.run(['python3', str(SCRIPTS / 'build-repo-site.py'), '--site', str(root / ('bad-' + path.name)),
                                          '--keys-dir', str(keys), '--releases-dir', str(releases)], env=sign_env, capture_output=True)
                 assert result.returncode != 0, path.name
+                if path.suffix == '.rpm':
+                    assert b'package checksum mismatch' in result.stderr
                 path.write_bytes(keep)
             # Do not mount the signing home or any secret into the consumer container.
             consumer = root / 'consumer'; consumer.mkdir()
@@ -314,8 +367,6 @@ def main():
                 grep -Ei 'signature|invalid|corrupt' /tmp/refusal
                 echo 'PASS: pacman install, rex-linux-bin to rex-rune-bin by three routes, upgrade, package tamper, signature tamper, database tamper'
             ''', 'bash', primary], check=True)
-        finally:
-            subprocess.run(['gpgconf', '--homedir', str(home), '--kill', 'gpg-agent'])
     print('PASS: both makepkg architectures, signed rebuild, manifest, pacman consumer')
 
 

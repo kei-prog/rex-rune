@@ -35,6 +35,45 @@ impl CursorStyle {
     }
 }
 
+/// How fast the cursor of the pane with the keyboard blinks. Off, the default, draws it
+/// steadily. A value this version doesn't know reads as Off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorBlink {
+    Slow,
+    Normal,
+    Fast,
+    /// [`TerminalConfig::cursor_blink_ms`] is the cycle.
+    Custom,
+    #[default]
+    #[serde(other)]
+    Off,
+}
+impl CursorBlink {
+    /// In the order the control lists them.
+    pub const ALL: [CursorBlink; 5] = [
+        CursorBlink::Off,
+        CursorBlink::Slow,
+        CursorBlink::Normal,
+        CursorBlink::Fast,
+        CursorBlink::Custom,
+    ];
+    /// The shortest and longest cycle Custom accepts, in milliseconds.
+    pub const CUSTOM_MS: (u32, u32) = (400, 10_000);
+    /// Normal's cycle and Custom's until it is changed: 600 ms on and 600 ms off, the blink
+    /// time GTK, VTE and Ghostty default to.
+    pub const NORMAL_MS: u32 = 1200;
+    pub fn name(self) -> &'static str {
+        match self {
+            CursorBlink::Off => "Off",
+            CursorBlink::Slow => "Slow",
+            CursorBlink::Normal => "Normal",
+            CursorBlink::Fast => "Fast",
+            CursorBlink::Custom => "Custom",
+        }
+    }
+}
+
 /// Where one of the selection's two colours comes from. A value this version doesn't know
 /// reads as Theme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -190,6 +229,11 @@ pub struct TerminalConfig {
     pub cursor_style: CursorStyle,
     /// Draw `cursor_style` whatever shape a program asks for.
     pub cursor_force: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub cursor_blink: CursorBlink,
+    /// One whole blink, on and off, in milliseconds, under [`CursorBlink::Custom`].
+    #[serde(skip_serializing_if = "is_normal_blink")]
+    pub cursor_blink_ms: u32,
     /// Show the keys pressed so far of a multi-key shortcut in the toolbar.
     pub key_sequence_hints: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -219,6 +263,23 @@ fn is_true(value: &bool) -> bool {
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
+fn is_normal_blink(value: &u32) -> bool {
+    *value == CursorBlink::NORMAL_MS
+}
+
+impl TerminalConfig {
+    /// One whole blink of the cursor, on and off, in milliseconds; none while it is steady.
+    pub fn blink_cycle_ms(&self) -> Option<u32> {
+        let (least, most) = CursorBlink::CUSTOM_MS;
+        match self.cursor_blink {
+            CursorBlink::Off => None,
+            CursorBlink::Slow => Some(1600),
+            CursorBlink::Normal => Some(CursorBlink::NORMAL_MS),
+            CursorBlink::Fast => Some(800),
+            CursorBlink::Custom => Some(self.cursor_blink_ms.clamp(least, most)),
+        }
+    }
+}
 
 impl Default for TerminalConfig {
     fn default() -> Self {
@@ -226,6 +287,8 @@ impl Default for TerminalConfig {
             font: Default::default(),
             cursor_style: CursorStyle::default(),
             cursor_force: false,
+            cursor_blink: CursorBlink::default(),
+            cursor_blink_ms: CursorBlink::NORMAL_MS,
             key_sequence_hints: true,
             option_key: OptionKey::default(),
             local_echo: LocalEcho::default(),
@@ -324,6 +387,8 @@ mod tests {
                 let terminal = TerminalConfig {
                     cursor_style: style,
                     cursor_force: true,
+                    cursor_blink: CursorBlink::Custom,
+                    cursor_blink_ms: 1500,
                     key_sequence_hints: false,
                     option_key: OptionKey::Alt,
                     local_echo: LocalEcho::Adaptive,
@@ -481,6 +546,53 @@ mod tests {
             assert_eq!(saved["terminal"]["local_echo"], wire);
             settings.save(&path).unwrap();
             assert_eq!(Settings::load(&path).unwrap().terminal.local_echo, choice);
+        }
+    }
+
+    #[test]
+    fn cursor_blink_defaults_off_is_saved_only_when_chosen_and_bounds_its_cycle() {
+        let old: Settings =
+            serde_json::from_str(r#"{"terminal": {"cursor_style": "bar"}}"#).unwrap();
+        assert_eq!(old.terminal.cursor_blink, CursorBlink::Off);
+        assert_eq!(old.terminal.blink_cycle_ms(), None);
+        let saved = serde_json::to_value(&old).unwrap();
+        for key in ["cursor_blink", "cursor_blink_ms"] {
+            assert!(saved["terminal"].get(key).is_none(), "{key} is left out");
+        }
+        let newer: Settings =
+            serde_json::from_str(r#"{"terminal": {"cursor_blink": "strobe"}}"#).unwrap();
+        assert_eq!(newer.terminal.cursor_blink, CursorBlink::Off);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("workspace.json");
+        for (choice, wire, cycle) in [
+            (CursorBlink::Slow, "slow", 1600),
+            (CursorBlink::Normal, "normal", 1200),
+            (CursorBlink::Fast, "fast", 800),
+            (CursorBlink::Custom, "custom", 1200),
+        ] {
+            let mut settings = Settings::default();
+            settings.terminal.cursor_blink = choice;
+            let saved = serde_json::to_value(&settings).unwrap();
+            assert_eq!(saved["terminal"]["cursor_blink"], wire);
+            assert!(saved["terminal"].get("cursor_blink_ms").is_none());
+            settings.save(&path).unwrap();
+            let read = Settings::load(&path).unwrap().terminal;
+            assert_eq!(read.cursor_blink, choice);
+            assert_eq!(read.blink_cycle_ms(), Some(cycle));
+        }
+        // Only Custom reads the saved cycle, held within its range.
+        for (ms, custom) in [(0, 400), (399, 400), (900, 900), (10_001, 10_000)] {
+            let mut terminal = TerminalConfig {
+                cursor_blink: CursorBlink::Custom,
+                cursor_blink_ms: ms,
+                ..TerminalConfig::default()
+            };
+            assert_eq!(terminal.blink_cycle_ms(), Some(custom));
+            terminal.cursor_blink = CursorBlink::Fast;
+            assert_eq!(terminal.blink_cycle_ms(), Some(800));
+            let saved = serde_json::to_value(&terminal).unwrap();
+            assert_eq!(saved["cursor_blink_ms"], ms);
         }
     }
 }

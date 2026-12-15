@@ -1,6 +1,7 @@
 //! List popups: the session switcher, the host step, Commands and the pane and tab menus. No scrim;
 //! an outside press dismisses and is consumed.
 use super::{
+    commands::Run,
     drag,
     input::{list_key, rename_key},
     keycaps::keycap,
@@ -856,7 +857,11 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                         })
                         .flatten()
                         .map(|columns| (columns, name_limit)),
-                    hover_select: follows_row.then_some(Workspace::select_row),
+                    // A Reload or Copy row names its server: the pointer selects it by
+                    // its identity too, so Enter never runs another server's row (#379).
+                    hover_select: (follows_row
+                        || matches!(entry.action, Intent::Command(Run::Config(_))))
+                    .then_some(Workspace::select_row),
                 },
                 i,
                 move |s: &mut Workspace, tx: &mut Tx| s.perform(action.clone(), tx),

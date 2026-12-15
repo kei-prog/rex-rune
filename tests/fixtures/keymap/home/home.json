@@ -1,0 +1,97 @@
+{
+ "actions": [
+  {
+   "kind": "lua",
+   "name": "where"
+  },
+  {
+   "kind": "lua",
+   "name": "execs"
+  },
+  {
+   "kind": "lua",
+   "name": "execl"
+  },
+  {
+   "kind": "lua",
+   "name": "other"
+  }
+ ],
+ "bindings": [
+  {
+   "action": "client.tab.new",
+   "keys": [
+    "ctrl+b",
+    "c"
+   ],
+   "source": "settings"
+  },
+  {
+   "action": "pane.resize",
+   "args": {
+    "direction": "left"
+   },
+   "keys": [
+    "left"
+   ],
+   "mode": "resize",
+   "source": "init.lua:33"
+  },
+  {
+   "action": "where",
+   "keys": [
+    "ctrl+y"
+   ],
+   "source": "init.lua:32"
+  },
+  {
+   "action": "client.key.forward",
+   "keys": [
+    "ctrl+h"
+   ],
+   "source": "init.lua:31"
+  },
+  {
+   "action": "where",
+   "keys": [
+    "ctrl+g"
+   ],
+   "source": "init.lua:30"
+  },
+  {
+   "action": "client.settings",
+   "keys": [
+    "ctrl+g"
+   ],
+   "source": "linux"
+  },
+  {
+   "action": "client.tab.previous_global",
+   "keys": [
+    "ctrl+shift+tab"
+   ],
+   "source": "linux"
+  }
+ ],
+ "config": {
+  "exists": true,
+  "generation": 1,
+  "hash": "hash-l",
+  "instance_id": "instance:L",
+  "path": "/private/init.lua"
+ },
+ "diagnostics": [
+  {
+   "key": "ctrl+u",
+   "message": "nothing is bound to \"ctrl+u\"",
+   "severity": "warning",
+   "source": "init.lua:36"
+  }
+ ],
+ "modes": [
+  {
+   "exclusive": true,
+   "name": "resize"
+  }
+ ]
+}

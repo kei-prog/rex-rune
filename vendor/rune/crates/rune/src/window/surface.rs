@@ -72,6 +72,8 @@ pub(crate) use pacing::{
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, not(target_os = "macos"))))]
 pub(crate) use pacing::acquire;
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+pub(crate) use pacing::acquire_checked_capped;
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(
@@ -104,12 +106,14 @@ pub(crate) use policy::{
     resolve_present_mode_with_compositor_clock, win32_compositor_clock_default_mailbox,
     win32_compositor_clock_supported,
 };
-#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "windows")))]
+#[cfg(target_os = "windows")]
 pub(crate) use policy::should_use_win32_compositor_pacer;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use policy::resolve_present_mode;
+#[cfg(target_os = "macos")]
+pub(crate) use policy::present_mode_implies_vsync;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
-pub(crate) use policy::{present_mode_implies_vsync, present_mode_tracks_fifo_drain};
+pub(crate) use policy::present_mode_tracks_fifo_drain;
 pub(crate) use policy::present_mode;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use policy::{present_mode_with, present_mode_with_latency};
@@ -254,7 +258,7 @@ pub(in crate::window) const CPU_MAX_SURFACE_DIM: u32 = 16_384;
 /// attached yet.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn max_surface_dim(gpu: Option<&Gpu>) -> u32 {
-    gpu.map_or(CPU_MAX_SURFACE_DIM, |gpu| gpu.device.limits().max_texture_dimension_2d.max(1))
+    gpu.map_or(CPU_MAX_SURFACE_DIM, |gpu| gpu.max_texture_dimension_2d().max(1))
 }
 
 /// The physical drawable size for a platform-reported extent under `max_dim`.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Package an already-built native release; requires cargo and (for --deb) dpkg-dev.
+"""Package an already-built native release.
 
-Run from any directory: python3 scripts/package-release.py [--deb]
+Run from any directory: python3 scripts/package-release.py [--deb] [--rpm]
+Requires cargo, dpkg-dev for --deb, and nFPM and readelf for --rpm.
 No server connections or changes to the user's installation.
 """
 
@@ -11,11 +12,15 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import tomllib
+
+
+PACKAGE_DETAIL = "Unofficial Rune-based client. Requires Rex Server API revision 0 through 41."
 
 
 def run(*args, **kwargs):
@@ -76,9 +81,80 @@ def bridge(temp, stage, binary, version, arch):
     return tree
 
 
+def package_payload(tree, stage):
+    """Stage the files shared by the Debian and RPM packages."""
+    (tree / "usr/bin").mkdir(parents=True)
+    shutil.copy2(stage / "bin/rex-rune", tree / "usr/bin")
+    (tree / "usr/bin/rex-linux").symlink_to("rex-rune")
+    (tree / "usr/share/rex-rune").mkdir(parents=True)
+    (tree / "usr/share/applications").mkdir(parents=True)
+    shutil.copy2(stage / "resources/dev.shuv.rex-rune.desktop", tree / "usr/share/applications")
+    for size in (32, 128, 256):
+        icons = tree / f"usr/share/icons/hicolor/{size}x{size}/apps"
+        icons.mkdir(parents=True)
+        shutil.copy2(stage / f"resources/icons/{size}x{size}/apps/dev.shuv.rex-rune.png", icons)
+    doc = tree / "usr/share/doc/rex-rune"
+    shutil.copytree(stage / "licenses", doc / "licenses")
+    for filename in ("LICENSE", "README.md", "CHANGELOG.md", "BUILD-INFO"):
+        shutil.copy2(stage / filename, doc / filename)
+
+
+def package_rpm(tree, dist, version, arch, epoch):
+    """Use library capabilities so both Fedora and openSUSE can resolve them."""
+    (tree / "usr/share/rex-rune/channel").write_text("channel=rpm\n")
+    linked = re.findall(r"\(NEEDED\).*?\[([^]]+)\]", run("readelf", "-Wd", str(tree / "usr/bin/rex-rune")))
+    if not linked:
+        raise SystemExit("Did not find the release binary's linked libraries")
+    # Match the dynamic libraries listed explicitly in the .deb, including those loaded at runtime.
+    runtime = """
+        libfontconfig.so.1 libwayland-client.so.0 libwayland-cursor.so.0 libwayland-egl.so.1
+        libX11.so.6 libX11-xcb.so.1 libxcb.so.1 libxcb-render.so.0 libxcb-shape.so.0 libxcb-xfixes.so.0
+        libxkbcommon.so.0 libxkbcommon-x11.so.0 libEGL.so.1 libGL.so.1 libvulkan.so.1
+    """.split()
+    # Package-owned directories and their files; leave shared system directories to the distro.
+    contents = []
+    for path in sorted((tree / "usr").rglob("*")):
+        dest = "/" + path.relative_to(tree).as_posix()
+        if path.is_symlink():
+            contents.append({
+                "src": os.readlink(path), "dst": dest, "type": "symlink",
+                "file_info": {"mode": 0o777},
+            })
+        elif path.is_dir():
+            if dest.startswith(("/usr/share/doc/rex-rune", "/usr/share/rex-rune")):
+                contents.append({"dst": dest, "type": "dir"})
+        else:
+            mode = 0o755 if dest == "/usr/bin/rex-rune" else 0o644
+            entry = {"src": str(path), "dst": dest, "file_info": {"mode": mode}}
+            if dest == "/usr/share/doc/rex-rune/LICENSE" or dest.startswith("/usr/share/doc/rex-rune/licenses/"):
+                entry["type"] = "license"
+            elif dest.startswith("/usr/share/doc/rex-rune/"):
+                entry["type"] = "doc"
+            contents.append(entry)
+    config = tree.parent / "nfpm.json"
+    config.write_text(json.dumps({
+        "name": "rex-rune",
+        "version": version,
+        "release": "1",
+        "arch": arch,
+        "maintainer": "shuv1337 <shuv@shuv.dev>",
+        "homepage": "https://github.com/shuv1337/rex-rune",
+        "license": "MIT",
+        "description": f"Native Linux client for existing Rex terminal servers\n{PACKAGE_DETAIL}",
+        "depends": ["glibc >= 2.39", "fontconfig", "ca-certificates", "xdg-utils", "hicolor-icon-theme"]
+                   + [f"{lib}()(64bit)" for lib in sorted(set(linked + runtime))],
+        "contents": contents,
+    }))
+    package = dist / f"rex-rune-{version}-1.{arch}.rpm"
+    run("nfpm", "pkg", "--config", str(config), "--packager", "rpm", "--target", str(package),
+        env={**os.environ, "SOURCE_DATE_EPOCH": str(epoch)})
+    print(package)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deb", action="store_true")
+    parser.add_argument("--rpm", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     version = tomllib.loads((root / "Cargo.toml").read_text())["package"]["version"]
@@ -155,24 +231,14 @@ def main():
 
         write_archive(stage, name)
         write_archive(bridge(Path(temp), stage, binary, version, arch), f"rex-linux-{version}-{arch}-linux-gnu")
+        if args.rpm or args.deb:
+            tree = Path(temp) / "package"
+            package_payload(tree, stage)
+        if args.rpm:
+            package_rpm(tree, dist, version, arch, epoch)
         if args.deb:
-            deb = Path(temp) / "deb"
-            (deb / "usr/bin").mkdir(parents=True)
-            shutil.copy2(binary, deb / "usr/bin/rex-rune")
-            # The old command keeps working for scripts and key bindings.
-            (deb / "usr/bin/rex-linux").symlink_to("rex-rune")
-            (deb / "usr/share/rex-rune").mkdir(parents=True)
+            deb = tree
             (deb / "usr/share/rex-rune/channel").write_text("channel=deb\nhint=Install the latest .deb from GitHub Releases\n")
-            (deb / "usr/share/applications").mkdir(parents=True)
-            shutil.copy2(root / "resources/dev.shuv.rex-rune.desktop", deb / "usr/share/applications")
-            for size in (32, 128, 256):
-                icons = deb / f"usr/share/icons/hicolor/{size}x{size}/apps"
-                icons.mkdir(parents=True)
-                shutil.copy2(root / f"resources/icons/{size}x{size}/apps/dev.shuv.rex-rune.png", icons)
-            doc = deb / "usr/share/doc/rex-rune"
-            shutil.copytree(licenses, doc / "licenses")
-            for filename in ("LICENSE", "README.md", "CHANGELOG.md", "BUILD-INFO"):
-                shutil.copy2(stage / filename, doc / filename)
             (deb / "DEBIAN").mkdir()
             (deb / "debian").mkdir()
             (deb / "debian/control").write_text("Source: rex-rune\n\nPackage: rex-rune\nArchitecture: any\nDescription: Rex client\n")
@@ -190,7 +256,7 @@ def main():
                 "Replaces: rex-linux\nConflicts: rex-linux\nProvides: rex-linux\n"
                 "Homepage: https://github.com/shuv1337/rex-rune\n"
                 "Description: Native Linux client for existing Rex terminal servers\n"
-                " Unofficial Rune-based client. Requires Rex Server API revision 0 through 37.\n"
+                f" {PACKAGE_DETAIL}\n"
             )
             package = dist / f"rex-rune_{version}_{deb_arch}.deb"
             run("dpkg-deb", "--root-owner-group", "--build", str(deb), str(package), env={**os.environ, "SOURCE_DATE_EPOCH": str(epoch)})

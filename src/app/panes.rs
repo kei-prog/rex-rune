@@ -656,6 +656,7 @@ fn pane_card(
                     .terminal
                     .cursor_force
                     .then(|| s.settings.terminal.cursor_style.shape()),
+                blink_off: keyboard && s.cursor_blink.hides(&key),
                 ime: (keyboard && !s.copy_mode_on(&key) && !s.link_hints_on(&key))
                     .then(|| s.terminal_option_as_alt()),
                 colors,

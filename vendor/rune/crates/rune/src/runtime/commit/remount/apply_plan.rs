@@ -27,6 +27,27 @@ fn build_indexed_row(
     row
 }
 
+/// Restores authored unclamped styles for previously clamped `anchored_fit` overlays (reindexed
+/// through `old_to_new`) before a full-root remount `solve()` so `fit_anchored` re-evaluates them
+/// against current anchor positions and re-records `above_fit_styles` for future `Relayout`s.
+fn restore_above_fit_for_full_solve(
+    taffy: &mut LayoutEngine,
+    nodes: &[Node],
+    old_to_new: &[u32],
+    above_fit_styles: &[(usize, CompactStyle)],
+) {
+    for &(old_idx, ref orig_style) in above_fit_styles {
+        let Some(&new_idx_u32) = old_to_new.get(old_idx) else { continue };
+        if new_idx_u32 == u32::MAX { continue; }
+        let Some(n) = nodes.get(new_idx_u32 as usize) else { continue };
+        taffy.set_style_and_mark_ancestors(
+            n.taffy,
+            orig_style.clone(),
+            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
+        );
+    }
+}
+
 const EMPTY_ROLE_IN_SCOPE: u8 = 1 << 0;
 const EMPTY_ROLE_ANCESTOR: u8 = 1 << 1;
 const EMPTY_ROLE_PORTAL: u8 = 1 << 2;
@@ -102,7 +123,7 @@ impl Measurement<'_> {
         if can_skip_solve {
             for (i, n) in self.nodes.iter().enumerate() {
                 if n.is_secure()
-                    || n.cold.get().is_some_and(|c| c.pixel_aspect.is_some())
+                    || boundary::node_has_blocking_pixel_aspect(n, Some(self.layout.style(n.taffy)))
                 {
                     can_skip_solve = false;
                     break;
@@ -184,8 +205,6 @@ impl Measurement<'_> {
             None,
             None,
         );
-        old_to_new.clear();
-        self.memo.remount_old_to_new = old_to_new;
         taffy.finish_flatten();
 
         let root_id = nodes[0].taffy;
@@ -213,9 +232,7 @@ impl Measurement<'_> {
                 }
             }
             if text.text_epoch() == start_text_epoch {
-                if any_kept && self.committing {
-                    text.touch_kept_layouts();
-                }
+                let _ = any_kept;
                 self.stats.layout_nodes = nodes.len();
                 if self.committing {
                     self.stats.layout_total_nodes = nodes.len();
@@ -234,11 +251,15 @@ impl Measurement<'_> {
                             .map(|p| nodes[p].taffy),
                     );
                 }
+                restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
                 self.solve(text, taffy, root_id, nodes, &reused)
             }
         } else {
+            restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
             self.solve(text, taffy, root_id, nodes, &reused)
         };
+        old_to_new.clear();
+        self.memo.remount_old_to_new = old_to_new;
 
         if self.measure_virtuals(&nodes, false, None) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
@@ -305,6 +326,7 @@ impl Measurement<'_> {
         boundary_env: RemountBoundaryEnv,
         mut plans: Vec<Plan>,
         skipped: &SkippedVirtuals,
+        allow_retry_preserve: bool,
     ) -> RemountOutcome {
         if plans.is_empty() {
             return self.finish_empty_remount(text, &boundary_env);
@@ -323,7 +345,7 @@ impl Measurement<'_> {
                 }
                 Plan::Items(plan) => {
                     for key in &plan.next_mounted {
-                        if plan.mounted_items.contains_key(key) {
+                        if emit::can_reuse_item(self.nodes, self.layout, plan, key) {
                             kept_rows.insert(crate::memo::virtual_row_tag(&plan.path, key));
                         }
                     }
@@ -454,7 +476,7 @@ impl Measurement<'_> {
                     Plan::Items(plan) => {
                         let enclosing = self.retained.enclosing_id(&plan.path);
                         for (pos, key) in plan.next_mounted.iter().enumerate() {
-                            if !plan.mounted_items.contains_key(key) {
+                            if !emit::can_reuse_item(self.nodes, self.layout, plan, key) {
                                 let p_before = crate::el::portal::portal_gen();
                                 let t_before = crate::el::portal::overlay_target_gen();
                                 let mut build_item = || virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
@@ -668,16 +690,20 @@ impl Measurement<'_> {
                             );
                         }
                     }
+                    restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
                     self.solve(text, taffy, root_id, nodes, &reused)
                 }
             }
         } else {
+            restore_above_fit_for_full_solve(&mut taffy, &nodes, &old_to_new, &boundary_env.above_fit_styles);
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         old_to_new.clear();
         self.memo.remount_old_to_new = old_to_new;
         if self.measure_virtuals(&nodes, false, None) {
-            if let Some((b_idx, _)) = solved_boundary {
+            if !allow_retry_preserve
+                && let Some((b_idx, _)) = solved_boundary
+            {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);

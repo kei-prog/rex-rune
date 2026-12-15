@@ -21,13 +21,18 @@ Environment:
   REX_BIN    the client to test (default target/debug/rex-rune).
   REX_VPTR   the virtual input helper (default tools/vptr/target/release/vptr).
 Nothing reaches the person's desktop, server, bus or settings: every process gets its own
-HOME, XDG directories, runtime directory and bus, and the folder is removed at the end.
+HOME, XDG directories, runtime directory and bus, and the folder is removed at the end. The
+runtime directory, which holds the bus, the Rex server's socket and sway's, moves to a short
+folder of its own under /tmp when the scratch folder is too deep for a Unix socket
+(scripts/private_sockets.py).
 """
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,11 +41,15 @@ import time
 SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
+from private_sockets import SWAY, exit_on_sigterm, ignore_sigterm, socket_dir
 from private_xvfb import start_xvfb
 
 ROOT = SCRIPTS.parent
 BINARY = os.environ.get("REX_BIN", str(ROOT / "target/debug/rex-rune"))
 VPTR = os.environ.get("REX_VPTR", str(ROOT / "tools/vptr/target/release/vptr"))
+
+# The sockets this fixture makes in its runtime directory.
+SOCKETS = ("bus", "rex.sock", *SWAY)
 
 # The end window button extends to the corner. App buttons have their own pitch.
 BAR, BUTTON, EDGE, DIVIDER = 40, 36, 44, 13
@@ -129,9 +138,9 @@ class Fixture:
         self.layout = layout
         self.processes = []
         self.logs = []
+        self.folders = contextlib.ExitStack()
         self.env = {k: v for k, v in os.environ.items()
                     if k in ("PATH", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "SHELL", "TERM")}
-        self.runtime = work / "runtime"
 
     def __enter__(self):
         try:
@@ -148,10 +157,12 @@ class Fixture:
         work = self.work
         for name, folder in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                              ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache"),
-                             ("XDG_DATA_HOME", "data"), ("XDG_RUNTIME_DIR", "runtime")]:
+                             ("XDG_DATA_HOME", "data")]:
             path = work / folder
             path.mkdir(mode=0o700)
             self.env[name] = str(path)
+        self.runtime = self.folders.enter_context(socket_dir(work / "runtime", SOCKETS, "rex-wb-"))
+        self.env["XDG_RUNTIME_DIR"] = str(self.runtime)
         stub = work / "bin"
         stub.mkdir()
         (stub / "tailscale").write_text("#!/bin/sh\nexit 1\n")
@@ -178,7 +189,7 @@ class Fixture:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         assert self.portal.stdout.readline().strip() == "ready", "the stand-in portal did not start"
 
-        socket = work / "rex.sock"
+        socket = self.runtime / "rex.sock"
         self.endpoint = f"unix://{socket}"
         self.spawn(["rex", "server", "run", "--listen", self.endpoint, "--restore=false",
                     "--config", "/dev/null", "--state-dir", str(work / "server")], "server")
@@ -217,6 +228,8 @@ class Fixture:
                            "--window-size", size], "client", extra)
 
     def close(self):
+        # Back to the previous handler afterwards, for the next desktop.
+        previous = ignore_sigterm()
         for process in reversed(self.processes):
             if process.poll() is None:
                 process.terminate()
@@ -228,6 +241,8 @@ class Fixture:
                 process.wait()
         for log in self.logs:
             log.close()
+        self.folders.close()
+        signal.signal(signal.SIGTERM, previous)
 
 
 def right_x(width, index, count):
@@ -417,6 +432,7 @@ if __name__ == "__main__":
     parser.add_argument("--wayland", action="store_true")
     parser.add_argument("--captures", type=Path)
     args = parser.parse_args()
+    exit_on_sigterm()
     if args.captures:
         args.captures.mkdir(parents=True, exist_ok=True)
     legs = [leg for leg, chosen in ((x11, args.x11), (wayland, args.wayland))

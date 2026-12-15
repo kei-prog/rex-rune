@@ -105,9 +105,8 @@ fn an_action_with_a_direction_has_a_row_a_direction() {
         assert_eq!(row.id(), format!("pane.focus:{direction}"));
     }
     assert_eq!(
-        titles(&rows)
-            .iter()
-            .filter(|title| title.starts_with("Move tab "))
+        rows.iter()
+            .filter(|row| row.action == "client.tab.move")
             .count(),
         4
     );

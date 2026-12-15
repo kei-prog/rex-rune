@@ -29,11 +29,11 @@ mod scroll;
 mod trim;
 
 use diff::{
-    Scratch, add, area_u64, bounds, bounds_from_quad, changed_with_occlude_inline, checked_bounds,
+    Scratch, add, area_u64, bounds_from_quad, changed_with_occlude_inline, checked_bounds,
     clip_bounds, cluster_many, intersect_rect, join,
 };
 #[cfg(test)]
-use diff::{changed, changed_general, changed_with_prefix, middle_union};
+use diff::{bounds, changed, changed_general, changed_with_prefix, middle_union};
 
 /// Above this integer percentage of the window, a frame draws all of it.
 pub(crate) const MOST_PCT: u32 = 60;
@@ -149,6 +149,9 @@ pub(crate) struct Damage {
     scratch: Scratch,
     #[cfg(not(target_arch = "wasm32"))]
     scroll: scroll::ScrollScratch,
+    /// Per-instance scroll-hint continuity preserved across coasting ticks.
+    #[cfg(not(target_arch = "wasm32"))]
+    scroll_continuity: plan::ScrollContinuity,
     /// The last change seen, however much was drawn (frame-profile).
     #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
     pub(crate) seen: Option<[u32; 4]>,

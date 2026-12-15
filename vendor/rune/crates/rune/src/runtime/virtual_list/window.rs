@@ -30,7 +30,7 @@ impl types::TreeState {
                 let (pos, ext) = if v.horizontal { (drawn[j][0], drawn[j][2]) } else { (drawn[j][1], drawn[j][3]) };
                 ext > 0.0 && pos < end && pos + ext > start
             }) {
-                v.drawn.extend(nodes[j].key.as_deref().map(str::to_owned));
+                v.drawn.extend(nodes[j].key.as_deref().map(crate::el::virtual_list::RowKey::new));
             }
         }
     }
@@ -229,14 +229,21 @@ impl RuntimeCore {
 
     /// Queues scroll reveals for virtual lists whose `reveal_selected` row changed on a commit.
     pub(in crate::runtime) fn queue_reveal_selected(&mut self, tx: &mut Tx, pointer_hover: bool) {
+        let mut took_reveal = false;
         for (path, v) in &mut self.commit.virtuals {
-            if let Some(key) = v.reveal_selected.take() && !pointer_hover {
-                // Use the keyed ancestor path so identical row keys in other lists do not
-                // intercept the reveal, including when this row is still virtual.
-                let scope = element_path::keyed_scope(path);
-                let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
-                tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
+            if let Some(key) = v.reveal_selected.take() {
+                took_reveal = true;
+                if !pointer_hover {
+                    // Use the keyed ancestor path so identical row keys in other lists do not
+                    // intercept the reveal, including when this row is still virtual.
+                    let scope = element_path::keyed_scope(path);
+                    let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
+                    tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
+                }
             }
+        }
+        if took_reveal {
+            self.commit.sync_virtuals_gauge();
         }
     }
 
@@ -295,12 +302,23 @@ impl RuntimeCore {
         v.needs_window(offset, pinned)
     }
 
+    /// Whether an index-built list should schedule a follow-up `VIRTUAL_FILL` frame:
+    /// `VirtualFill::Lazy` only wakes the runtime when its viewport is uncovered (never for
+    /// offscreen overscan), while `Budgeted` and `Eager` follow `wants_window`.
+    fn wants_fill_frame(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
+        if v.fill_mode() == crate::el::VirtualFill::Lazy {
+            self.viewport_uncovered(path, v)
+        } else {
+            self.wants_window(path, v)
+        }
+    }
+
     /// Whether an index-built list wants its window moved, and whether one of those lists' own
     /// viewports moved this frame. Another viewport's motion invalidates nothing here.
     fn virtual_demand(&self) -> (bool, bool) {
         let (mut wanted, mut moved) = (false, false);
         for (path, v) in &self.commit.virtuals {
-            if !v.indexed || !self.wants_window(path, v) { continue; }
+            if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             wanted = true;
             moved |= self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
         }
@@ -312,7 +330,7 @@ impl RuntimeCore {
     fn virtual_unfilled(&self) -> usize {
         let mut unfilled = 0;
         for (path, v) in &self.commit.virtuals {
-            if !v.indexed || !self.wants_window(path, v) { continue; }
+            if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
             unfilled += v.unfilled(offset, pinned);
         }

@@ -111,7 +111,7 @@ impl Mock {
             &mut HashMap::new(),
             &mut self.state,
             &mut self.sweep,
-            None,
+            &keymap::Declared::default(),
             &mut server_info::Reader::default(),
             &mut hosts::Reader::default(),
         )
@@ -151,11 +151,12 @@ impl Mock {
     }
 
     async fn send_response(&mut self, req: &Value, seq: u64, mut body: Value) {
-        // The read can carry launch arguments and environment, unlike the event.
+        // The read can carry launch arguments, environment and path, unlike the event.
         if let Some(record) = body["records"].get_mut(0) {
             record["command"] = json!([SENTINEL]);
             record["reported_command"] = json!([SENTINEL]);
             record["env"] = json!([SENTINEL]);
+            record["program_path"] = json!(SENTINEL);
         }
         send(
             &mut self.ws,
@@ -227,6 +228,29 @@ async fn detected_event_wins_over_an_older_read_and_keeps_only_metadata() {
     assert_eq!(row.source, Source::Detected);
     assert_eq!(row.trust, Trust::Untrusted(Reason::ExtraArgument));
     assert!(!format!("{row:?}").contains(SENTINEL));
+}
+
+#[tokio::test]
+async fn resume_path_refusals_survive_reads_and_events() {
+    use crate::program_resume::{Reason, Trust};
+
+    let mut mock = Mock::new(38, &[B1]).await;
+    mock.watch(Some(SESSION)).await;
+    let read = mock.request(SESSION, B1).await;
+    let mut body = snapshot("demo");
+    body["records"][0]["untrusted_reason"] = json!("program_not_found");
+    mock.send_response(&read, 9, body.clone()).await;
+    mock.finish().await;
+    assert_eq!(
+        mock.model().program_resume[B1].records[0].trust,
+        Trust::Untrusted(Reason::ProgramNotFound)
+    );
+    body["records"][0]["untrusted_reason"] = json!("program_in_dir");
+    mock.event(report(10, SESSION, B1, body)).await;
+    assert_eq!(
+        mock.model().program_resume[B1].records[0].trust,
+        Trust::Untrusted(Reason::ProgramInDir)
+    );
 }
 
 #[tokio::test]

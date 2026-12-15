@@ -163,14 +163,15 @@ impl RuntimeCore {
         if self.commit.retained.has_pending_live() {
             if self.commit.state_unchanged
                 && !self.commit.relayout
-                && self.commit.watch.cause & CommitWhy::VIRTUAL == 0
+                && (self.commit.watch.cause & CommitWhy::VIRTUAL == 0
+                    || !self.has_exterior_virtual_demand())
                 && self.retained_global_blocker(tx).is_none()
             {
                 return (CommitKind::Retained, None);
             }
             return (CommitKind::Rebuild, None);
         }
-        let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved
+        let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved && self.kbd.focus_request.is_none() && self.kbd.focus_owed.is_none()
             && self.commit.reuse.scale == self.env.scale
             && !self.window_size_moved()
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
@@ -189,6 +190,23 @@ impl RuntimeCore {
             RemountCheck::GlobalBlocked => (CommitKind::Rebuild, None),
             RemountCheck::ListBlocked(path, blocker) => (CommitKind::Rebuild, Some((path, blocker))),
         }
+    }
+
+    /// Whether any virtual list or `virtual_items` container outside the pending dirty
+    /// `RetainedRegion`s currently wants a window update.
+    fn has_exterior_virtual_demand(&self) -> bool {
+        let focused = self.kbd.focus.path();
+        self.commit.virtuals.iter().any(|(path, v)| {
+            !self.commit.retained.path_under_pending_live(path) && self.wants_window(path, v)
+        }) || self.commit.virtual_items.iter().any(|(path, c)| {
+            !self.commit.retained.path_under_pending_live(path)
+                && !self
+                    .tree
+                    .id_of_path(path)
+                    .and_then(|id| self.tree.index_of_id(id))
+                    .is_some_and(|i| self.tree.nodes[i].hidden() || self.subtree_exiting(i))
+                && c.wants_window(path, focused)
+        })
     }
 
     /// Which way this commit measures. Both shortcuts need everything the view reads to be as
@@ -377,8 +395,35 @@ impl RuntimeCore {
                     #[cfg(test)]
                     inject_mid_pass_epoch_bump: std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump),
                 };
+                let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
+                let retry_env = (!full_virtual_window).then(|| {
+                    #[cfg(test)]
+                    let mut env = boundary_env.clone();
+                    #[cfg(not(test))]
+                    let env = boundary_env.clone();
+                    #[cfg(test)]
+                    { env.inject_mid_pass_epoch_bump = false; }
+                    env
+                });
                 let (m, text) = this.reused_measurement(app, true);
-                match m.remount_virtuals(text, boundary_env) {
+                let outcome = match m.remount_virtuals_pass(
+                    text,
+                    boundary_env,
+                    full_virtual_window,
+                    retry_env.is_some(),
+                    false,
+                ) {
+                    commit::remount::RemountOutcome::Retry => {
+                        if let Some(env) = retry_env {
+                            let (m, text) = this.reused_measurement(app, true);
+                            m.remount_virtuals_pass(text, env, true, false, true)
+                        } else {
+                            commit::remount::RemountOutcome::Retry
+                        }
+                    }
+                    other => other,
+                };
+                match outcome {
                     commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
                     commit::remount::RemountOutcome::Retry => { this.refresh_layout_seen(); this.measure_retry(app, tx) }
                     commit::remount::RemountOutcome::Fallback => { this.refresh_layout_seen(); this.measure(app, tx) }
@@ -422,7 +467,9 @@ impl RuntimeCore {
                 if env_changed {
                     self.commit.retained.note_fallback(Reason::EnvironmentChanged);
                 } else if self.commit.state_unchanged {
-                    let reason = if self.commit.watch.cause & CommitWhy::VIRTUAL != 0 {
+                    let reason = if self.commit.watch.cause & CommitWhy::VIRTUAL != 0
+                        && self.has_exterior_virtual_demand()
+                    {
                         Reason::LayoutBoundsChanged
                     } else {
                         self.retained_global_blocker(tx).unwrap_or(Reason::GlobalBlocked)
@@ -631,7 +678,11 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
                 return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
             }
         } else {
-            let input = spec.as_text_input_with(n.input.as_deref(), scale);
+            let mut input = spec.as_text_input_with(n.input.as_deref(), scale);
+            if n.is_secure() || n.in_secure() {
+                input.redacted = true;
+                input.by_paragraph = false;
+            }
             if let Some(TextLayout::Custom(custom)) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
                 let content = spec.display_str(n.input.as_deref());
                 let (custom, elided) = elide_custom_layout(text, spec, content, w, scale, custom);
@@ -657,7 +708,12 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
     let mut layout = if live {
         text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
     } else {
-        match text.layout_text(&spec.as_text_input_with(n.input.as_deref(), scale), is_input, scale, wrap, line_alignment(spec), n.text_layout()) {
+        let mut input = spec.as_text_input_with(n.input.as_deref(), scale);
+        if n.is_secure() || n.in_secure() {
+            input.redacted = true;
+            input.by_paragraph = false;
+        }
+        match text.layout_text(&input, is_input, scale, wrap, line_alignment(spec), n.text_layout()) {
             TextLayout::Single(l) => l,
             TextLayout::Custom(custom) => {
                 let content = spec.display_str(n.input.as_deref());

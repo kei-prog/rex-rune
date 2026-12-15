@@ -222,7 +222,9 @@ pub fn debug_info(s: &Workspace) -> String {
         s.chrome.active_theme(&s.settings).name,
         (s.settings.ui_scale * 100.).round()
     ));
-    let (family, fallbacks) = s.options.fonts(&s.settings);
+    // What terminals are asked to draw in now: a font chosen in Settings ends this
+    // launch's `--font`, and a change to the fallback list its `--font-fallback`.
+    let (family, fallbacks) = (&s.fonts.requested, s.fallbacks_in_use());
     info.push_str(&format!(
         "Terminal font: {family} {} pt, {}\n",
         s.settings.font_size,

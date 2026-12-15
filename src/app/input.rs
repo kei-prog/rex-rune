@@ -75,6 +75,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
         generation: s.keymap_generation,
         server_revision: s.model().keymap_revision,
         connected: s.model().connected,
+        layer: s.keymap_for(s.active).layer,
     };
     if s.bindings.context.as_ref() != Some(&context) {
         s.bindings.adopt_modes(context.owner());
@@ -82,18 +83,19 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
         s.bindings.context = Some(context);
     }
     let model = &s.hosts[s.active].model;
-    let snapshot = model
-        .keymap
-        .as_ref()
-        .filter(|k| model.connected && k.generation == s.keymap_generation);
-    let server_actions = snapshot.map(|k| k.reply.actions.as_slice()).unwrap_or(&[]);
-    let map = model
-        .keymap
-        .as_ref()
-        .filter(|k| model.connected && k.generation == s.keymap_generation)
-        .map(|k| &k.resolved)
-        .unwrap_or(&s.local_keymap);
-    let modes = snapshot.map(|k| k.reply.modes.as_slice()).unwrap_or(&[]);
+    // The keymap in effect for the session on screen: its host's own, or this computer's
+    // config layered over it. Read from the fields it needs, so `s.bindings` stays free.
+    let effective = super::home::effective(
+        &s.hosts,
+        &s.home,
+        &s.settings,
+        &s.local_keymap,
+        s.keymap_generation,
+        s.active,
+    );
+    let scope = effective.scope;
+    let map = effective.resolved;
+    let modes = effective.modes();
     let exclusive = s
         .bindings
         .modes
@@ -123,13 +125,13 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
         {
             return false;
         }
-        match actions::classify(binding, server_actions) {
+        match actions::classify_in(binding, scope) {
             actions::Kind::Local(spec) => {
                 !global_only
                     || spec.global()
                     || searching && matches!(spec.name, "client.find.next" | "client.find.previous")
             }
-            actions::Kind::Forward | actions::Kind::Server { .. } => {
+            actions::Kind::Forward | actions::Kind::Server { .. } | actions::Kind::Home { .. } => {
                 !global_only && !in_copy && !in_hints && model.connected
             }
             actions::Kind::Skip => false,
@@ -188,7 +190,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                 s.bindings.modes.remove(index);
                 once = true;
             }
-            match actions::classify(&binding, server_actions) {
+            match actions::classify_in(&binding, scope) {
                 actions::Kind::Local(spec) => {
                     if (s.in_copy_mode() || s.in_link_hints()) && spec.blocked_in_copy_mode() {
                         s.bindings.consumed.insert(identity, true);
@@ -235,6 +237,14 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                             window,
                         },
                     );
+                    true
+                }
+                actions::Kind::Home { repeats } => {
+                    s.clear_focus_history_walk();
+                    s.bindings
+                        .consumed
+                        .insert(identity, sequence || once || !repeats);
+                    s.run_home_action(binding.action, binding.args, "key");
                     true
                 }
                 actions::Kind::Skip => false,
@@ -499,13 +509,7 @@ pub(super) fn keyboard_state_key(key: &Key) -> bool {
 /// Whether the window's server keymap holds an exclusive mode open, where no unbound key
 /// reaches the terminal.
 fn in_exclusive_mode(s: &Workspace) -> bool {
-    let model = &s.hosts[s.active].model;
-    let modes = model
-        .keymap
-        .as_ref()
-        .filter(|k| model.connected && k.generation == s.keymap_generation)
-        .map(|k| k.reply.modes.as_slice())
-        .unwrap_or(&[]);
+    let modes = s.keymap_for(s.active).modes();
     s.bindings
         .modes
         .iter()

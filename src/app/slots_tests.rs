@@ -2546,8 +2546,8 @@ fn lone_slot_tabs_keep_their_host_and_actions_with_pins_and_sidebar_rows() {
 #[test]
 fn only_the_changed_slot_reveals_its_tab_after_rename_resize_or_reorder() {
     let (mut ws, _rx) = two_hosts(true, (1280., 720.));
-    for index in 0..2 {
-        ws.hosts[index].model.views.insert(
+    for (index, host) in ws.hosts[..2].iter_mut().enumerate() {
+        host.model.views.insert(
             format!("s{index}"),
             super::workspaces_tests::view_of(
                 &[
@@ -2941,8 +2941,8 @@ fn four_slots_keep_their_controls_beside_a_wide_sidebar_at_minimum_size() {
     let (mut ws, _rx) = two_hosts(true, (640., 480.));
     ws.sidebar.set_open(true);
     ws.sidebar.drag_to(360.);
-    for index in 0..2 {
-        ws.hosts[index].model.views.insert(
+    for (index, host) in ws.hosts[..2].iter_mut().enumerate() {
+        host.model.views.insert(
             format!("s{index}"),
             super::workspaces_tests::view_of(&["w", "another"], index),
         );
@@ -3353,10 +3353,10 @@ fn lone_tab_reserves_the_full_status_before_optional_glyphs_and_duplicate_names(
             PaneDensity::Comfortable
         };
         ws.sidebar.set_open(false);
-        for host in 0..2 {
-            let model = &mut ws.hosts[host].model;
+        for (index, host) in ws.hosts[..2].iter_mut().enumerate() {
+            let model = &mut host.model;
             model.sessions[0].label = "Example session with a long label".into();
-            model.views.get_mut(&format!("s{host}")).unwrap().windows[0].label =
+            model.views.get_mut(&format!("s{index}")).unwrap().windows[0].label =
                 Some(model.sessions[0].label.clone());
         }
         ws.hosts[0]
@@ -3641,8 +3641,8 @@ fn window_focus_loss_closes_every_context_menu_and_no_other_panel() {
 #[test]
 fn a_slot_rail_scrolled_away_by_hand_stays_put_through_title_and_mute_changes() {
     let (mut ws, _rx) = two_hosts(true, (1280., 720.));
-    for index in 0..2 {
-        ws.hosts[index].model.views.insert(
+    for (index, host) in ws.hosts[..2].iter_mut().enumerate() {
+        host.model.views.insert(
             format!("s{index}"),
             super::workspaces_tests::view_of(
                 &[
@@ -3723,8 +3723,8 @@ fn a_slot_rail_scrolled_away_by_hand_stays_put_through_title_and_mute_changes() 
 #[test]
 fn a_slot_rail_follows_a_title_that_grows_shrinks_and_grows_again() {
     let (mut ws, _rx) = two_hosts(true, (1280., 720.));
-    for index in 0..2 {
-        ws.hosts[index].model.views.insert(
+    for (index, host) in ws.hosts[..2].iter_mut().enumerate() {
+        host.model.views.insert(
             format!("s{index}"),
             super::workspaces_tests::view_of(
                 &[

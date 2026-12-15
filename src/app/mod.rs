@@ -9,6 +9,7 @@ mod bindings;
 mod commands;
 mod compatibility;
 mod copy_mode;
+mod cursor_blink;
 mod dialogs;
 mod directory;
 mod discover;
@@ -26,6 +27,7 @@ mod font_size;
 mod fonts;
 mod help;
 mod hints;
+mod home;
 mod input;
 mod integrations;
 mod keycaps;
@@ -55,6 +57,7 @@ mod prompts;
 mod quick_preview;
 mod recorder;
 mod remote;
+mod rex_config;
 mod select_copy;
 mod settings_kit;
 mod settings_nav;
@@ -143,6 +146,8 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     let insets = cx.chrome_insets();
     s.window_state
         .set(window_controls::WindowState::of(cx, maximized));
+    // The poll that steps the cursor's blink has no view context to ask.
+    s.cursor_blink.reduced_motion.set(cx.is_reduced_motion());
     if s.unified_title {
         // The title row grows with the interface zoom, and the traffic lights stay centred in it.
         cx.titlebar_height(platform::chrome::TITLE_ROW * scale);
@@ -156,14 +161,24 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     // Device pixels per point, so terminal box drawing lands on whole pixels.
     let mut toasts = dialogs::toasts(s, viewport);
     body = body.child(panes::area(s, cx.env().scale * scale, &mut toasts));
+    // A floating window only: one that is maximized, full screen or tiled against an edge
+    // stays square, as does one whose corners the desktop would show as black.
+    let rounded = s.rounds_window()
+        && !maximized
+        && !full_screen
+        && !cx.tiled_edges().is_some_and(|edges| edges.any());
     let mut root = el()
         .key("root")
         .absolute(0., 0.)
         .size(viewport[0], viewport[1])
         .origin(0., 0.)
         .scale(scale)
-        .scale_motion(STILL)
-        .fill(rgb(ground()));
+        .scale_motion(STILL);
+    // A rounded window paints the ground once, on the element that is clipped: a second
+    // fill under the same curve would make its antialiased edge more opaque.
+    if !rounded {
+        root = root.fill(rgb(ground()));
+    }
     root = root.child(
         col()
             .absolute(0., 0.)
@@ -291,6 +306,13 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 })
         }))
         .child(root);
+    if rounded {
+        // Outside the interface zoom, so the radius is in window points. The resize bands
+        // are added after this and stay rectangular.
+        window = window
+            .continuous_corners()
+            .clip_rounded(platform::chrome::WINDOW_RADIUS);
+    }
     let hover =
         s.settings.interface.toolbar == rex_rune::settings::interface::ToolbarBehavior::OnHover;
     if hover {
@@ -357,7 +379,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let settings_changed = s.poll_settings(now, tx);
     let prompts_changed = s.poll_prompts(now, tx);
     let focus_history_changed = s.poll_focus_history(now, tx);
-    let toolbar_changed = toolbar_reveal::poll(s, clock);
+    let toolbar_changed = toolbar_reveal::poll(s, clock) | s.poll_cursor_blink(clock, tx);
     let mut changed = s.poll_navigation(now, tx)
         || remote_changed
         || updates_changed
@@ -491,6 +513,7 @@ pub fn run(
         None => Settings::load_default()?,
     };
     let size = options.startup_size(&settings);
+    let transparent = platform::chrome::ROUND_WINDOW && settings.interface.rounded_window_corners;
     let (family, fallbacks) = options.fonts(&settings);
     let fonts = fonts::launch(family, fallbacks);
     // Before any window exists: Rune keeps the first id it is given.
@@ -524,17 +547,17 @@ pub fn run(
         });
     });
     let terminal = fonts.terminal;
-    let stand_in = fonts.stand_in;
     let restart_request = exit::Target::default();
     let sounds = sounds::Sounds::default();
     exit::arm(sounds.shutdown(), restart_request.clone(), restart);
     let mut app = app
         .init(move || {
             let mut workspace = Workspace::new(options, settings, path, handle, terminal);
-            workspace.stand_in_family = stand_in;
+            workspace.fonts.drawn_in(&fonts);
             workspace.restart = restart_request;
             workspace.sounds = sounds;
             workspace.font_catalog();
+            workspace.check_compositing();
             match recovery_notice {
                 Some(StartupNotice::Error(notice)) => workspace.notify(notice),
                 Some(StartupNotice::Info(notice)) => workspace.inform(notice),
@@ -548,6 +571,7 @@ pub fn run(
         .window_options(
             rune::WindowOptions::default()
                 .borderless(platform::chrome::OWN_FRAME)
+                .transparent(transparent)
                 .min_size((640., 480.)),
         )
         .on_ime(input::on_ime)

@@ -5,7 +5,7 @@ only the `rex-rune` client binary, its `.desktop` launcher and icons. It never
 installs, replaces or shadows the `rex` server.
 
 Stable binary releases are Linux-only, for **x86_64** (amd64) and **aarch64**
-(arm64). The current release is **0.10.0**. macOS and Windows are source builds:
+(arm64). The current release is **0.21.0**. macOS and Windows are source builds:
 see [Building and development](building.md#macos) and
 [Building and development](building.md#windows).
 
@@ -72,6 +72,62 @@ A `rex-linux-bin` install needs no change to `pacman.conf`: its next
 `sudo pacman -Syu` asks to replace it with `rex-rune-bin`. See
 [Renamed from Rex Linux](legacy-rex-linux.md).
 
+## Signed RPM repository
+
+Use dnf on Fedora or Enterprise Linux 10, or zypper on openSUSE Tumbleweed
+or Leap 16. The [package site](https://pkg.shuv.dev/) lists both repository
+files once the first release with RPMs is deployed. If the links are missing,
+wait for publication before setting up the repository.
+
+The packages require **glibc 2.39 or newer**. RHEL 9, AlmaLinux 9, Rocky
+Linux 9 and Leap 15.6 can verify the signatures but have older glibc. On RHEL 10 you
+need the full desktop library repositories. The Red Hat UBI 10 repositories
+alone lack `xdg-utils` and `libxkbcommon-x11`.
+
+First download the archive certificate and compare its primary fingerprint
+with [the committed key record](../packaging/keys/README.md).
+
+```sh
+curl -fsSLo rex-linux-archive-key.asc https://pkg.shuv.dev/rex-linux-archive-key.asc
+gpg --show-keys --with-colons rex-linux-archive-key.asc | awk -F: '/^fpr:/ {print $10; exit}'
+```
+
+Continue only if it prints `4BC4B85F4AF37FA0D834B0B52B192F3817340BAB`.
+The key retains the project's former name. Importing it trusts the key for
+RPM packages system-wide. dnf may ask separately about the metadata key.
+Check the fingerprint again before accepting. Some versions display the
+signing subkey, `55B8D5A1BB0A48B766F0323FB588FF9861CADE75`.
+
+```sh
+sudo rpm --import rex-linux-archive-key.asc
+```
+
+**Fedora, RHEL 10, AlmaLinux 10 and Rocky Linux 10**
+
+```sh
+curl -fsSLo rex-rune.repo https://pkg.shuv.dev/rpm/dnf/rex-rune.repo
+sudo install -m 0644 rex-rune.repo /etc/yum.repos.d/rex-rune.repo
+sudo dnf install rex-rune
+rex-rune --version
+```
+
+**openSUSE Tumbleweed and Leap 16**
+
+```sh
+curl -fsSLo rex-rune.repo https://pkg.shuv.dev/rpm/zypper/rex-rune.repo
+sudo zypper ar "$PWD/rex-rune.repo"
+sudo zypper refresh rex-rune
+sudo zypper install rex-rune
+rex-rune --version
+```
+
+Keep package and metadata checks enabled. Refuse a signature failure. The
+`--allow-unsigned-rpm` flag in [Manual download](#manual-download) applies
+only to verified local GitHub downloads. Get updates with
+`sudo dnf upgrade rex-rune` or `sudo zypper update rex-rune`. To stop using
+the repository, remove `/etc/yum.repos.d/rex-rune.repo` on dnf systems or
+run `sudo zypper rr rex-rune` on openSUSE.
+
 ## One-command user install or upgrade
 
 ```sh
@@ -125,6 +181,12 @@ sha256sum --ignore-missing -c SHA256SUMS
 # Debian/Ubuntu: install the one .deb matching your architecture.
 sudo apt install ./rex-rune_X.Y.Z_amd64.deb
 
+# Fedora: keep only the one .rpm matching your architecture in this directory.
+sudo dnf install ./rex-rune-*.rpm
+
+# openSUSE: use the one verified .rpm matching your architecture.
+sudo zypper install --allow-unsigned-rpm ./rex-rune-*.rpm
+
 # Or extract the matching rex-rune tarball and install for your user (no root).
 tar -xzf rex-rune-X.Y.Z-x86_64-linux-gnu.tar.gz
 cd rex-rune-X.Y.Z-x86_64-linux-gnu
@@ -134,16 +196,22 @@ bash install.sh
 The tarball installs into `~/.local/bin` with a desktop launcher and icons,
 independently of any source checkout. It needs `desktop-file-utils`; uninstall
 with `bash scripts/install-desktop.sh --uninstall`. Uninstall a `.deb` with
-`sudo apt remove rex-rune`. Neither removes preferences or changes Rex servers.
-Avoid mixing both installation methods: a user installation can shadow
+`sudo apt remove rex-rune` or an RPM with `sudo dnf remove rex-rune` on Fedora
+and `sudo zypper remove rex-rune` on openSUSE. Removal preserves preferences and
+leaves Rex servers running. Avoid mixing installation methods: a user installation can shadow
 `/usr/bin/rex-rune`.
+
+GitHub releases after v0.20.1 include RPMs. These downloads have no embedded RPM
+signature. Verify the signed `SHA256SUMS` first; GitHub build provenance is
+also available for each RPM. On openSUSE, use Zypper with `--allow-unsigned-rpm`
+for the verified local file.
 
 Prebuilt packages are built on Ubuntu 24.04 and require **glibc 2.39+**. They are
 dynamically linked, not self-contained AppImages. Install your distribution's
 graphics drivers, fontconfig (including `fc-match`), xkbcommon, Wayland/X11,
-EGL/OpenGL/Vulkan libraries, CA certificates and `xdg-utils`. On Debian/Ubuntu
-the `.deb` declares these dependencies. Rust and Zig are **not** needed to run a
-binary. A running Rex server that supports an API revision from 0 through 37 is required.
+EGL/OpenGL/Vulkan libraries, CA certificates and `xdg-utils`. The `.deb` and `.rpm`
+declare the runtime library dependencies. Rust and Zig are **not** needed to run a
+binary. A running Rex server that supports an API revision from 0 through 41 is required.
 
 ## Verify a download
 
@@ -229,7 +297,7 @@ hours; source builds never check automatically. A verified newer release offers
 **What's new**, **Updates…** and **Dismiss for this version**, with guidance for
 the detected channel: pacman (including **Update now** where the package carries
 the helper), user-writable install.sh/tarball installs (**Update now** with
-**Copy command**), `.deb` and Nix. Turn checks off in Settings → Updates
+**Copy command**), `.deb`, `.rpm` and Nix. Turn checks off in Settings → Updates
 (`updates.check`) or with `REX_RUNE_NO_UPDATE_CHECK=1`, or check on demand with
 **Check now** or `rex-rune --check-update`; background failures are silent.
 Installer updates verify the signed tarball, replace files with rollback and
@@ -241,14 +309,16 @@ Uninstalling does not remove preferences or change any Rex server:
 
 - `install.sh --uninstall` removes the user install and keeps preferences.
 - `sudo apt remove rex-rune` removes the `.deb`.
+- `sudo dnf remove rex-rune` (Fedora) or `sudo zypper remove rex-rune` (openSUSE) removes the RPM.
 - `sudo pacman -R rex-rune-bin` removes the package.
 
 ## Releases, package builds and signatures
 
-[docs/releases.md](releases.md) documents the release workflow, its eight
+[docs/releases.md](releases.md) documents the release workflow, its ten
 packages, attestations, signing keys, manual/offline signing and recovery.
 The [install-script review](install-script-review.md) records the independent
 supply-chain review and the findings applied to the installer.
 
 Packaging includes the Nix flake, Linux tarballs, Debian/Ubuntu packages and the
-pacman package. RPM, Flatpak and AUR packages are not provided.
+pacman package. RPM packages are provided for Fedora, Enterprise Linux 10 and
+openSUSE. Flatpak and AUR packages are not provided.

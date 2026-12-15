@@ -7,11 +7,11 @@
 Complete the [owner setup](#owner-setup-before-the-first-signed-release) before the first signed tag. The owner approved CI custody: signing runs in `publish`, inside the `release` environment (restricted to `v*` tags, with no required reviewer configured). The isolated signing step can be replaced with [manual signing](#manual-or-offline-signing).
 
 1. Update the version in `Cargo.toml`, the `rex-rune` entry in `Cargo.lock`, and `nix/package.nix`; update `CHANGELOG.md` and installation examples as needed.
-2. Commit and push to `master`. Run **Binary release** manually in GitHub Actions to test without publishing. The `release-tools` job tests the manifest and signs/verifies fixture metadata using encrypted throwaway keys, deleted at test exit. The separate `manual-signing-test` job gathers real build artifacts, generates metadata, and signs/verifies it with an encrypted throwaway minisign key pair in `$RUNNER_TEMP`, then deletes the key pair. It has only `contents: read`, no environment, and no production secrets. **`publish` never runs on `workflow_dispatch`, even when run on a tag**. Manual runs do not create attestations or enter the `release` environment.
+2. Commit and push to `master`. Run **Binary release** manually in GitHub Actions to test without publishing (`gh workflow run release.yml --ref master`, no inputs). Use the candidate branch instead of `master` to test changes to the workflow before merging. The `release-tools` job tests the manifest and signs/verifies fixture metadata using encrypted throwaway keys, deleted at test exit. The separate `manual-signing-test` job gathers real build artifacts, generates metadata, and signs/verifies it with an encrypted throwaway minisign key pair in `$RUNNER_TEMP`, then deletes the key pair. It has only `contents: read`, no environment, and no production secrets. **`publish` never runs on `workflow_dispatch`, even when run on a tag**. Manual runs do not create attestations or enter the `release` environment.
 3. After checking the results, create and push an annotated tag matching the package version, for example `git tag -a v0.5.0 -m 'Rex Rune 0.5.0'` and `git push origin v0.5.0`. Only stable `vX.Y.Z` versions are supported by the manifest generator.
-4. The tag workflow rebuilds all eight packages (two `rex-rune` tarballs, two [bridge tarballs](#the-rex-linux-bridge), two `.deb`s, two pacman packages), then the separate `attest` job downloads and attests them using `actions/attest-build-provenance`. `publish` requires successful attestation and proceeds on `v*` tags without pausing because no required reviewer is currently configured on the `release` environment (if a required reviewer is added later, inspect the triggering commit and workflow before approving the deployment). Builds have no signing secrets; `publish` alone receives them.
+4. The tag workflow rebuilds all ten packages (two `rex-rune` tarballs, two [bridge tarballs](#the-rex-linux-bridge), two `.deb`s, two `.rpm`s, two pacman packages). The `rpm-tests` job compares both RPM payloads with their corresponding Debian packages and tests the [signed RPM repository](#signed-rpm-repository) in Fedora, AlmaLinux and openSUSE containers. The separate `attest` job attests all packages using `actions/attest-build-provenance`. `publish` requires successful attestation and proceeds on `v*` tags without pausing because no required reviewer is currently configured on the `release` environment (if a required reviewer is added later, inspect the triggering commit and workflow before approving the deployment). Builds have no signing secrets; `publish` alone receives them.
 5. `publish` gathers both architectures, writes `SHA256SUMS`, generates `latest.json`, and uploads both as the separate `unsigned-release-metadata` artifact **before signing**, so they remain available if signing fails. It also copies `packaging/install/install.sh` byte for byte into `dist/`, signs all three files (the two metadata files and installer), verifies each signature and exact trusted comment against the repository's public keys and candidate tag, and rechecks packages ↔ `SHA256SUMS` ↔ `latest.json` consistency. **A tag run fails closed** if either secret, either public-key file, or a valid signature is missing. Nothing is published on failure.
-6. Only after verification does the job create a draft and upload **all sixteen assets** (eight packages, two detached OpenPGP pacman signatures, `SHA256SUMS`, `SHA256SUMS.minisig`, `latest.json`, `latest.json.minisig`, `install.sh`, `install.sh.minisig`), then publish and mark latest. The same approved job rebuilds and signs the package repository; a separate Pages job deploys its public artifact. Check the assets and attestations. Never move published tags, replace assets, or retrofit signatures onto old releases.
+6. Only after verification does the job create a draft and upload **all eighteen assets** (ten packages, two detached OpenPGP pacman signatures, `SHA256SUMS`, `SHA256SUMS.minisig`, `latest.json`, `latest.json.minisig`, `install.sh`, `install.sh.minisig`), then publish and mark latest. The same approved job rebuilds and signs the package repository; a separate Pages job deploys its public artifact. Check the assets and attestations. Never move published tags, replace assets, or retrofit signatures onto old releases.
 7. After `publish`, the separate `nix-cachix` job runs once per architecture in the isolated `cachix` environment, which holds only the Cachix token and never the `release` signing keys. It substitutes (or builds) the `x86_64-linux` and `aarch64-linux` Nix package outputs with a Cachix CLI from `flake.lock`'s nixpkgs, checks the binaries and pushes them. It moves the rolling `release-<system>` pin (`--keep-revisions 10`) only when the tag is at or above the highest published stable `vX.Y.Z` release, not GitHub's Latest, which is whichever release published last; runs for one architecture are serialized. Pinning is best effort when tag runs overlap: a newer run can replace a pending `nix-cachix` job, so rerun a canceled or failed job for the newest release, or recover it with `cachix-pin.yml` or the manual steps below. It blocks neither publication nor the Pages deployment. A failed `nix-cachix` job can be rerun: on an older tag it still pushes `./result` if missing but leaves the pin alone, so an older tag never rolls the pin back. `nix-cachix` needs all of `publish`, including `build-repo-site.py` after the GitHub release goes live; if `publish` fails after creating the release, `nix-cachix` is skipped. To recover, fix and rerun `repo.yml` for the package site, then run `gh workflow run cachix-pin.yml --ref master -f tag=vX.Y.Z`: in the same `cachix` environment and pin concurrency group, without the `release` signing keys, it checks that the tag is a published stable release, builds or substitutes it on both architectures, pushes it and moves the pin under the same highest-release guard (it also backfills a release published before the cache existed). Without `-f tag` it pushes the workflow ref and pins nothing. As a local fallback, for each of `x86_64-linux` and `aarch64-linux`, from a checkout of the exact release tag: run `nix build .#packages.<system>.rex-rune` (it substitutes from Cachix if `master` CI cached the commit and builds from source on a cache miss), take `out="$(readlink -f ./result)"`, run `cachix push rex-rune "$out"`, and run `cachix pin rex-rune "release-<system>" "$out" --keep-revisions 10` only if the tag is still the highest published stable release. See [the Nix binary cache](nix.md#binary-cache-cachix).
 
 The manifest is a release asset at:
@@ -19,7 +19,7 @@ The manifest is a release asset at:
 - `https://github.com/shuv1337/rex-rune/releases/latest/download/latest.json`
 - `https://github.com/shuv1337/rex-rune/releases/latest/download/latest.json.minisig`
 
-Its schema is `1`, product is `rex-linux` ([why](#the-rex-linux-bridge)), and both `x86_64-linux-gnu` and `aarch64-linux-gnu` targets are mandatory. Each target has `min_glibc`, two version-specific tarball URLs (`archive` for current clients, `tarball` for the 0.7.x updater), Debian and pacman filenames, and sizes and SHA-256 digests for each package. The generator checks all eight package hashes against `SHA256SUMS`; missing, extra, duplicate, malformed or mismatched entries fail. Output is stable for fixed inputs. `published` records metadata generation time (before publication), using an RFC 3339 Pacific Time offset (PST/PDT); `--published` allows a fixed timestamp for reproducibility. There is **no expiry**.
+Its schema is `1`, product is `rex-linux` ([why](#the-rex-linux-bridge)), and both `x86_64-linux-gnu` and `aarch64-linux-gnu` targets are mandatory. Each target has `min_glibc`, two version-specific tarball URLs (`archive` for current clients, `tarball` for the 0.7.x updater), Debian, RPM and pacman filenames, and sizes and SHA-256 digests for each package. The generator checks all ten package hashes against `SHA256SUMS`; missing, extra, duplicate, malformed or mismatched entries fail. Output is stable for fixed inputs. `published` records metadata generation time (before publication), using an RFC 3339 Pacific Time offset (PST/PDT); `--published` allows a fixed timestamp for reproducibility. There is **no expiry**.
 
 `update_from` is currently `0.4.2`, the current compatible tarball layout, not a claim that that version already has an updater. Raise the workflow's explicit floor only when an installation-layout change requires a manual reinstall. `min_glibc` defaults to `2.39`; change `--min-glibc` with any future build baseline change. Trusted signature comments name the product id, tag and file, for example `rex-linux v0.8.0 latest.json`.
 
@@ -31,7 +31,7 @@ The client was `rex-linux` through 0.7.x. Four things keep that name so those in
 | --- | --- | --- |
 | Product id `rex-linux` | `latest.json`'s `product`; the trusted comment of all three signatures | The updater in every 0.7.x client refuses any other. Current clients and `install.sh` check the same id, so there is one signing namespace |
 | Bridge tarballs `rex-linux-<version>-<target>.tar.gz` | Release assets; `tarball` in `latest.json` | The 0.7.x updater's **Update now**. `scripts/test-bridge.py` holds them to its rules |
-| The `rex-linux` command | A link in the pacman package, the `.deb`, the Nix package and upgraded `install.sh` installs; `--version` answers `rex-linux X.Y.Z` through it | The 0.7.x updater, which runs `bin/rex-linux --version` before installing; users' scripts and key bindings |
+| The `rex-linux` command | A link in the pacman package, the `.deb`, the `.rpm`, the Nix package and upgraded `install.sh` installs; `--version` answers `rex-linux X.Y.Z` through it | The 0.7.x updater, which runs `bin/rex-linux --version` before installing; users' scripts and key bindings |
 | Repository `[rex-linux]`, `rex-linux.db`, `rex-linux-archive-key.asc` | pkg.shuv.dev | Every `pacman.conf` that already has the repository. The package inside is `rex-rune-bin`, which replaces `rex-linux-bin` |
 
 [Self-update behavior](self-updates.md#updating-from-rex-linux-07x) describes what the client does after the old updater has installed it.
@@ -69,7 +69,7 @@ signatures. A passing manual test uses throwaway keys, never enters `release`,
 and does not validate the stored production secrets. Do not regenerate either
 configured key just to repeat setup.
 
-Do not paste a private key or password into chat, a PR, the repository, or a command-line argument. The backup private key must never reach GitHub. The OpenPGP package key and Pages now serve Arch at `https://pkg.shuv.dev`; APT remains later work. The package secrets are `PACKAGE_SIGNING_KEY` and `PACKAGE_SIGNING_PASSPHRASE`, not `APT_SIGNING_KEY`. See the [operator walkthrough](auto-update-operator-walkthrough.md#4-the-package-site-and-key-custody-u2) for custody, fingerprints, DNS verification, and the no-dangling-CNAME teardown order.
+Do not paste a private key or password into chat, a PR, the repository, or a command-line argument. The backup private key must never reach GitHub. The OpenPGP package key and Pages serve pacman and RPM clients at `https://pkg.shuv.dev`; APT remains later work. The package secrets are `PACKAGE_SIGNING_KEY` and `PACKAGE_SIGNING_PASSPHRASE`, not `APT_SIGNING_KEY`. See the [operator walkthrough](auto-update-operator-walkthrough.md#4-the-package-site-and-key-custody-u2) for custody, fingerprints, DNS verification, and the no-dangling-CNAME teardown order.
 
 Setup reference for a fresh repository or deliberate rotation (do not overwrite the existing CI key):
 
@@ -137,7 +137,7 @@ mode on master serves only the certificate and a not-yet-available landing page.
 The walkthrough has the exact pacman setup and hosting health checks.
 
 Official builds embed `REX_RUNE_CHANNEL=official`, Nix builds `nix`, and source
-builds default to `source`. Every install method (pacman `rex-rune-bin`, `.deb`,
+builds default to `source`. Every install method (pacman `rex-rune-bin`, `.deb`, `.rpm`,
 Nix, tarball or `install.sh`) installs only the `rex-rune` desktop client, its
 `.desktop` launcher and icons, and never installs, replaces or shadows the `rex`
 server. Packages carry a `share/rex-rune/channel` marker and a `rex-linux` link
@@ -147,12 +147,82 @@ in the walkthrough; source installation and uninstall invalidate it. The client
 reads these markers and receipts to show channel-specific upgrade guidance in
 the in-app update notice and `Settings → Updates`. Verified install.sh installs
 under `~/.local` can use **Update now**; all other channels retain package-manager
-or manual guidance. See [self-update behavior and validation](self-updates.md).
+or manual guidance, except for pacman's separate package-owned update helper.
+The RPM marker is `channel=rpm` and only offers package-manager guidance.
+See [self-update behavior and validation](self-updates.md).
+
+## Signed RPM repository
+
+The site serves `rpm/$basearch/` for x86_64 and aarch64. Both use the same
+five-release window and exclusions as pacman. Every release after v0.20.1
+must supply both RPMs. All retained RPM versions enter the index. If the
+window contains no RPM release, the site still serves pacman and labels RPM
+as pending. Bootstrap and pending builds publish no RPM configuration.
+
+The immutable GitHub RPMs have no embedded RPM signature. The minisign-signed
+`SHA256SUMS`, `latest.json` hashes and GitHub build attestations identify those
+exact downloads. After verifying the signed checksums, the builder checks the
+RPM name, version, release and architecture and uses `rpmsign --addsign` on
+**separate copies**. Those copies have different file hashes. The builder
+checks each embedded Ed25519 signature against the archive certificate in an
+isolated RPM database before running `createrepo_c`. It checks the index for
+missing packages, signs each `repodata/repomd.xml` with a detached armored
+`.asc` signature and serves the certificate beside it as `repomd.xml.key`.
+Signing runs on the runner with the existing package subkey. The Pages job
+receives only public files.
+
+The RPM signature time comes from the immutable RPM's build timestamp, or
+the signing subkey's creation time if it is newer. The file mtime also uses
+the build timestamp because it appears in `primary.xml`. With the same
+subkey and tools, a rebuild preserves package bytes and cached checksums.
+The metadata signature uses the actual signing time. The site builder
+fails above **900,000,000 bytes** across the entire Pages tree, leaving
+headroom under the 1 GB limit.
+
+[Both client configurations](install.md#signed-rpm-repository) require package
+and metadata checks. dnf expires cached metadata after one hour. Zypper uses
+`type=rpm-md` and `pkg_gpgcheck=1` to check individual packages in signed
+repositories. Never bypass a failed signature. Use a tag containing the RPM
+builder when running `repo.yml`. An older workflow can replace the entire
+site with a pacman-only build.
+
+On tag and manual runs, `rpm-tests` uses a throwaway Ed25519 subkey and the
+same RPM builder with both real architectures and an older test version.
+It verifies both metadata signatures and tests x86_64 install, execution,
+upgrade, removal and rejection of unsigned packages and altered metadata
+on Fedora, AlmaLinux 10, Tumbleweed and Leap 16. Check the `rpm-evidence-*`
+artifacts. Manual runs neither publish nor use release secrets.
+
+### Refresh the RPM certificate after a signing subkey change
+
+Both dnf and zypper users must re-import the updated certificate. RPM 4 can
+keep the old `gpg-pubkey` entry when importing a certificate with the same
+primary key. Download the certificate first and compare **both** the primary
+and new signing subkey fingerprints with the updated
+[key record](../packaging/keys/README.md). Stop on a mismatch.
+
+```sh
+curl -fsSLo rex-linux-archive-key.asc https://pkg.shuv.dev/rex-linux-archive-key.asc
+gpg --show-keys --with-subkey-fingerprint rex-linux-archive-key.asc
+rpmkeys --list
+```
+
+Remove only the old Rex Linux package repository key. Use the command for
+your RPM version after checking the matching entry above.
+
+- RPM 4 (Enterprise Linux 10 and openSUSE) uses `sudo rpm -e gpg-pubkey-17340bab`.
+- RPM 6 (Fedora 45) uses `sudo rpmkeys --delete 4BC4B85F4AF37FA0D834B0B52B192F3817340BAB`.
+
+Then run `sudo rpm --import rex-linux-archive-key.asc`. Refresh metadata with
+`sudo dnf --refresh --repo=rex-rune makecache` or
+`sudo zypper refresh --force rex-rune`. dnf keeps a separate metadata
+keyring and may prompt again. Check the displayed fingerprint before
+accepting the key.
 
 ## Local checks and packaging
 
 ```sh
-# Python 3.11+ and minisign required; no production credentials or GitHub access.
+# Python 3.11+, minisign and dpkg-deb required; no production credentials or GitHub access.
 python3 scripts/test-release.py
 # Disposable container matrix: real 0.5.1 assets, tampering, both verifiers,
 # OpenSSL 3.0, three shells, old-glibc/musl refusals. Requires Docker.
@@ -162,7 +232,11 @@ python3 scripts/test-install-receipt.py # desktop-file-utils required
 python3 scripts/test-bridge.py dist/rex-linux-*.tar.gz --binary target/release/rex-rune
 # The 0.7.5 updater installing this build, then the first start (a few minutes; see the script).
 bash scripts/bridge-e2e.sh
-python3 scripts/test-arch-repo.py       # Docker, gpg, minisign, zstd; throwaway keys only
+python3 scripts/test-arch-repo.py       # Docker, gpg, minisign, zstd, rpm, createrepo_c
+# With both release RPMs in dist/ and a test image from the rpm-tests matrix:
+scratch=$(mktemp -d)
+python3 scripts/test-rpm-repo.py --site "$scratch/site"
+bash scripts/test-rpm-repo.sh "$scratch/site" "$TEST_IMAGE"
 # The package's root update helper. On a workstation this runs only its unprivileged part;
 # the rest boots systemd in a --privileged container and runs in CI. Never force it locally.
 python3 scripts/test-arch-helper.py     # Docker, gpg, openssl, zstd; throwaway keys only
@@ -170,14 +244,18 @@ python3 scripts/test-arch-helper.py     # Docker, gpg, openssl, zstd; throwaway 
 actionlint .github/workflows/release.yml
 ```
 
-To package locally after a native `cargo build --locked --release --bin rex-rune`, run `python3 scripts/package-release.py` (tarball) or add `--deb` (also requires `dpkg-dev`). Outputs go into ignored `dist/`. Packages include source commit/toolchain information, desktop integration, dependency license declarations, available license texts, font licenses, and icon provenance. Icon redistribution is authorized by the project owner; it is not covered by the project's MIT license.
+To package locally after a native `cargo build --locked --release --bin rex-rune`, run `python3 scripts/package-release.py` for the tarballs, add `--deb` for Debian packages (`dpkg-dev`), or add `--rpm` for RPMs (`readelf` and nFPM 2.49.2). Both options can be used together. CI pins the nFPM download by SHA-256 on each architecture. Outputs go into ignored `dist/`. Packages include source commit/toolchain information, desktop integration, dependency license declarations, available license texts, font licenses, and icon provenance. Icon redistribution is authorized by the project owner; it is not covered by the project's MIT license.
+
+RPM files are named `rex-rune-<version>-1.x86_64.rpm` and `rex-rune-<version>-1.aarch64.rpm`. They carry the same payload as the Debian packages with a different channel marker. Linked and runtime-loaded libraries are declared as RPM library capabilities so both Fedora and openSUSE can select their own providers. For the distinction between GitHub assets and repository copies, see [Signed RPM repository](#signed-rpm-repository).
 
 The standalone installer is separately signed with trusted comment
 `rex-linux vX.Y.Z install.sh`, attested alongside the packages, and excluded from
-`SHA256SUMS` (which lists exactly the eight packages). The `install-script` job
+`SHA256SUMS` (which lists exactly the ten packages). The `install-script` job
 must pass before either manual signing or publication; it never sees secrets.
 `scripts/test-release.py` pins both embedded keys to `packaging/keys/` and tests
 installer tampering along with the two metadata signatures.
+
+nFPM 2.49.2 records the RPM's `rex-linux` symlink with mode 0 whatever `file_info` says. rpm neither checks nor sets a symlink's mode, so the installed link is an ordinary one and `rpm -V` stays clean; `rpm -qlv` shows `l---------` and rpmlint warns `zero-perms`. Drop `file_info` from the symlink entry once nFPM keeps the mode.
 
 The compatibility baseline is the build distribution, not just CPU architecture: current official binaries require glibc 2.39+. Build on an older supported distribution if changing this baseline; do not describe newer-host builds as compatible with older glibc. Runtime-loaded graphics/windowing dependencies are listed explicitly in the Debian package in addition to linked dependencies resolved by `dpkg-shlibdeps`.
 
@@ -200,12 +278,12 @@ For the offline alternative in plan question 6 (key custody), keep building, att
    gh run download "$run_id" --repo "$repo" --name linux-pacman --dir dist
    gh run download "$run_id" --repo "$repo" --name unsigned-release-metadata --dir dist
    (cd dist && sha256sum -c SHA256SUMS)
-   for file in dist/*.tar.gz dist/*.deb dist/*.pkg.tar.zst; do
+   for file in dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.pkg.tar.zst; do
      gh attestation verify "$file" --repo "$repo"
    done
    ```
 
-2. Transfer all eight packages plus `latest.json` and `SHA256SUMS` to `dist/` in a trusted offline checkout containing the reviewed signing/manifest scripts and both committed public keys. Confirm the tag/commit and trusted public keys independently. On that offline signing machine, minisign prompts for the key password; use the active or offline backup private key, never a throwaway key:
+2. Transfer all ten packages plus `latest.json` and `SHA256SUMS` to `dist/` in a trusted offline checkout containing the reviewed signing/manifest scripts and both committed public keys. Confirm the tag/commit and trusted public keys independently. On that offline signing machine, minisign prompts for the key password; use the active or offline backup private key, never a throwaway key:
 
    ```sh
    tag=v0.5.0
@@ -214,7 +292,7 @@ For the offline alternative in plan question 6 (key custody), keep building, att
      minisign -S -s /secure/path/rex-linux-release-backup.key -m "dist/$file" \
        -t "rex-linux $tag $file"
    done
-   # Same metadata verification gate as CI; requires all eight packages but no secrets.
+   # Same metadata verification gate as CI; requires all ten packages but no secrets.
    python3 scripts/sign-release.py --tag "$tag" --verify-only
    ```
 
@@ -233,17 +311,17 @@ For the offline alternative in plan question 6 (key custody), keep building, att
    python3 scripts/sign-release.py --tag "$tag" --verify-only
    ```
 
-4. Prepare and review `RELEASE-NOTES.md` from this version's changelog and the workflow's standing installation notes. Create a draft against the existing remote tag, upload **all sixteen assets**, inspect the draft, then publish:
+4. Prepare and review `RELEASE-NOTES.md` from this version's changelog and the workflow's standing installation notes. Create a draft against the existing remote tag, upload **all eighteen assets**, inspect the draft, then publish:
 
    ```sh
    gh release create "$tag" --repo "$repo" --draft --verify-tag \
      --title "Rex Rune ${tag#v}" --notes-file RELEASE-NOTES.md
    gh release upload "$tag" --repo "$repo" \
-     dist/*.tar.gz dist/*.deb dist/*.pkg.tar.zst dist/*.pkg.tar.zst.sig \
+     dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.pkg.tar.zst dist/*.pkg.tar.zst.sig \
      dist/SHA256SUMS dist/SHA256SUMS.minisig \
      dist/latest.json dist/latest.json.minisig dist/install.sh dist/install.sh.minisig
    gh release view "$tag" --repo "$repo" --json isDraft,assets
-   # Only after confirming exactly the sixteen verified assets:
+   # Only after confirming exactly the eighteen verified assets:
    gh release edit "$tag" --repo "$repo" --draft=false --latest
    ```
 
@@ -251,7 +329,7 @@ Do not use `--clobber`; if a draft already exists, follow recovery below rather 
 
 ## Recovery and rotation
 
-If a publish job fails after creating a draft, inspect the draft before retrying; the workflow intentionally refuses to overwrite an existing release and never uses `--clobber`. Recover by downloading packages and the `release-metadata` artifact from **that exact workflow run**, checking all eight hashes (`sha256sum -c SHA256SUMS`), all three minisign signatures (`scripts/sign-release.py --tag vX.Y.Z --verify-only`) and both OpenPGP package signatures, and uploading only missing assets to the draft. Publish only after all sixteen match. Do not rebuild and mix artifacts from unrelated commits or re-sign a different manifest under the same published tag.
+If a publish job fails after creating a draft, inspect the draft before retrying; the workflow intentionally refuses to overwrite an existing release and never uses `--clobber`. Recover by downloading packages and the `release-metadata` artifact from **that exact workflow run**, checking all ten hashes (`sha256sum -c SHA256SUMS`), all three minisign signatures (`scripts/sign-release.py --tag vX.Y.Z --verify-only`) and both OpenPGP package signatures, and uploading only missing assets to the draft. Publish only after all eighteen match. Do not rebuild and mix artifacts from unrelated commits or re-sign a different manifest under the same published tag.
 
 **Pulling a bad release:** publish a fixed patch version. Meanwhile mark the bad release as a prerelease so it is not offered as latest, and confirm the latest pointer serves the previous good manifest. Do not delete its assets or move the tag. No automatic downgrade is implied. Once the APT repository exists, rebuild it without the bad release as well.
 

@@ -45,16 +45,18 @@ def generate(dist, version, update_from, published, min_glibc="2.39"):
             raise ValueError("malformed or duplicate SHA256SUMS entry")
         checksums[match[2]] = match[1]
     def names(target, deb_arch):
+        arch = target.split("-linux-")[0]
         return {
             "archive": f"rex-rune-{version}-{target}.tar.gz",
             "tarball": f"{PRODUCT}-{version}-{target}.tar.gz",
             "deb": f"rex-rune_{version}_{deb_arch}.deb",
-            "pacman": f"rex-rune-bin-{version}-1-{target.split('-linux-')[0]}.pkg.tar.zst",
+            "pacman": f"rex-rune-bin-{version}-1-{arch}.pkg.tar.zst",
+            "rpm": f"rex-rune-{version}-1.{arch}.rpm",
         }
 
     expected = {name for target, deb_arch in TARGETS.items() for name in names(target, deb_arch).values()}
     if set(checksums) != expected:
-        raise ValueError("SHA256SUMS must list exactly the eight packages for this version")
+        raise ValueError("SHA256SUMS must list exactly the ten packages for this version")
 
     def package(name):
         path = dist / name
@@ -77,6 +79,7 @@ def generate(dist, version, update_from, published, min_glibc="2.39"):
             "archive": {"url": f"{RELEASE_URL}/download/{tag}/{files['archive']}", **package(files["archive"])},
             "deb": {"name": files["deb"], **package(files["deb"])},
             "pacman": {"name": files["pacman"], **package(files["pacman"])},
+            "rpm": {"name": files["rpm"], **package(files["rpm"])},
         }
     return {
         "schema": 1,

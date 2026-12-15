@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Local release tests. Requires minisign; creates/deletes throwaway keys only.
+"""Local release tests. Requires minisign and dpkg-deb.
 
 Run: python3 scripts/test-release.py
-No GitHub access, real signing keys, packages, or servers are used.
+No GitHub access, production signing keys, or servers are used.
 """
 
 import hashlib
@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -33,7 +34,8 @@ def fixtures(dist):
     for target, arch in TARGETS.items():
         cpu = target.split("-linux-")[0]
         for name in (f"rex-rune-{VERSION}-{target}.tar.gz", f"rex-linux-{VERSION}-{target}.tar.gz",
-                     f"rex-rune_{VERSION}_{arch}.deb", f"rex-rune-bin-{VERSION}-1-{cpu}.pkg.tar.zst"):
+                     f"rex-rune_{VERSION}_{arch}.deb", f"rex-rune-bin-{VERSION}-1-{cpu}.pkg.tar.zst",
+                     f"rex-rune-{VERSION}-1.{cpu}.rpm"):
             packages[name] = (name + "\nfixture package\n").encode()
             (dist / name).write_bytes(packages[name])
     (dist / "SHA256SUMS").write_text("".join(
@@ -133,6 +135,55 @@ class InstallerKeyTests(unittest.TestCase):
             self.assertEqual(script.count(f"{constant}=\'{key}\'"), 1)
 
 
+class PackagingTests(unittest.TestCase):
+    def test_building_both_formats_keeps_rpm_files_out_of_the_deb(self):
+        previous_umask = os.umask(0o022)
+        self.addCleanup(os.umask, previous_umask)
+        spec = importlib.util.spec_from_file_location("package_release", SCRIPTS / "package-release.py")
+        packager = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packager)
+        run_tool = packager.run
+        with tempfile.TemporaryDirectory(prefix="rex-package-test-") as temp:
+            root = Path(temp)
+            for name in ("resources", "packaging", "scripts", "vendor", "LICENSE", "README.md", "CHANGELOG.md"):
+                (root / name).symlink_to(SCRIPTS.parent / name)
+            (root / "Cargo.toml").write_text(f'[package]\nversion = "{VERSION}"\n')
+            binary = root / "target/release/rex-rune"
+            binary.parent.mkdir(parents=True)
+            binary.write_text(f'#!/bin/sh\nprintf "%s {VERSION}\\n" "${{0##*/}}"\n')
+            binary.chmod(0o755)
+            tool_output = {
+                "git": "1",
+                "cargo": '{"packages":[]}',
+                "rustc": "rustc fixture",
+                "zig": "fixture",
+                "readelf": "(NEEDED) Shared library: [libc.so.6]",
+                "dpkg-shlibdeps": "shlibs:Depends=libc6",
+            }
+
+            def run_fixture_tool(*args, **kwargs):
+                if args[0] == "nfpm":
+                    config = Path(args[args.index("--config") + 1])
+                    self.assertEqual(json.loads(config.read_text())["name"], "rex-rune")
+                    Path(args[-1]).write_text("fixture rpm\n")
+                    return ""
+                if args[0] in tool_output:
+                    return tool_output[args[0]]
+                return run_tool(*args, **kwargs)
+
+            with mock.patch.object(packager, "__file__", root / "fixture-scripts/package-release.py"), \
+                    mock.patch.object(packager, "run", side_effect=run_fixture_tool), \
+                    mock.patch.object(sys, "argv", ["package-release.py", "--deb", "--rpm"]):
+                packager.main()
+
+            self.assertEqual(len(list((root / "dist").glob("*.rpm"))), 1)
+            [deb] = (root / "dist").glob("*.deb")
+            extracted = root / "deb"
+            run_tool("dpkg-deb", "--extract", str(deb), str(extracted))
+            self.assertEqual(sorted(path.name for path in extracted.iterdir()), ["usr"])
+            self.assertTrue((extracted / "usr/bin/rex-rune").is_file())
+
+
 class ManifestTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="rex-manifest-test-")
@@ -159,18 +210,20 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(set(value["targets"]), set(TARGETS))
         for target, arch in TARGETS.items():
             entry = value["targets"][target]
-            self.assertEqual(set(entry), {"min_glibc", "tarball", "archive", "deb", "pacman"})
+            self.assertEqual(set(entry), {"min_glibc", "tarball", "archive", "deb", "pacman", "rpm"})
             self.assertEqual(set(entry["tarball"]), {"url", "size", "sha256"})
             self.assertEqual(set(entry["archive"]), {"url", "size", "sha256"})
             self.assertEqual(set(entry["deb"]), {"name", "size", "sha256"})
             self.assertEqual(set(entry["pacman"]), {"name", "size", "sha256"})
+            self.assertEqual(set(entry["rpm"]), {"name", "size", "sha256"})
             self.assertEqual(entry["min_glibc"], "2.39")
             cpu = target.split("-linux-")[0]
             # `tarball` is what the 0.7.x updater downloads: the bridge under the old name.
             for kind, name in (("tarball", f"rex-linux-{VERSION}-{target}.tar.gz"),
                                ("archive", f"rex-rune-{VERSION}-{target}.tar.gz"),
                                ("deb", f"rex-rune_{VERSION}_{arch}.deb"),
-                               ("pacman", f"rex-rune-bin-{VERSION}-1-{cpu}.pkg.tar.zst")):
+                               ("pacman", f"rex-rune-bin-{VERSION}-1-{cpu}.pkg.tar.zst"),
+                               ("rpm", f"rex-rune-{VERSION}-1.{cpu}.rpm")):
                 package = entry[kind]
                 self.assertEqual(package["size"], len(self.packages[name]))
                 self.assertEqual(package["sha256"], hashlib.sha256(self.packages[name]).hexdigest())

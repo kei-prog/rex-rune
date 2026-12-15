@@ -112,7 +112,7 @@ fn interface_defaults_and_terminal_padding_fit_both_page_widths() {
 fn terminal_with_the_standard_linux_metrics_reaches_cursor_in_the_first_view() {
     let mut ws = workspace();
     ws.settings.font_size = 11.;
-    ws.terminal_family = Some("IBM Plex Mono");
+    ws.fonts.terminal = Some("IBM Plex Mono");
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     ws.open_section(SettingsSection::Terminal);
     let mut rt = runtime_at(ws, (1280., 800.));
@@ -422,6 +422,48 @@ fn scroll_to_close_setting(rt: &mut Runtime<Workspace>) {
 }
 
 #[test]
+fn rounded_window_corners_are_searchable_and_save_locally() {
+    let mut rt = settings_at(SettingsSection::Interface, 1., (640., 480.));
+    let key = "rounded-window-corners";
+    assert!(!rt.state.settings.interface.rounded_window_corners);
+    if !crate::app::platform::chrome::ROUND_WINDOW {
+        assert!(!has(&rt, key));
+        return;
+    }
+    let requests = capture_host(&mut rt.state, 0);
+    rt.update(|s, _| {
+        s.settings_nav.search.text = "window corners".into();
+        s.settings_search_changed();
+    });
+    let hit = rt
+        .state
+        .settings_nav
+        .hits()
+        .iter()
+        .position(|h| h.label == "Rounded window corners")
+        .unwrap();
+    rt.update(|s, tx| s.open_settings_hit(hit, tx));
+    settle(&mut rt);
+    let saved = |rt: &Runtime<Workspace>| {
+        relaunch(&rt.state)
+            .settings
+            .interface
+            .rounded_window_corners
+    };
+    click(&mut rt, key);
+    settle(&mut rt);
+    assert!(saved(&rt));
+    rt.update(|_, tx| tx.focus(key, true));
+    settle(&mut rt);
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(!saved(&rt));
+    let disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap();
+    assert!(disk["interface"].get("rounded_window_corners").is_none());
+    assert!(requests.is_empty());
+}
+
+#[test]
 fn closing_preference_is_searchable_and_saves_each_choice_locally() {
     let mut rt = settings_at(SettingsSection::Interface, 1., (640., 480.));
     let requests = capture_host(&mut rt.state, 0);
@@ -456,6 +498,92 @@ fn closing_preference_is_searchable_and_saves_each_choice_locally() {
             saved
         );
     }
+    assert!(requests.is_empty() && rt.state.claimed.is_empty());
+}
+
+#[test]
+fn the_undo_close_time_limit_is_searchable_and_saved_only_when_not_a_minute() {
+    use rex_rune::settings::interface::UndoClose;
+    let mut rt = settings_at(SettingsSection::Interface, 1., (640., 480.));
+    let requests = capture_host(&mut rt.state, 0);
+    assert_eq!(rt.state.settings.interface.undo_close, UndoClose::Minute);
+    rt.update(|s, _| {
+        s.settings_nav.search.text = "undo close".into();
+        s.settings_search_changed();
+    });
+    let hit = rt
+        .state
+        .settings_nav
+        .hits()
+        .iter()
+        .position(|h| h.label == "Undo Close time limit" && h.page == SettingsSection::Interface)
+        .expect("found by name");
+    rt.update(|s, tx| s.open_settings_hit(hit, tx));
+    settle(&mut rt);
+    let texts = |rt: &Runtime<Workspace>| -> Vec<String> {
+        rt.elements().into_iter().filter_map(|e| e.text).collect()
+    };
+    for (index, limit, written) in [
+        (0, UndoClose::Off, Some("off")),
+        (1, UndoClose::Seconds30, Some("30s")),
+        (3, UndoClose::Minutes2, Some("2m")),
+        (4, UndoClose::Minutes5, Some("5m")),
+        (2, UndoClose::Minute, None),
+    ] {
+        click(&mut rt, "undo-close");
+        settle(&mut rt);
+        click(&mut rt, &format!("entry:{index}"));
+        settle(&mut rt);
+        assert!(matches!(kind(&rt), Some(PanelKind::Settings)));
+        assert_eq!(rt.state.settings.interface.undo_close, limit);
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap();
+        assert_eq!(
+            disk["interface"].get("undo_close").and_then(|v| v.as_str()),
+            written
+        );
+        assert_eq!(relaunch(&rt.state).settings.interface.undo_close, limit);
+        let helper = if limit == UndoClose::Off {
+            "Closed programs end right away."
+        } else {
+            "Closed programs keep running until the time is up."
+        };
+        assert!(texts(&rt).iter().any(|t| t == helper), "{limit:?}");
+    }
+    // The limit's footnote names what each server does, and says a close that skipped its
+    // question keeps its hold.
+    let footnote = |rt: &Runtime<Workspace>| {
+        texts(rt)
+            .into_iter()
+            .find(|t| t.starts_with("Undo close in Commands reopens"))
+            .unwrap()
+    };
+    let skipped = "held for 10 minutes, whatever this limit";
+    assert!(footnote(&rt).contains(skipped));
+    assert!(footnote(&rt).contains("Rex Server API 33 or later (Rex 1.0.2-preview.1 or newer)"));
+    assert!(footnote(&rt).contains(
+        "Rex servers on API 20 to 32 hold a close for 1 minute unless this is Off, and earlier \
+         servers cannot undo a close."
+    ));
+    // With If a program is running chosen, its own footnote says the ten minutes, once.
+    rt.update(|s, _| s.settings.interface.close_confirm = CloseConfirm::IfProgram);
+    settle(&mut rt);
+    assert!(!footnote(&rt).contains(skipped));
+    assert_eq!(
+        texts(&rt)
+            .iter()
+            .filter(|t| t.contains("10 minutes"))
+            .count(),
+        1
+    );
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|t| t.contains("whatever the Undo Close time limit"))
+    );
+    // A value from a newer version reads as the minute every server gave before.
+    let newer: Settings = serde_json::from_str(r#"{"interface": {"undo_close": "1h"}}"#).unwrap();
+    assert_eq!(newer.interface.undo_close, UndoClose::Minute);
     assert!(requests.is_empty() && rt.state.claimed.is_empty());
 }
 

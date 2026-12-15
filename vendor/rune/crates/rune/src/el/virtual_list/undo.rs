@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::heights::HeightsCache;
-use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, VirtualList};
+use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, RowKey, RowKeySet, VirtualFill, VirtualList};
 use crate::el::virtual_rows::{EagerSetItems, RowHeights, RowLabels, RowSetPos};
 use crate::runtime::HashSet;
 use crate::runtime::selectable::virtual_selection::PinnedSelection;
@@ -91,7 +91,7 @@ pub(crate) struct VirtualListDelta {
     heights_cache: HeightsCache,
     keys_fresh: bool,
     held: bool,
-    entering: HashSet<String>,
+    entering: RowKeySet,
     range: Range<usize>,
     before: f32,
     after: f32,
@@ -111,10 +111,11 @@ pub(crate) struct VirtualListDelta {
     grid_full_rows: Option<Rc<[GridFullRow]>>,
     grid_avail_w: f32,
     overscan_override: Option<(f32, f32)>,
+    fill_mode: VirtualFill,
     set_pos: Option<RowSetPos>,
     row_labels: Option<RowLabels>,
     eager_set_items: Option<EagerSetItems>,
-    shown: HashSet<String>,
+    shown: HashSet<RowKey>,
     focused_row: Option<String>,
     selection: PinnedSelection,
     selected_row: Option<String>,
@@ -186,6 +187,7 @@ impl VirtualListDelta {
             grid_full_rows: v.grid_full_rows.clone(),
             grid_avail_w: v.grid_avail_w,
             overscan_override: v.overscan_override,
+            fill_mode: v.fill_mode,
             set_pos: v.set_pos.clone(),
             row_labels: v.row_labels.clone(),
             eager_set_items: v.eager_set_items.clone(),
@@ -329,6 +331,7 @@ impl VirtualListDelta {
         v.grid_full_rows = self.grid_full_rows;
         v.grid_avail_w = self.grid_avail_w;
         v.overscan_override = self.overscan_override;
+        v.fill_mode = self.fill_mode;
         v.set_pos = self.set_pos;
         v.row_labels = self.row_labels;
         v.eager_set_items = self.eager_set_items;

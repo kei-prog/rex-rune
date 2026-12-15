@@ -1,0 +1,73 @@
+[
+ {
+  "bindings": [
+   {
+    "action": "client.tab.next_global",
+    "keys": [
+     "ctrl+tab"
+    ]
+   },
+   {
+    "action": "client.settings",
+    "keys": [
+     "ctrl+g"
+    ]
+   }
+  ],
+  "name": "linux"
+ },
+ {
+  "bindings": [
+   {
+    "action": "where",
+    "keys": [
+     "ctrl+j"
+    ]
+   },
+   {
+    "action": "pane.zoom",
+    "keys": [
+     "ctrl+g"
+    ]
+   },
+   {
+    "action": "client.key.forward",
+    "keys": [
+     "ctrl+y"
+    ]
+   },
+   {
+    "action": "ronly",
+    "keys": [
+     "ctrl+u"
+    ]
+   },
+   {
+    "action": "pane.resize",
+    "args": {
+     "direction": "right"
+    },
+    "keys": [
+     "right"
+    ],
+    "mode": "resize"
+   },
+   {
+    "action": "ronly",
+    "keys": [
+     "x"
+    ],
+    "mode": "resize"
+   }
+  ],
+  "name": "host",
+  "removals": [
+   {
+    "keys": [
+     "q"
+    ],
+    "mode": "resize"
+   }
+  ]
+ }
+]

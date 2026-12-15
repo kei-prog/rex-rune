@@ -56,6 +56,17 @@ pub fn resolve(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// The weights the installed family `name` has, lightest first, as Rune's catalog lists
+/// them: each static face's own, and every hundred within a variable font's range. Empty
+/// when the platform does not list the family (a generic one, or the system's hidden
+/// monospaced font), so its weights are not known.
+pub fn weights(name: &str) -> &'static [u16] {
+    rune::text::installed_families()
+        .iter()
+        .find(|family| family.name().eq_ignore_ascii_case(name))
+        .map_or(&[], |family| family.weights())
+}
+
 pub fn installed() -> impl Iterator<Item = (&'static str, bool)> {
     rune::text::installed_families()
         .iter()
@@ -97,6 +108,25 @@ mod tests {
     fn generic_families_are_css_keywords() {
         for name in ["monospace", "sans-serif", "serif"] {
             assert_eq!(resolve(name), Some((name, name)));
+        }
+    }
+
+    #[test]
+    fn weights_are_sorted_and_found_whatever_the_case_or_unknown() {
+        assert!(weights("No Such Family 7f3a").is_empty());
+        assert!(weights("monospace").is_empty());
+        for family in rune::text::installed_families() {
+            let listed = weights(&family.name().to_ascii_uppercase());
+            assert!(
+                !listed.is_empty() || family.weights().is_empty(),
+                "{} is found whatever its case",
+                family.name()
+            );
+            assert!(
+                listed.windows(2).all(|pair| pair[0] < pair[1]),
+                "{listed:?}"
+            );
+            assert!(listed.iter().all(|w| (1..=1000).contains(w)), "{listed:?}");
         }
     }
 

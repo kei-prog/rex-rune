@@ -10,7 +10,10 @@ use super::{
     workspace::{Hold, Workspace},
 };
 use rex_rune::{
-    connection::{DEFAULT_TAB_LABEL, HostCommand, HumanClose, quiet_close::Closing},
+    connection::{
+        DEFAULT_TAB_LABEL, HostCommand, HumanClose, LayoutDrop, TRANSFER_WINDOW_MIN_API_REVISION,
+        quiet_close::Closing,
+    },
     settings::MutedTab,
 };
 use rexrs::api::session;
@@ -158,6 +161,58 @@ impl Workspace {
     /// The target for the tab on screen.
     pub fn active_tab(&self) -> Option<TabTarget> {
         self.current_tab(self.model().window()?.window_id.as_deref()?)
+    }
+
+    /// Step in this host's session order, never across hosts or around the ends.
+    /// Resolve the foreground tab again when a shortcut or Commands runs the move.
+    pub(super) fn tab_transfer(
+        &self,
+        direction: isize,
+    ) -> Result<session::TransferWindow, &'static str> {
+        let model = self.model();
+        if !model.connected {
+            return Err("Host disconnected");
+        }
+        if !model
+            .protocol
+            .api_revision_at_least(TRANSFER_WINDOW_MIN_API_REVISION)
+        {
+            return Err("Requires Rex Server API 22 or later");
+        }
+        let tab = self.active_tab().ok_or("No tab to move")?;
+        let index = model
+            .sessions
+            .iter()
+            .position(|s| s.session_id == tab.session)
+            .ok_or("Session no longer available")?;
+        let to = index
+            .checked_add_signed(direction)
+            .and_then(|i| model.sessions.get(i))
+            .ok_or(if direction < 0 {
+                "No previous session"
+            } else {
+                "No next session"
+            })?;
+        Ok(session::TransferWindow::new(
+            tab.session,
+            tab.window,
+            &to.session_id,
+        ))
+    }
+
+    pub(super) fn transfer_tab(&mut self, direction: isize) {
+        // Like a drop on a session row: append, leave focus alone and let the
+        // refreshed views choose the tab left on screen.
+        match self.tab_transfer(direction) {
+            Ok(request) => self.send(
+                self.active,
+                HostCommand::LayoutDrop {
+                    epoch: self.model().connection_epoch,
+                    operation: LayoutDrop::TransferWindow(request),
+                },
+            ),
+            Err(reason) => self.warn(reason),
+        }
     }
 
     /// Reveal the tab on screen after navigation. In By state the full identity
@@ -707,15 +762,7 @@ impl Workspace {
     pub(super) fn confirmed_tab_close(&mut self, target: &TabTarget, payload: Value, hold: Hold) {
         let close = |s: &mut Self, mut payload: Value| {
             payload["session_id"] = json!(target.session);
-            s.send(
-                target.host,
-                HostCommand::Close {
-                    kind: HumanClose::Tab,
-                    payload,
-                    epoch: hold.epoch,
-                    undo_for_secs: hold.undo_for_secs,
-                },
-            );
+            s.send_close(target.host, HumanClose::Tab, payload, hold);
         };
         let Some(named) = payload.get("window_ids").and_then(Value::as_array) else {
             close(self, payload);

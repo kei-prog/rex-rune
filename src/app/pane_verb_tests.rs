@@ -28,6 +28,8 @@ pub(super) fn framed_terminal(
         ..Default::default()
     })
     .unwrap();
+    // As the client's copy of a terminal is set up when its snapshot arrives.
+    rex_rune::terminal::read_steady_requests(&mut terminal).unwrap();
     terminal.vt_write(output);
     {
         let mut m = connection.model.lock().unwrap();

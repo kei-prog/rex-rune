@@ -157,8 +157,12 @@ impl RuntimeCore {
         self.pointer.pos = Some((x, y));
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
         self.sync_presented_scroll_chrome_for_input();
-        let target = self.primary_target(x, y);
         let modified_target = self.modified_press_target(x, y);
+        let target = self.primary_target(x, y).filter(|&ti| {
+            !(modified_target.is_none()
+                && crate::edit::held(self.kbd.held_mods, self.kbd.key_platform) != 0
+                && self.top_hit(x, y).is_some_and(|top| !self.node_holds(ti, top)))
+        });
         if !touch {
             let defer_ime_to_input_down = modified_target.is_none()
                 && !self.edit.app_ime_composing()
@@ -269,7 +273,8 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks();
             let now = self.input_clock();
             let defer = !touch && self.host.titlebar.defer_mouse_drag();
-            self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer, touch);
+            let double_click = self.tree.nodes[ti].window_drag() == crate::el::WindowDrag::Drag;
+            self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer, touch, double_click);
             if !touch && self.kbd.focus.path().is_some() && !self.press_keeps_focus(ti) {
                 self.frame.queue.push(Action::Blur);
             }

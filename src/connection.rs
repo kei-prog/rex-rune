@@ -374,6 +374,7 @@ pub mod actions;
 pub mod keymap;
 pub mod perform;
 pub mod prompt;
+pub mod relay;
 
 pub enum Command {
     /// Local receipt carried beside a reset input, never serialized on the wire.
@@ -591,11 +592,76 @@ impl ProtocolStats {
 }
 
 /// A config action is not sent when the server cannot be shown the tab on screen.
+/// Why an action of this computer's config was not sent for a session on this host.
+pub const HOME_ACTION_STALE: &str = "This computer's action was not sent: the connection to this host changed. Nothing was retried.";
+pub const HOME_ACTION_BUSY: &str =
+    "This computer's action was not sent: another one is still running for this host.";
+pub const HOME_ACTION_LOST: &str = "This computer's Rex server is no longer connected, so its action did not finish here. Nothing was retried.";
+pub const HOME_ACTION_RECONNECTED: &str =
+    "This computer's action was not sent: its Rex server reconnected. Nothing was retried.";
+pub const HOME_ACTION_EXPIRED: &str = "This computer's action did not finish within 35 seconds, so typing here goes on. It was not retried.";
 pub const ACTION_NOT_ALIGNED: &str =
     "Action not sent: Rex could not make the tab on screen active. Try it again.";
 
 /// What the person is told when the server took a stop request.
 const STOP_ACCEPTED: &str = "Server stop accepted. Rex Rune will not start it again.";
+
+/// How a person's Reload config ([`HostCommand::ReloadConfig`]) ended. The worker does not
+/// know whose server it is; the UI names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigReload {
+    /// The server answered. Rex answers a config with mistakes this way too, with what it
+    /// found: an error is a part it skipped, and a file that did not load at all leaves the
+    /// last config that loaded in use. Each problem is "source: message", as shown to a
+    /// person, at most [`MAX_RELOAD_PROBLEMS`] of each kind.
+    Reloaded {
+        errors: Vec<String>,
+        warnings: Vec<String>,
+        /// How many problems there were in all, kept or not.
+        count: usize,
+    },
+    /// The server answered with an error, as shown to a person.
+    Refused(String),
+    /// Not sent: the connection it was asked on had ended.
+    NotSent,
+    /// Sent, but the connection dropped before the reply, so it may have run.
+    Lost,
+}
+
+/// How many of a reload's problems of one kind are kept for the notice.
+pub const MAX_RELOAD_PROBLEMS: usize = 4;
+
+impl ConfigReload {
+    /// What a `server.config_reload` reply says. A reply without `diagnostics` (or one this
+    /// client cannot read) has none: the call itself succeeded.
+    pub fn reloaded(reply: &Value) -> Self {
+        let found: Vec<rexrs::api::server::Diagnostic> = reply
+            .get("diagnostics")
+            .and_then(|d| serde_json::from_value(d.clone()).ok())
+            .unwrap_or_default();
+        let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+        for problem in &found {
+            let words = crate::download::display_text(&match &problem.source {
+                Some(source) => format!("{source}: {}", problem.message),
+                None => problem.message.clone(),
+            });
+            // Rex says to show a severity this client does not know as a warning.
+            let kind = if problem.severity == "error" {
+                &mut errors
+            } else {
+                &mut warnings
+            };
+            if kind.len() < MAX_RELOAD_PROBLEMS {
+                kind.push(words);
+            }
+        }
+        Self::Reloaded {
+            errors,
+            warnings,
+            count: found.len(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VisibleWindow {
@@ -630,6 +696,15 @@ pub struct HostModel {
     pub keymap: Option<Arc<keymap::Snapshot>>,
     pub keymap_error: Option<String>,
     pub keymap_revision: u64,
+    /// The server said its config changed, or may have, and the new keymap is not in yet.
+    /// `keymap` is still the old one and still runs this host's own keys until then; it
+    /// is only no longer layered with another host's (#379).
+    pub keymap_refreshing: bool,
+    /// On this computer's own server only: its config resolved above another host's, by the
+    /// front end's name for that host. Cleared with the connection; see [`keymap::Merged`].
+    pub merged: HashMap<u64, Arc<keymap::Merged>>,
+    /// Why a host's merge failed on this connection, so that host keeps its own keymap.
+    pub merged_errors: HashMap<u64, (keymap::MergeKey, String)>,
     /// Taken once before cloning the worker model into the UI.
     pub client_actions: Vec<actions::Queued>,
     pub performs: Vec<perform::Pending>,
@@ -642,6 +717,9 @@ pub struct HostModel {
     pub connection_epoch: u64,
     /// Last explicit stop outcome, kept on Server settings as well as in the host notice.
     pub server_stop_result: Option<String>,
+    /// How each Reload config sent to this host ended, oldest first, until the UI takes
+    /// them and names the server in its notices.
+    pub config_reloads: Vec<ConfigReload>,
     /// A built-in Tailscale change is waiting for Rex on this connection; see [`tailscale`].
     pub tailscale_in_flight: bool,
     /// The last built-in Tailscale change's outcome on this connection, for Server settings.
@@ -991,7 +1069,7 @@ pub const UNDO_CLOSE_DISCONNECTED: &str = "Connect to the host to undo a close";
 pub const TRANSFER_WINDOW_MIN_API_REVISION: u32 = 22;
 const IDEMPOTENT_CREATE_MIN_API_REVISION: u32 = 26;
 
-/// Server-owned layout changes from a single, completed pointer gesture.
+/// Server-owned layout changes from a completed drop or a tab transfer command.
 #[derive(Debug)]
 pub enum LayoutDrop {
     MoveSession(session::Move),
@@ -1013,17 +1091,23 @@ impl LayoutDrop {
 }
 
 /// Marks a human close as undoable in the form the negotiated revision reads, held for
-/// `secs` (or [`DEFAULT_UNDO_CLOSE_SECS`]) where the revision lets the client say.
+/// `secs` (or [`DEFAULT_UNDO_CLOSE_SECS`]) where the revision lets the client say. Zero
+/// seconds is the Undo Close time limit turned Off: neither field is sent on any revision, so the server
+/// ends the programs at once.
 fn mark_close_undoable(revision: u32, secs: Option<u32>, payload: &mut Value) {
     let Some(object) = payload.as_object_mut() else {
         return;
     };
     object.remove("undoable");
     object.remove("undoable_for_secs");
+    let secs = secs.unwrap_or(DEFAULT_UNDO_CLOSE_SECS);
+    if secs == 0 {
+        return;
+    }
     if revision >= UNDO_CLOSE_SECS_MIN_API_REVISION {
         object.insert(
             "undoable_for_secs".into(),
-            json!(secs.unwrap_or(DEFAULT_UNDO_CLOSE_SECS)),
+            json!(secs.min(MAX_UNDO_CLOSE_SECS)),
         );
     } else if revision >= UNDO_CLOSE_MIN_API_REVISION {
         object.insert("undoable".into(), json!(true));
@@ -1094,7 +1178,8 @@ pub enum HostCommand {
         /// Session closes without a prompt are only valid on the captured connection.
         epoch: Option<u64>,
         /// How long an API 33+ server holds the close for Undo close; None is
-        /// [`DEFAULT_UNDO_CLOSE_SECS`]. Earlier servers choose for themselves.
+        /// [`DEFAULT_UNDO_CLOSE_SECS`], and 0 asks for no hold on any revision. API 20 to 32
+        /// servers hold any other close for their own minute.
         undo_for_secs: Option<u32>,
     },
     /// Read all blocks of an apparently empty session once, including detached blocks.
@@ -1120,6 +1205,12 @@ pub enum HostCommand {
     StopServer {
         epoch: u64,
     },
+    /// A person's Reload config for this host's server, on this connection only: the same
+    /// `server.config_reload` as ever, sent once and never retried. Its outcome is
+    /// [`HostModel::config_reload`].
+    ReloadConfig {
+        epoch: u64,
+    },
     /// A person's built-in Tailscale change on this connection only: one at a time, never
     /// replayed; see [`tailscale`].
     Tailscale {
@@ -1140,6 +1231,14 @@ pub enum HostCommand {
         answer: prompt::PromptAnswer,
     },
     Keymap(Box<keymap::Declaration>),
+    /// Resolve this server's config above another host's keymap, now and again whenever
+    /// this server's config may have changed; see [`keymap::MergeDeclaration`]. One extra
+    /// `client.keymap`, never retried, and a refusal changes nothing else.
+    MergedKeymap(Box<keymap::MergeDeclaration>),
+    /// Forget the merge for one host and its result.
+    DropMergedKeymap {
+        for_host: u64,
+    },
     /// Read the server's version once on each connection from now on, and its status again
     /// when the server says it changed; see [`server_info`]. Read-only, and a refusal is quiet.
     Identify,
@@ -1186,6 +1285,11 @@ pub enum HostCommand {
         /// slot has no resolved tab yet.
         window: ActionWindow,
     },
+    /// This computer's action for a session on this host (#379): sent to this host's worker
+    /// so it waits behind what was typed here, and run on this computer's server.
+    HomeAction(Box<relay::HomeAction>),
+    /// The same action, handed by the session's host to this computer's worker.
+    RelayedAction(Box<relay::Relayed>),
     Visibility(bool),
     VisibleWindows(Visible),
     /// False for a visible host whose slot does not have workspace focus.
@@ -1317,6 +1421,8 @@ struct ControlState {
     prompts_enabled: bool,
     prompts: prompt::PromptState,
     actions: actions::Waits,
+    /// This host's queue held for an action of this computer's config (#379).
+    hold: relay::Hold,
     bootstrap_seq: u64,
     list_seq: u64,
     view_seq: HashMap<String, u64>,
@@ -1370,6 +1476,18 @@ impl ControlState {
             .await?
         {
             self.actions.promote(deadline);
+        }
+        Ok(())
+    }
+
+    /// A call an action on this server makes on another host: handed to that host's
+    /// worker, or answered at once with why not, so the action never waits on this client.
+    async fn relay_event(&mut self, control: &mut Client, event: rexrs::Event) -> Result<()> {
+        let Some(call) = relay::Requested::parse(&event.payload) else {
+            return Ok(());
+        };
+        if let Some(reply) = self.actions.call(call) {
+            send_reply(control, reply).await?;
         }
         Ok(())
     }
@@ -1578,6 +1696,9 @@ impl Shared {
                 m.actions_in_flight = 0;
                 m.keymap = None;
                 m.keymap_revision += 1;
+                m.keymap_refreshing = false;
+                m.merged.clear();
+                m.merged_errors.clear();
                 m.ports.clear();
                 m.ports_reading.clear();
                 m.program_resume.clear();
@@ -2624,7 +2745,7 @@ async fn handle_event(
     workers: &mut HashMap<String, PaneWorker>,
     state: &mut ControlState,
     sweep: &mut status_sweep::Reader,
-    keymap: Option<&keymap::Declaration>,
+    keymap: &keymap::Declared,
     server_reads: &mut server_info::Reader,
     hosts_reads: &mut hosts::Reader,
 ) -> Result<()> {
@@ -2636,14 +2757,14 @@ async fn handle_event(
     if prompt::PromptState::is_event(&event) {
         return state.prompt_event(control, shared, event).await;
     }
+    if event.name == relay::EVENT {
+        return state.relay_event(control, event).await;
+    }
     // Config-wide and server-wide events have no session sequence. Do not broaden includes().
     if event.name == "keymap_changed" {
-        let refresh = {
-            let m = shared.model.lock().expect("host model");
-            m.connected && keymap::changed(m.keymap.as_deref(), &event.payload)
-        };
-        if refresh && let Some(declaration) = keymap {
-            keymap::refresh(control, shared, declaration).await;
+        if keymap.changed(shared, &event.payload) {
+            keymap.invalidate(shared);
+            keymap.refresh(control, shared).await;
         }
         return Ok(());
     }
@@ -2668,8 +2789,9 @@ async fn handle_event(
         match event.payload["event_type"].as_str() {
             Some("keymap_changed") => {
                 let connected = shared.model.lock().expect("host model").connected;
-                if connected && let Some(declaration) = keymap {
-                    keymap::refresh(control, shared, declaration).await;
+                if connected {
+                    keymap.invalidate(shared);
+                    keymap.refresh(control, shared).await;
                 }
                 return Ok(());
             }
@@ -3050,7 +3172,7 @@ async fn run_host(
     let mut retry = 0;
     let mut deferred_commands = VecDeque::new();
     let mut prefetch = prefetch::Prefetch::default();
-    let mut keymap: Option<Box<keymap::Declaration>> = None;
+    let mut keymap = keymap::Declared::default();
     let mut server_reads = server_info::Reader::default();
     let mut hosts_reads = hosts::Reader::default();
     let mut directory_reads = directory::Reader::default();
@@ -3242,7 +3364,7 @@ async fn run_host(
                     &mut workers,
                     &mut state,
                     &mut sweep,
-                    keymap.as_deref(),
+                    &keymap,
                     &mut server_reads,
                     &mut hosts_reads,
                 )
@@ -3257,7 +3379,7 @@ async fn run_host(
             declare_themes(&mut control, shared, &mut state, &workers, theme.as_ref(), &mut deferred_events).await?;
             query_activity(&mut control, shared, &mut state, &mut deferred_events).await?;
             // Restore terminal sizes and state before a best-effort keymap can wait.
-            if let Some(declaration) = &keymap { keymap::refresh(&mut control, shared, declaration).await; }
+            keymap.refresh(&mut control, shared).await;
             let stale = shared.model.lock().expect("host model").server_info.tailscale_stale;
             server_reads.start(&mut control, stale).await?;
             hosts_reads.start(&mut control).await?;
@@ -3272,7 +3394,9 @@ async fn run_host(
             let mut expiry = tokio::time::interval(Duration::from_millis(100));
             let mut metadata_due = false;
             loop {
-                let exclusive = state.actions.exclusive();
+                // An action of this computer's config for a session here holds typing as
+                // this host's own actions do.
+                let exclusive = state.actions.exclusive() || state.hold.exclusive();
                 if !exclusive && tailscale_change.reread_due() {
                     tailscale_change.reread(&mut control, &mut server_reads).await?;
                 }
@@ -3301,7 +3425,7 @@ async fn run_host(
                             &mut workers,
                             &mut state,
                             &mut sweep,
-                            keymap.as_deref(),
+                            &keymap,
                             &mut server_reads,
                             &mut hosts_reads,
                         )
@@ -3385,7 +3509,14 @@ async fn run_host(
                     result = inputs.finished(shared), if inputs.in_flight() > 0 => {
                         result?;
                     }
-                    result = state.actions.finished(shared) => {
+                    ready = state.actions.ready(shared) => {
+                        let result = match ready {
+                            actions::Ready::Reply(reply) => {
+                                send_reply(&mut control, reply).await?;
+                                continue;
+                            }
+                            actions::Ready::Finished(result) => result,
+                        };
                         let result = match result {
                             // The action may have switched the server's tab without asking this
                             // client to: read the session once and show that tab if it did.
@@ -3407,6 +3538,82 @@ async fn run_host(
                         if let Err(error) = result {
                             shared.update(|m| m.notice = Some(format!("{error:#}")));
                             if !matches!(error.downcast_ref::<rexrs::Error>(), Some(rexrs::Error::Api(_))) { return Err(error); }
+                        }
+                    }
+                    step = state.hold.next(), if state.hold.active() => {
+                        match step {
+                            relay::Step::Call { method, args, reply, deadline } => {
+                                // This computer's worker stopped waiting: never make it late.
+                                if reply.is_closed() {
+                                    continue;
+                                }
+                                if std::time::Instant::now() >= deadline {
+                                    let _ = reply.send(Err(rexrs::api::client::ReplyError::new(
+                                        "timeout",
+                                        "The host was busy until the call's time ran out; nothing was sent.",
+                                    )));
+                                    continue;
+                                }
+                                let payload = args.unwrap_or_else(|| json!({}));
+                                // A write still unfinished at the call's deadline may or may not
+                                // have reached the host: end the connection, never send it again.
+                                let write = tokio::time::timeout_at(
+                                    tokio::time::Instant::from_std(deadline),
+                                    control.transport().detach(&method, payload),
+                                )
+                                .await
+                                .map_err(|_| anyhow::anyhow!("Rex relayed call write timed out; it was not retried"))?;
+                                match write {
+                                    Ok(response) => state.hold.sent(reply, response, deadline),
+                                    Err(error @ (rexrs::Error::Transport(_) | rexrs::Error::Closed { .. })) => {
+                                        return Err(error.into());
+                                    }
+                                    Err(error) => {
+                                        let _ = reply.send(Err(rexrs::api::client::ReplyError::new(
+                                            "bad_request",
+                                            format!("The call could not be sent: {error}"),
+                                        )));
+                                    }
+                                }
+                            }
+                            relay::Step::Ended(ended, held) => {
+                                let notice = match ended {
+                                    relay::Ended::Done(Ok(actions)) if actions.is_empty() => {
+                                        // The action may have switched the tab, as one of this
+                                        // host's own actions may.
+                                        if let Some((session, before)) = held.tab {
+                                            match refresh_for_event(&mut control, shared, &mut state, &mut sweep, &session).await {
+                                                Ok(()) => {
+                                                    adopt_server_tab(shared, &session, before.as_deref(), None);
+                                                    reconcile(&endpoint, shared, &sender, &mut workers, &state, false);
+                                                }
+                                                Err(error) if matches!(error.downcast_ref::<rexrs::Error>(), Some(rexrs::Error::Api(_))) => {}
+                                                Err(error) => return Err(error),
+                                            }
+                                        }
+                                        None
+                                    }
+                                    relay::Ended::Done(Ok(actions)) => {
+                                        // Run against this host's session, under the usual guards.
+                                        shared.update(|m| {
+                                            m.client_actions.extend(actions.into_iter().map(|action| actions::Queued {
+                                                generation: held.generation,
+                                                session: held.session.clone(),
+                                                block: held.block.clone(),
+                                                action,
+                                            }));
+                                        });
+                                        None
+                                    }
+                                    relay::Ended::Done(Err(message)) => Some(message),
+                                    relay::Ended::Closed => Some(HOME_ACTION_LOST.to_owned()),
+                                    relay::Ended::Expired => Some(HOME_ACTION_EXPIRED.to_owned()),
+                                };
+                                if let Some(notice) = notice {
+                                    shared.update(|m| m.notice = Some(notice));
+                                }
+                                metadata_due = true;
+                            }
                         }
                     }
                     result = state.prompts.finished() => {
@@ -3546,6 +3753,11 @@ async fn run_host(
                             state.prompt_event(&mut control, shared, event).await?;
                             continue;
                         }
+                        // Answered at once, even while an action waits: it is that action's.
+                        if event.name == relay::EVENT {
+                            state.relay_event(&mut control, event).await?;
+                            continue;
+                        }
                         if exclusive {
                             deferred_events.push_back(event);
                             continue;
@@ -3558,7 +3770,7 @@ async fn run_host(
                             &mut workers,
                             &mut state,
                             &mut sweep,
-                            keymap.as_deref(),
+                            &keymap,
                             &mut server_reads,
                             &mut hosts_reads,
                         )
@@ -3634,95 +3846,17 @@ async fn run_host(
                             window,
                         } = command
                         {
-                            if matches!(window, ActionWindow::Unresolved) {
-                                shared.update(|m| m.notice = Some(ACTION_NOT_ALIGNED.into()));
+                            let Some(tab) = prepare_action(
+                                &mut control,
+                                shared,
+                                &mut state,
+                                &mut sweep,
+                                &request,
+                                window,
+                            )
+                            .await?
+                            else {
                                 continue;
-                            }
-                            // A config action acts on the server's active tab and may switch it:
-                            // show the server this client's tab first (or the focused workspace
-                            // slot's tab when one is on screen), and note where it was.
-                            // When that fails, or the server still names another tab, the action
-                            // is not sent: it would act on a tab this client does not show.
-                            let tab = match request.session_id.clone() {
-                                Some(session) if !request.action.contains('.') => {
-                                    let target = match window {
-                                        ActionWindow::Unresolved => unreachable!(),
-                                        ActionWindow::Tab(target_window) => Some(target_window),
-                                        ActionWindow::Session => {
-                                            let m = shared.model.lock().expect("host model");
-                                            (m.selected.as_deref() == Some(session.as_str()))
-                                                .then(|| m.foreground_window.clone())
-                                                .flatten()
-                                        }
-                                    };
-                                    let (expected, aligned) = if let Some(target_window) = target {
-                                        let ok = match align_server_window_to(
-                                            &mut control,
-                                            shared,
-                                            &mut state,
-                                            &mut sweep,
-                                            &session,
-                                            &target_window,
-                                        )
-                                        .await
-                                        {
-                                            Ok(ok) => ok,
-                                            Err(error)
-                                                if matches!(
-                                                    error.downcast_ref::<rexrs::Error>(),
-                                                    Some(rexrs::Error::Api(_))
-                                                ) =>
-                                            {
-                                                false
-                                            }
-                                            Err(error) => return Err(error),
-                                        };
-                                        (Some(target_window), ok)
-                                    } else {
-                                        let wanted = shared
-                                            .model
-                                            .lock()
-                                            .expect("host model")
-                                            .drifted_tab(&session);
-                                        let aligned = match align_server_window(
-                                            &mut control,
-                                            shared,
-                                            &mut state,
-                                            &mut sweep,
-                                            &session,
-                                        )
-                                        .await
-                                        {
-                                            Ok(_) => true,
-                                            Err(error)
-                                                if matches!(
-                                                    error.downcast_ref::<rexrs::Error>(),
-                                                    Some(rexrs::Error::Api(_))
-                                                ) =>
-                                            {
-                                                false
-                                            }
-                                            Err(error) => return Err(error),
-                                        };
-                                        (wanted, aligned)
-                                    };
-                                    let moved = expected.is_some_and(|wanted| {
-                                        shared
-                                            .model
-                                            .lock()
-                                            .expect("host model")
-                                            .server_active_window_id(&session)
-                                            != Some(wanted.as_str())
-                                    });
-                                    if !aligned || moved {
-                                        shared
-                                            .update(|m| m.notice = Some(ACTION_NOT_ALIGNED.into()));
-                                        continue;
-                                    }
-                                    let before = server_tab(shared, &session);
-                                    Some((session, before))
-                                }
-                                _ => None,
                             };
                             state.prompts.expire(shared);
                             let prompt_deadline = state.prompts.deadline();
@@ -3735,6 +3869,96 @@ async fn run_host(
                                     *request,
                                     prompt_deadline,
                                     tab,
+                                    None,
+                                )
+                                .await?;
+                            continue;
+                        }
+                        if let HostCommand::HomeAction(action) = command {
+                            let relay::HomeAction {
+                                generation,
+                                epoch,
+                                mut request,
+                                window,
+                                home,
+                            } = *action;
+                            if epoch != shared.model.lock().expect("host model").connection_epoch {
+                                shared.update(|m| m.notice = Some(HOME_ACTION_STALE.into()));
+                                continue;
+                            }
+                            // One at a time: a second waits behind the first while it holds
+                            // typing, and is refused only once a question let typing go on.
+                            if state.hold.active() {
+                                shared.update(|m| m.notice = Some(HOME_ACTION_BUSY.into()));
+                                continue;
+                            }
+                            let Some(tab) = prepare_action(
+                                &mut control,
+                                shared,
+                                &mut state,
+                                &mut sweep,
+                                &request,
+                                window,
+                            )
+                            .await?
+                            else {
+                                continue;
+                            };
+                            let token = relay::token();
+                            request.servers =
+                                vec![rexrs::api::client::Server::new(home.name.clone(), token.clone())];
+                            request.server = Some(home.name.clone());
+                            let held = relay::Held {
+                                generation,
+                                session: request.session_id.clone(),
+                                block: request.block_id.clone(),
+                                tab,
+                            };
+                            let link = state.hold.start(token, home.name, held);
+                            let relayed = relay::Relayed {
+                                generation,
+                                epoch: home.epoch,
+                                request,
+                                link,
+                            };
+                            if home
+                                .commands
+                                .send(HostCommand::RelayedAction(Box::new(relayed)))
+                                .is_err()
+                            {
+                                // The hold ends at once: its other end is gone.
+                                shared.update(|m| m.notice = Some(HOME_ACTION_LOST.into()));
+                            }
+                            continue;
+                        }
+                        if let HostCommand::RelayedAction(relayed) = command {
+                            let relay::Relayed {
+                                generation,
+                                epoch,
+                                request,
+                                link,
+                            } = *relayed;
+                            // The host stopped waiting (its limit or its connection): the
+                            // action is never sent late.
+                            if link.closed() {
+                                continue;
+                            }
+                            if epoch != shared.model.lock().expect("host model").connection_epoch {
+                                link.send(relay::ToHost::Done(Err(HOME_ACTION_RECONNECTED.into())));
+                                continue;
+                            }
+                            state.prompts.expire(shared);
+                            let prompt_deadline = state.prompts.deadline();
+                            state
+                                .actions
+                                .start(
+                                    &mut control,
+                                    shared,
+                                    generation,
+                                    request,
+                                    prompt_deadline,
+                                    None,
+                                    Some(link),
                                 )
                                 .await?;
                             continue;
@@ -3780,6 +4004,37 @@ async fn run_host(
                                     if api.is_none() { return Err(error); }
                                 }
                             }
+                            continue;
+                        }
+                        if let HostCommand::ReloadConfig { epoch } = command {
+                            if epoch != shared.model.lock().expect("host model").connection_epoch {
+                                shared.update(|m| m.config_reloads.push(ConfigReload::NotSent));
+                                continue;
+                            }
+                            // The request Reload config has always sent, with no session: one
+                            // attempt. Its outcome is the only word of it; a dropped connection
+                            // is said there too, not again as this host's notice.
+                            match request(&mut control, "server.config_reload", json!({})).await {
+                                Ok(reply) => {
+                                    after_request(&mut control, shared, &mut workers, &mut state, &mut sweep, None).await?;
+                                    shared.update(|m| m.config_reloads.push(ConfigReload::reloaded(&reply)));
+                                }
+                                Err(error) => {
+                                    let api = error.downcast_ref::<rexrs::Error>().and_then(|e| e.api());
+                                    let Some(api) = api else {
+                                        shared.update(|m| m.config_reloads.push(ConfigReload::Lost));
+                                        return Err(error);
+                                    };
+                                    let message = crate::download::display_text(&api.to_string());
+                                    shared.update(|m| m.config_reloads.push(ConfigReload::Refused(message)));
+                                }
+                            }
+                            // What every other request's answer leads to, as before.
+                            ports::reconcile_selected(shared, &mut state);
+                            program_resume::reconcile_selected(shared, &mut state);
+                            state.prune(&shared.model.lock().expect("host model"));
+                            reconcile(&endpoint, shared, &sender, &mut workers, &state, false);
+                            metadata_due = true;
                             continue;
                         }
                         if let HostCommand::Tailscale { epoch, action } = command {
@@ -3849,8 +4104,16 @@ async fn run_host(
                             continue;
                         }
                         if let HostCommand::Keymap(new) = command {
-                            keymap::refresh(&mut control, shared, &new).await;
-                            keymap = Some(new);
+                            keymap.declare(shared, new);
+                            keymap.refresh(&mut control, shared).await;
+                            continue;
+                        }
+                        if let HostCommand::MergedKeymap(new) = command {
+                            keymap::refresh_merged(&mut control, shared, keymap.merge(new)).await;
+                            continue;
+                        }
+                        if let HostCommand::DropMergedKeymap { for_host } = command {
+                            keymap.drop_merge(shared, for_host);
                             continue;
                         }
                         if let HostCommand::PrefetchViews(sessions) = command { prefetch.set_eligible(sessions); continue; }
@@ -4125,7 +4388,12 @@ async fn run_host(
                         retry_now = true;
                     }
                 }
-                HostCommand::Keymap(new) => keymap = Some(new),
+                HostCommand::Keymap(new) => keymap.declare(shared, new),
+                // Kept for the next connection, which asks for it after the base keymap.
+                HostCommand::MergedKeymap(new) => {
+                    keymap.merge(new);
+                }
+                HostCommand::DropMergedKeymap { for_host } => keymap.drop_merge(shared, for_host),
                 HostCommand::Prompts(enabled) => prompts_enabled = enabled,
                 HostCommand::Identify => server_reads.want(),
                 HostCommand::WatchSharedHosts => hosts_reads.want(),
@@ -4183,6 +4451,9 @@ async fn run_host(
                     m.server_stop_result = m.notice.clone();
                 }),
                 HostCommand::Tailscale { .. } => tailscale::reject(shared, in_backoff),
+                HostCommand::ReloadConfig { .. } => {
+                    shared.update(|m| m.config_reloads.push(ConfigReload::NotSent));
+                }
                 HostCommand::ResizeLayer { .. } => shared.update(|m| {
                     m.notice = Some(crate::layers::Blocked::NotConnected.sentence());
                 }),
@@ -4208,7 +4479,9 @@ async fn run_host(
                 | HostCommand::ReadPorts { .. }
                 | HostCommand::WatchProgramResume { .. }
                 | HostCommand::DownloadConfirm(_)
-                | HostCommand::DownloadCancel(_) => {}
+                | HostCommand::DownloadCancel(_)
+                // Dropping it ends the session host's hold, which tells the person.
+                | HostCommand::RelayedAction(_) => {}
                 _ if in_backoff => shared.update(|m| {
                     m.notice = Some("Action not sent while disconnected. Try it again after reconnecting.".into());
                 }),
@@ -4436,6 +4709,82 @@ const MAY_MOVE_ACTIVE_TAB: [&str; 3] = [
     "session.focus_previous_window",
 ];
 
+/// Before a config action, show the server this client's tab (or the focused workspace
+/// slot's tab when one is on screen) and note where it was: a config action acts on the
+/// server's active tab and may switch it. None when the action must not be sent, because
+/// that failed or the server still names another tab (it would act on a tab this client
+/// does not show); the notice says so. A block action needs no tab.
+async fn prepare_action(
+    control: &mut Client,
+    shared: &Shared,
+    state: &mut ControlState,
+    sweep: &mut status_sweep::Reader,
+    request: &rexrs::api::client::Action,
+    window: ActionWindow,
+) -> Result<Option<Option<actions::TabWatch>>> {
+    let refuse = || {
+        shared.update(|m| m.notice = Some(ACTION_NOT_ALIGNED.into()));
+        Ok(None)
+    };
+    let target = match window {
+        ActionWindow::Unresolved => return refuse(),
+        ActionWindow::Tab(target_window) => Some(target_window),
+        ActionWindow::Session => None,
+    };
+    let session = match request.session_id.clone() {
+        Some(session) if !request.action.contains('.') => session,
+        _ => return Ok(Some(None)),
+    };
+    let api = |error: &anyhow::Error| {
+        matches!(
+            error.downcast_ref::<rexrs::Error>(),
+            Some(rexrs::Error::Api(_))
+        )
+    };
+    let target = target.or_else(|| {
+        let m = shared.model.lock().expect("host model");
+        (m.selected.as_deref() == Some(session.as_str()))
+            .then(|| m.foreground_window.clone())
+            .flatten()
+    });
+    let (expected, aligned) = if let Some(target_window) = target {
+        let ok =
+            match align_server_window_to(control, shared, state, sweep, &session, &target_window)
+                .await
+            {
+                Ok(ok) => ok,
+                Err(error) if api(&error) => false,
+                Err(error) => return Err(error),
+            };
+        (Some(target_window), ok)
+    } else {
+        let wanted = shared
+            .model
+            .lock()
+            .expect("host model")
+            .drifted_tab(&session);
+        let aligned = match align_server_window(control, shared, state, sweep, &session).await {
+            Ok(_) => true,
+            Err(error) if api(&error) => false,
+            Err(error) => return Err(error),
+        };
+        (wanted, aligned)
+    };
+    let moved = expected.is_some_and(|wanted| {
+        shared
+            .model
+            .lock()
+            .expect("host model")
+            .server_active_window_id(&session)
+            != Some(wanted.as_str())
+    });
+    if !aligned || moved {
+        return refuse();
+    }
+    let before = server_tab(shared, &session);
+    Ok(Some(Some((session, before))))
+}
+
 /// Focus `target_window` on the server if it exists in `session`'s view and another tab is
 /// currently active. Returns `Ok(false)` when `target_window` is not in the session's view,
 /// so the caller refuses rather than acting on a different tab.
@@ -4599,6 +4948,49 @@ fn choose_requested_tab(
             before.and_then(Option::as_deref),
             window.as_deref(),
         );
+    }
+}
+
+/// Answer a `client_call_requested` without waiting for the server's receipt. An answer
+/// too large to send is replaced by one saying so, so the action does not wait for it. A
+/// write that does not finish within a call's time ends the connection, as an input write
+/// does: whether the server got it is unknown, and it is never sent again.
+async fn send_reply(control: &mut Client, reply: rexrs::api::client::Reply) -> Result<()> {
+    use rexrs::api::{Method, client::Reply};
+    fn settle(error: rexrs::Error) -> Result<()> {
+        match error {
+            error @ (rexrs::Error::Transport(_) | rexrs::Error::Closed { .. }) => Err(error.into()),
+            error => {
+                log::debug!("relay: client.reply not sent: {error}");
+                Ok(())
+            }
+        }
+    }
+    async fn write(
+        control: &mut Client,
+        deadline: tokio::time::Instant,
+        reply: Reply,
+    ) -> Result<rexrs::Result<tokio::sync::oneshot::Receiver<String>>> {
+        tokio::time::timeout_at(deadline, control.transport().detach(Reply::NAME, reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("Rex client.reply write timed out; it was not retried"))
+    }
+    let deadline = tokio::time::Instant::now() + relay::CALL_TIMEOUT;
+    let call_id = reply.call_id.clone();
+    let reply = match write(control, deadline, reply).await? {
+        Ok(_) => return Ok(()),
+        Err(rexrs::Error::RequestTooLarge { .. }) => relay::reply(
+            call_id,
+            Err(rexrs::api::client::ReplyError::new(
+                "too_large",
+                "The call's result is too large to pass on.",
+            )),
+        ),
+        Err(error) => return settle(error),
+    };
+    match write(control, deadline, reply).await? {
+        Ok(_) => Ok(()),
+        Err(error) => settle(error),
     }
 }
 
@@ -5259,17 +5651,22 @@ async fn handle_command(
         | HostCommand::VisibleWindows(_)
         | HostCommand::ClipboardFocus(_)
         | HostCommand::Action { .. }
+        | HostCommand::HomeAction(_)
+        | HostCommand::RelayedAction(_)
         | HostCommand::Prompts(_)
         | HostCommand::PromptReply { .. }
         | HostCommand::Reconnect
         | HostCommand::SshAgent { .. }
         | HostCommand::Shutdown
         | HostCommand::StopServer { .. }
+        | HostCommand::ReloadConfig { .. }
         | HostCommand::Tailscale { .. }
         | HostCommand::ResizeLayer { .. }
         | HostCommand::PrefetchViews(_)
         | HostCommand::FetchView { .. }
         | HostCommand::Keymap(_)
+        | HostCommand::MergedKeymap(_)
+        | HostCommand::DropMergedKeymap { .. }
         | HostCommand::Identify
         | HostCommand::WatchSharedHosts
         | HostCommand::WatchPorts { .. }

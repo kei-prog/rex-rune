@@ -200,7 +200,12 @@ and Close other tabs, send `undoable: true` only on API 20+. Each pane or tab
 in a bulk close is a separate close. Floating-layer closes and automated
 requests do not use this flag. The server can hold eligible closes for about
 a minute; when the history is empty or expires, Rex Rune shows **Nothing to
-reopen** and stays connected.
+reopen** and stays connected. With the **Undo Close time limit** set to Off
+(Settings → Interface → Closing) the flag is not sent and nothing is held; any
+other limit sends `undoable: true` on API 20 to 32, where the server's own
+minute applies, and the chosen seconds on API 33 and later
+([record](server-api37.md)). While the limit is Off, **Undo close** is
+unavailable unless Rex may still hold a close this client sent earlier.
 
 The client sends `client.undo_close` with `{}` once on the requested
 connection epoch. It refreshes the selected session or re-lists and attaches

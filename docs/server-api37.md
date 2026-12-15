@@ -3,7 +3,7 @@
 Rex `1.0.2-preview.1` advertises API **0 through 37**. Rex Rune 0.16.4 offers
 at most 31, so it negotiates 31 with it; the refreshed SDK lets Rex Rune
 negotiate 37, and it still negotiated 21 with snapshot 2562.
-[API 28-31](server-api28.md) covers the previous range.
+[API 28-31](server-api28.md) covers the previous range and [API 38-41](server-api41.md) the next.
 
 ## Server build
 
@@ -44,7 +44,7 @@ binary.
 | API | Server change | Rex Rune |
 | --- | --- | --- |
 | 32 | `server.tailscale.enable` takes optional `outbound`, and the Tailscale status in `server.status` and `session.bootstrap.server_status` reports it. A local-only HTTP route, `GET /api/tailnet/dial`, connects a client on the server's machine to one of its saved hosts through the built-in node. | Decodes status with or without `outbound`. Settings → Server sends `outbound` only when it echoes a reported value during a tailnet member access change; turning built-in Tailscale on leaves it out, so Rex uses its default ([record](parity-2026-11/M3.3-server-tailscale.md)). Rex Rune does not use the route. |
-| 33 | `block.close`, `session.close_window` and `session.destroy` take `undoable_for_secs` (a whole number of seconds, held for at most 600) in place of `undoable`. **A server at this revision ignores `undoable`**, so a client that negotiates 33 and still sends it can no longer undo a close. The server translates for older clients: `undoable: true` from a client below 33 becomes 60 seconds. | Sends `undoable_for_secs: 60` (`DEFAULT_UNDO_CLOSE_SECS`), the hold every earlier revision gave, on a person's close when it negotiated 33 or later, or `undoable_for_secs: 600` (`MAX_UNDO_CLOSE_SECS`) for a close that skipped its question under Ask before closing's If a program is running ([#223](https://github.com/shuv1337/rex-rune/issues/223)); `undoable: true` on 20 through 32; neither below 20, and never both. Automated `HostCommand::Request` closes send neither. |
+| 33 | `block.close`, `session.close_window` and `session.destroy` take `undoable_for_secs` (a whole number of seconds, held for at most 600) in place of `undoable`. **A server at this revision ignores `undoable`**, so a client that negotiates 33 and still sends it can no longer undo a close. The server translates for older clients: `undoable: true` from a client below 33 becomes 60 seconds. | Sends `undoable_for_secs` with the Undo Close time limit (Settings → Interface → Closing: 30, 60 by default (`DEFAULT_UNDO_CLOSE_SECS`, the hold every earlier revision gave), 120 or 300) on a person's close when it negotiated 33 or later, neither member when the limit is Off, or `undoable_for_secs: 600` (`MAX_UNDO_CLOSE_SECS`) whatever the limit for a close that skipped its question under Ask before closing's If a program is running ([#223](https://github.com/shuv1337/rex-rune/issues/223)); `undoable: true` on 20 through 32 unless the limit is Off; neither below 20, and never both. Automated `HostCommand::Request` closes send neither. |
 | 34 | A local-only HTTP route, `GET /api/pairing/dial`, connects a client to a server its user paired with, over one shared tunnel. `/api/tailnet/dial` now upgrades to `rex.bytes.v1`. There is no control API change. | Not used. Paired-server dialing is out of scope for this change. |
 | 35 | Terminal blocks have `com.superlogical.terminal.input`, whose `parts` (each exactly one of `text`, `paste` or `key`) are encoded and queued as a single write; the reply is `bytes_written`. Below 35 the call fails with `revision_too_low`. | Generated as `terminal::Input`; the app keeps its existing input paths. The keymap reply lists the new block action; it needs arguments, so Commands does not offer it. |
 | 36 | `block_created` and `block_closed` carry `creator_name`, `flavor` and `label`; `block_closed` adds `reason` (`request`, `exit` or `session`, with unknown values to be read as `request`). Blocks from `session.list_blocks` and `session.describe_block`, and block candidates from `target.resolve` and `target.complete`, carry `layer_id`. Peers below 36 see none of these. | The event handlers read only `block_id`, so both shapes clean up the same way. `layer_id` is decoded and unused. |
@@ -72,6 +72,8 @@ point. No other generated type changed shape because of it.
 | `program-resume-private.py` | Checks 1 through 9 passed; the metadata worker ran at 37 and `env` stayed out of its output | Check 6: stayed connected with zero resume reads |
 | `prompt-contract.py` | Passed wire and production worker at 37 | Passed wire and production worker at 21 |
 | `url-open-x11.py` | Passed with private Xvfb and a fake opener | Not run |
+
+The Undo Close time limit was checked later with the same script (`--only-api37`) against a private copy of `1.0.2-snapshot.3201` (commit `e9f65b62`, negotiating 37): a pane closed with `undoable_for_secs: 30` came back through Undo close 3 seconds later with its shell still running, and after a second close and 33 seconds the server answered **Nothing to reopen** and the shell had ended; a pane closed with the limit Off (neither member) left nothing to reopen and its shell ended at once.
 
 `api-compat-private.py` now also checks the API 32 through 37 changes live at
 each pinned revision from 24 up, on its own connection:

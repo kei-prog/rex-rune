@@ -117,13 +117,29 @@ impl RuntimeCore {
     /// ordinary frame: anything else is due (input, a wake, a timer, a commit, other motion), a
     /// loop on screen is one a step can't draw, or a step would show or hide anything.
     pub(crate) fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
-        self.loop_step_with_check(dt, checking())
+        let mut patched = Vec::new();
+        self.loop_step_with_check_into(dt, checking(), &mut patched)?;
+        Ok(patched)
+    }
+
+    /// Zero-allocation steady-state variant of [`Self::loop_step`] that clears and writes the
+    /// ascending patched instance indices into caller-owned `out`, retaining its capacity across
+    /// frames.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn loop_step_into(
+        &mut self,
+        dt: f64,
+        out: &mut Vec<u32>,
+    ) -> Result<(), &'static str> {
+        self.loop_step_with_check_into(dt, checking(), out)
     }
 
     /// A loop-only step that only says what it would draw, for the ordinary frame that runs
     /// instead to be compared with (`loop_checked`), whether or not `RUNE_LOOP_CHECK` is set.
     pub(crate) fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
-        self.loop_step_with_check(dt, true)
+        let mut patched = Vec::new();
+        self.loop_step_with_check_into(dt, true, &mut patched)?;
+        Ok(patched)
     }
 
     #[cfg(test)]
@@ -141,7 +157,20 @@ impl RuntimeCore {
         self.paint.keep.force_copy = on;
     }
 
+    #[cfg(test)]
     pub(super) fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
+        let mut patched = Vec::new();
+        self.loop_step_with_check_into(dt, check, &mut patched)?;
+        Ok(patched)
+    }
+
+    pub(super) fn loop_step_with_check_into(
+        &mut self,
+        dt: f64,
+        check: bool,
+        patched: &mut Vec<u32>,
+    ) -> Result<(), &'static str> {
+        patched.clear();
         if self.paint.has_busy_retained_layers() || self.paint.keep.cycles.retained_conflict {
             return Err("retained present");
         }
@@ -187,6 +216,7 @@ impl RuntimeCore {
             else if (self.wall_start.is_none() && !virtual_check) || (self.reduced_motion && (has_icons || !has_running_loops)) || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
             else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
+            else if self.motion.scroll_hold_wake().is_some_and(|(d, _)| wall >= d || (!self.animating && self.loop_wake_due(d, wall))) { "scroll hold wake" }
             else if self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || (!self.animating && self.loop_wake_due(d, wall))) { "caret blink due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
             else { waiting.unwrap_or_default() };
@@ -278,18 +308,17 @@ impl RuntimeCore {
         self.t = t;
         self.scene.set_time(t);
         let _ = self.text.mask_cache_frame(false);
-        let mut patched = Vec::new();
-        self.sample_cycle_slots(&mut patched);
-        self.apply_rotations(&turns, &mut patched);
-        self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, &mut patched, false);
-        let icon_wake = if has_icons { self.sample_icon_slots(&mut patched) } else { None };
-        self.apply_opacity_plan(&opacity_plan, wall, &mut patched);
+        self.sample_cycle_slots(patched);
+        self.apply_rotations(&turns, patched);
+        self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, patched, false);
+        let icon_wake = if has_icons { self.sample_icon_slots(patched) } else { None };
+        self.apply_opacity_plan(&opacity_plan, wall, patched);
         if !scroll_steps.is_empty() {
-            self.apply_scroll_steps(&scroll_steps, &mut patched);
+            self.apply_scroll_steps(&scroll_steps, patched);
         }
         let applied_caret_pulse = caret_plan.is_some();
         if let Some(cp) = caret_plan {
-            self.apply_caret_pulse(cp, wall, &mut patched);
+            self.apply_caret_pulse(cp, wall, patched);
         }
         let spliced_shape = shape_plan.is_some();
         if let Some(sp) = shape_plan {
@@ -310,13 +339,13 @@ impl RuntimeCore {
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
-        self.sync_loop_step_upload_prefix(&patched, None);
+        self.sync_loop_step_upload_prefix(patched, None);
         if non_quiet_slots {
             self.paint.fast.clear_idle_stamp();
         } else {
             self.sync_idle_stamp_after_loop_step(stamp_snap, applied_caret_pulse, spliced_shape);
         }
-        Ok(patched)
+        Ok(())
     }
 
     /// `RUNE_LOOP_CHECK=1` is set (`checking`).
@@ -525,8 +554,9 @@ impl RuntimeCore {
 
     /// Re-arms `loop_wake` to the earlier of any stepped ambient loop wake and `icon_wake`.
     pub(super) fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
+        let prev_scroll_hold = self.motion.scroll_hold_wake();
         self.motion.clear_loop_wake();
-        if let Some(dt) = self.ambient.map(f64::from) {
+        if let Some(dt) = self.ambient.map(|a| self.paint.keep.cycles.ambient_period.unwrap_or_else(|| f64::from(a))) {
             self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
         }
         if let Some(at) = icon_wake && self.time_scale > 0.0 {
@@ -536,6 +566,7 @@ impl RuntimeCore {
         if let Some((_, blink_due)) = self.edit.caret_blink.due() {
             self.wake_for_caret_blink(blink_due);
         }
+        self.motion.set_scroll_hold_wake(prev_scroll_hold);
     }
 
     /// Samples each cycle at the clock into its slot.

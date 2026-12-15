@@ -55,7 +55,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "rex-rune";
-  version = "0.20.0";
+  version = "0.21.0";
   src = lib.cleanSourceWith {
     src = lib.cleanSource ../.;
     # Keep local build trees out of `path:` builds.
@@ -72,8 +72,10 @@ rustPlatform.buildRustPackage {
   cargoLock = {
     lockFile = ../Cargo.lock;
     outputHashes = {
-      # All Rune git packages, including the registry patches, share this checkout.
-      "rune-kit-0.0.1" = "sha256-ulS/70Qz9IdzEhPjNZSmgtwQOUr9l1k248r6Y1AT938=";
+      # Rune and its registry patches, except the macOS adapter below.
+      "rune-kit-0.0.1" = "sha256-Ex1WyL2vPLZjBaa01fp7SpJJcNgb316SPCExD1J1BK0=";
+      # Remove when the main Rune pin includes #7138.
+      "rune-accesskit-macos-0.27.2" = "sha256-r/yS42xmk57io+4z0cHzeZx7P3JTV/pHU/kEuIkhtTI=";
     };
   };
   nativeBuildInputs = [
@@ -108,25 +110,6 @@ rustPlatform.buildRustPackage {
   postCheck = ''
     REX_PROBE="target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/rex-probe" \
       python3 scripts/connection-only-smoke.py
-  '';
-
-  # rune-paint's build script reads six WGSL shaders from ../rune-render/src/shaders in Rune's
-  # checkout. In the flat vendor tree, stage them inside rune-paint as upstream's
-  # scripts/publish-crates.sh does. cargoDepsCopy is set until cargoSetupPostPatchHook.
-  postPatch = ''
-    vendor="''${cargoDepsCopy:?}"
-    paint="$vendor/rune-paint-0.0.1"
-    shaders="$vendor/rune-render-0.0.1/src/shaders"
-    for dir in "$paint" "$shaders"; do
-      if [ ! -d "$dir" ]; then
-        echo "Missing Rune shader staging directory: $dir. Check the vendored Rune layout in nix/package.nix." >&2
-        exit 1
-      fi
-    done
-    mkdir -p "$paint/shaders"
-    for shader in clip shader outline layer_blur backdrop_blur backdrop_composite; do
-      cp "$shaders/$shader.wgsl" "$paint/shaders/"
-    done
   '';
 
   # Cargo's Ghostty build must not fetch sources or Zig packages in the sandbox.

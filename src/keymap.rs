@@ -7,6 +7,8 @@ use rexrs::api::client::{Binding, Diagnostic, InspectResponseAction, KeymapDefau
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub mod chain;
+
 /// `cmd` in Rex means the logo/Super key, not Rune's platform shortcut modifier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Modifiers {

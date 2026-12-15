@@ -2,6 +2,46 @@
 use super::*;
 
 #[tokio::test]
+async fn lost_transfer_reply_does_not_replay_the_move_after_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for expected in ["session.transfer_window", "test.sentinel"] {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, 41).await;
+            let req = next(&mut ws).await;
+            assert_eq!(req["method"], "session.bootstrap");
+            reply(&mut ws, &req, 1, json!(boot())).await;
+            let req = next(&mut ws).await;
+            assert_eq!(req["method"], expected);
+            if expected == "test.sentinel" {
+                reply(&mut ws, &req, 2, json!({})).await;
+            }
+            // Drop the first control connection with the move still in flight.
+        }
+    });
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    host.commands
+        .send(HostCommand::LayoutDrop {
+            epoch,
+            operation: LayoutDrop::TransferWindow(session::TransferWindow::new(
+                SESSION, "w", OTHER,
+            )),
+        })
+        .unwrap();
+    until(&host, |m| m.connected && m.connection_epoch > epoch).await;
+    host.commands
+        .send(HostCommand::Request {
+            method: "test.sentinel".into(),
+            payload: json!({}),
+        })
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn drops_are_sent_once_on_the_captured_epoch_and_transfer_requires_api_22() {
     for revision in [21, 22] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

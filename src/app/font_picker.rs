@@ -41,6 +41,20 @@ pub struct FontPick {
 
 /// What the font settings keep beside the saved preferences.
 pub struct FontState {
+    /// The terminal family terminals are asked to draw in: `--font` for this launch, else
+    /// the saved family, until a family is chosen in Settings, which it then is.
+    pub requested: String,
+    /// `requested` as this machine names it, or None when it isn't installed.
+    pub terminal: Option<&'static str>,
+    /// The platform's monospaced family the grid uses instead when that is None
+    /// (`fonts::Fonts::stand_in`); None as well leaves bundled IBM Plex Mono.
+    pub stand_in: Option<&'static str>,
+    /// The weights of the family the grid is drawn in, lightest first; empty when the
+    /// platform does not say.
+    pub weights: &'static [u16],
+    /// Finds the families of a stack on this machine: [`fonts::load`], and in tests the
+    /// bundled faces and the test catalog.
+    pub load: fn(&str, &[String]) -> fonts::Fonts,
     /// The families a picker lists: read on the `rex-fonts` thread; None until then.
     pub catalog: Option<Vec<Family>>,
     /// The catalog's families the open picker lists, in order: those of its scope that
@@ -49,22 +63,39 @@ pub struct FontState {
     /// Last laid-out height of this picker's virtual list.
     list_height: f32,
     /// The fallback fonts `--font-fallback` gave this launch, which it uses in place of the
-    /// saved list.
+    /// saved list until that list is changed in Settings.
     pub launch_fallbacks: Option<Vec<String>>,
-    /// The saved fallback list when the client started, to tell a pending change from the
-    /// list in use.
-    pub saved_fallbacks: Vec<String>,
 }
 impl FontState {
     pub fn new(options: &Options, settings: &Settings) -> Self {
         Self {
+            requested: options.fonts(settings).0.to_owned(),
+            terminal: None,
+            stand_in: None,
+            weights: fonts::PLEX_WEIGHTS,
+            #[cfg(not(test))]
+            load: fonts::load,
+            #[cfg(test)]
+            load: test_load,
             catalog: None,
             shown: Vec::new(),
             list_height: 0.,
             launch_fallbacks: (!options.font_fallback.is_empty())
                 .then(|| options.font_fallback.clone()),
-            saved_fallbacks: settings.font_fallbacks.clone(),
         }
+    }
+
+    /// Terminals are drawn in `fonts` from now on: what Settings names and which weights it
+    /// lists follow the stack the grid uses.
+    pub fn drawn_in(&mut self, fonts: &fonts::Fonts) {
+        self.terminal = fonts.terminal;
+        self.stand_in = fonts.stand_in;
+        self.weights = fonts.weights;
+    }
+
+    /// The family the grid is drawn in; None is bundled IBM Plex Mono.
+    pub fn drawn(&self) -> Option<&'static str> {
+        self.terminal.or(self.stand_in)
     }
 
     /// Whether `family` is installed (or bundled), once the catalog has been read.
@@ -92,6 +123,39 @@ pub const TEST_FAMILIES: &[(&str, bool)] = &[
     ("Symbols Nerd Font", false),
     ("Hack Nerd Font Mono", true),
 ];
+
+/// The weights the headless tests give the families of [`TEST_FAMILIES`]: one with Regular
+/// and Bold only, one with a single face, one with static faces between the hundreds, and
+/// a variable font's hundreds. A family not named here has Regular and Bold.
+#[cfg(test)]
+pub const TEST_WEIGHTS: &[(&str, &[u16])] = &[
+    ("JetBrainsMono Nerd Font", &[400, 700]),
+    ("DejaVu Sans Mono", &[400]),
+    ("Hack Nerd Font Mono", &[200, 300, 350, 400, 600, 700]),
+    ("Noto Sans", fonts::EVERY_HUNDRED),
+];
+
+/// [`fonts::load`] for the headless tests: the bundled families are themselves, and a
+/// family of [`TEST_FAMILIES`] is installed by name but drawn in bundled IBM Plex Mono, so
+/// a test measures the same cells on every machine.
+#[cfg(test)]
+pub fn test_load(terminal_family: &str, fallbacks: &[String]) -> fonts::Fonts {
+    fonts::load_with(terminal_family, fallbacks, |family| {
+        fonts::found_bundled(family).or_else(|| {
+            let (name, _) = TEST_FAMILIES
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(family))?;
+            Some(fonts::Found {
+                name,
+                stack: rune_theme_opencode::FAMILIES.1,
+                weights: TEST_WEIGHTS
+                    .iter()
+                    .find(|(listed, _)| listed == name)
+                    .map_or(&[400, 700], |(_, weights)| weights),
+            })
+        })
+    })
+}
 
 /// The picker's width, and the height of one of its rows with the gap under it.
 const WIDTH: f32 = 320.;
@@ -261,9 +325,36 @@ impl Workspace {
         self.list_fonts();
     }
 
+    /// The fallback fonts terminals use: `--font-fallback`'s for this launch, else the saved
+    /// list.
+    pub fn fallbacks_in_use(&self) -> &[String] {
+        self.fonts
+            .launch_fallbacks
+            .as_deref()
+            .unwrap_or(&self.settings.font_fallbacks)
+    }
+
+    /// Draw every terminal, and the code-like values of the chrome, in the terminal family
+    /// and fallbacks in use now, as a launch with them would: the stack is found again on
+    /// this machine and put behind Rune's mono slot. The cell can change with the family,
+    /// so every terminal this client sizes is told its rows and columns; one it doesn't
+    /// size is only redrawn.
+    pub(super) fn apply_fonts(&mut self, tx: &mut Tx) {
+        let cell = self.metrics().cell;
+        let found = (self.fonts.load)(&self.fonts.requested, self.fallbacks_in_use());
+        self.fonts.drawn_in(&found);
+        tx.set_font_families(found.families.0, found.families.1);
+        // The slot changes when this handler returns. Measure the new cell in the new
+        // families now, so the size a terminal is told is the one its next frame has.
+        let _families = rune::text::with_families(found.families.0, found.families.1);
+        if self.metrics().cell != cell {
+            self.resize_terminals();
+        }
+    }
+
     /// Take `family` from the open picker: the terminal font from now on, or one more
-    /// fallback. Either is saved at once and used when the client is reopened; the picker
-    /// closes, back to the Settings page it was opened from.
+    /// fallback. Either is saved and drawn at once; the picker closes, back to the
+    /// Settings page it was opened from.
     pub(super) fn pick_font(&mut self, family: String, tx: &mut Tx) {
         let Some(pick) = self.font_pick() else { return };
         let mut fallbacks = self.settings.font_fallbacks.clone();
@@ -283,16 +374,19 @@ impl Workspace {
                 return;
             }
         };
-        let changed = primary != self.settings.font_family;
+        // A choice made here is the one to draw: it ends this launch's `--font` or
+        // `--font-fallback`, which stood in for what was saved.
+        match pick.purpose {
+            FontPurpose::Terminal => self.fonts.requested.clone_from(&primary),
+            FontPurpose::Fallback => self.fonts.launch_fallbacks = None,
+        }
         self.settings.font_family = primary;
         self.settings.font_fallbacks = fallbacks;
+        self.apply_fonts(tx);
         self.save();
         match self.settings_back() {
             Some(back) => self.panel = Some(back),
             None => self.close_panel(tx),
-        }
-        if changed && self.settings.font_family != self.launch_saved_font {
-            self.inform(format!("{family} saved. Reopen the client to use it."));
         }
     }
 }

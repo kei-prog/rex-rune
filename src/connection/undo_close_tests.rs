@@ -134,9 +134,42 @@ fn undo_member_follows_the_revision_33_rename() {
     }
 }
 
+/// Every Undo Close time limit at every revision range: no member below API 20, the
+/// server's own `undoable` through 32, the chosen seconds from 33, and nothing at all for Off.
+#[test]
+fn the_undo_close_time_limit_is_said_in_the_form_each_revision_reads() {
+    for revision in [0, 19, 20, 21, 32, 33, 37] {
+        for secs in [
+            Some(0),
+            Some(30),
+            None,
+            Some(60),
+            Some(120),
+            Some(300),
+            Some(600),
+        ] {
+            // Whatever the payload carried is replaced, so both members are never sent.
+            let mut payload = json!({"session_id":SESSION,"undoable":true,"undoable_for_secs":5});
+            mark_close_undoable(revision, secs, &mut payload);
+            let mut expected = json!({"session_id":SESSION});
+            let held = secs.unwrap_or(60);
+            if held > 0 && revision >= 33 {
+                expected["undoable_for_secs"] = json!(held);
+            } else if held > 0 && revision >= 20 {
+                expected["undoable"] = json!(true);
+            }
+            assert_eq!(payload, expected, "API {revision}, limit {secs:?}");
+        }
+    }
+    // A hold past what a server keeps is asked for at the server's most.
+    let mut payload = json!({});
+    mark_close_undoable(33, Some(9_999), &mut payload);
+    assert_eq!(payload, json!({"undoable_for_secs": 600}));
+}
+
 /// What the worker puts on the wire for a close that skipped its question (held for 600 s,
-/// on the connection it was checked on) and one that asked (the default), at revisions either
-/// side of the rename.
+/// on the connection it was checked on), one that asked (the default), one under a 5 minute
+/// Undo Close time limit and one with the limit Off, at revisions either side of the rename.
 #[tokio::test]
 async fn a_close_held_longer_says_so_only_on_api_33_and_later() {
     for revision in [32, 33, 37] {
@@ -147,17 +180,22 @@ async fn a_close_held_longer_says_so_only_on_api_33_and_later() {
             start_mock(revision, &mut ws).await;
             let held = if revision >= UNDO_CLOSE_SECS_MIN_API_REVISION {
                 [
-                    ("undoable_for_secs", json!(600)),
-                    ("undoable_for_secs", json!(60)),
+                    Some(("undoable_for_secs", json!(600))),
+                    Some(("undoable_for_secs", json!(60))),
+                    Some(("undoable_for_secs", json!(300))),
+                    None,
                 ]
             } else {
-                [("undoable", json!(true)), ("undoable", json!(true))]
+                let own = Some(("undoable", json!(true)));
+                [own.clone(), own.clone(), own, None]
             };
-            for (seq, (key, value)) in (2..).zip(held) {
+            for (seq, member) in (2..).zip(held) {
                 let req = next(&mut ws).await;
                 assert_eq!(req["method"], "block.close");
                 let mut expected = json!({"session_id":SESSION,"block_id":BLOCK});
-                expected[key] = value;
+                if let Some((key, value)) = member {
+                    expected[key] = value;
+                }
                 assert_eq!(req["payload"], expected, "API {revision}");
                 reply(&mut ws, &req, seq, json!({})).await;
                 let view = next(&mut ws).await;
@@ -180,6 +218,8 @@ async fn a_close_held_longer_says_so_only_on_api_33_and_later() {
             (Some(current - 1), Some(MAX_UNDO_CLOSE_SECS)),
             (Some(current), Some(MAX_UNDO_CLOSE_SECS)),
             (None, None),
+            (None, Some(300)),
+            (None, Some(0)),
         ] {
             host.commands
                 .send(HostCommand::Close {
@@ -200,7 +240,7 @@ async fn a_close_held_longer_says_so_only_on_api_33_and_later() {
 
 #[tokio::test]
 async fn undo_close_pane_tab_and_session_restore_focus_metadata_and_data() {
-    for revision in [20, 32, 33, 37] {
+    for revision in [20, 32, 33, 37, transport::API_REVISION] {
         undo_close_round_trip(revision).await;
     }
 }

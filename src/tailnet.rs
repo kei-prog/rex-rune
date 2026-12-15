@@ -101,6 +101,7 @@ struct Node {
     os: String,
     #[serde(default)]
     online: bool,
+    tags: Option<Vec<String>>,
     #[serde(default, rename = "sshHostKeys")]
     ssh_host_keys: Vec<String>,
     #[serde(default, rename = "TailscaleIPs")]
@@ -108,6 +109,13 @@ struct Node {
 }
 
 impl Node {
+    fn is_mullvad_exit_node(&self) -> bool {
+        self.tags
+            .iter()
+            .flatten()
+            .any(|tag| tag == "tag:mullvad-exit-node")
+    }
+
     fn machine(self, this_machine: bool) -> Option<Machine> {
         let dns_name = self.dns_name.trim_end_matches('.').to_owned();
         // Without MagicDNS a machine has no name on the tailnet; its IP reaches it (IPv4
@@ -157,6 +165,9 @@ pub fn parse_status(json: &str) -> Result<Vec<Machine>> {
     let mut peers: Vec<Machine> = status
         .peer
         .into_values()
+        // Mullvad's relays are dropped here, before discovery lists or probes anything. A
+        // personal exit node has no such tag and can run Rex, so it stays.
+        .filter(|node| !node.is_mullvad_exit_node())
         .filter_map(|node| node.machine(false))
         .collect();
     peers.sort_by(|a, b| {
@@ -389,6 +400,23 @@ mod tests {
         "n6": {"HostName": "ghost", "DNSName": "", "OS": "linux", "Online": true}
       }
     }"#;
+
+    #[test]
+    fn discovery_skips_mullvad_but_keeps_personal_exit_nodes() {
+        let status = r#"{
+          "Peer": {
+            "n1": {"DNSName": "relay.mullvad.ts.net.", "Online": true, "ExitNodeOption": true,
+                   "Tags": ["tag:other", "tag:mullvad-exit-node"]},
+            "n2": {"DNSName": "home.example.", "Online": true, "ExitNodeOption": true,
+                   "Tags": ["tag:home", "tag:mullvad-exit-node-2"]},
+            "n3": {"DNSName": "laptop.example.", "Tags": null},
+            "n4": {"DNSName": "mullvad-test.example."}
+          }
+        }"#;
+        let machines = parse_status(status).unwrap();
+        let names: Vec<_> = machines.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["home", "laptop", "mullvad-test"]);
+    }
 
     #[test]
     fn machines_come_from_status_this_one_first_then_by_name() {

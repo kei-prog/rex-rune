@@ -21,6 +21,7 @@ mod reconcile;
 mod rekey;
 mod row_key;
 mod sections;
+mod splice;
 mod sticky;
 mod undo;
 mod window;
@@ -33,8 +34,26 @@ pub(crate) use mounted::{OverscanFill, SelectBudget};
 use opt_extent::OptExtent;
 use places::Places;
 pub(crate) use reconcile::{ExactNeed, SyncContext};
-pub(crate) use row_key::RowKey;
+pub(crate) use row_key::{RowKey, RowKeySet};
 pub(crate) use undo::VirtualListUndo;
+
+/// How an index-built virtual list ([`El::virtual_rows`](crate::El::virtual_rows),
+/// [`El::virtual_cols`](crate::El::virtual_cols), or [`El::virtual_grid`](crate::El::virtual_grid))
+/// fills its offscreen overscan window after mounting the visible viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VirtualFill {
+    /// Mount the full target window (viewport plus overscan) in one commit with no follow-up
+    /// fill frames. Best for short or inexpensive lists that should settle in a single frame.
+    Eager,
+    /// Mount the visible viewport plus a small guard on the first frame, then progressively fill
+    /// offscreen overscan over follow-up frames until the target window is populated (default).
+    #[default]
+    Budgeted,
+    /// Mount the visible viewport plus a small guard on the first frame and stop, scheduling zero
+    /// idle fill frames. Offscreen overscan tops up within budget on subsequent scroll, input, or
+    /// animation frames and commits whenever scrolling reaches the overscan edge.
+    Lazy,
+}
 
 /// Logical offset / spacer threshold (points, `2^17`) beyond which non-nested vertical
 /// growth-row virtual lists rebase Taffy padding to window-local coordinates and cancel wide
@@ -74,7 +93,7 @@ pub(crate) struct VirtualList {
     held: bool,
     /// Rows mounted with their insertion transition and not yet drawn; the runtime lands the
     /// ones that drew nothing (`runtime/unseen_presence.rs`).
-    pub entering: HashSet<String>,
+    pub entering: RowKeySet,
     /// Chunked order-statistic B-tree storing per-row extents and exact `f64` cumulative sums.
     extents: RowExtentIndex,
     pub range: Range<usize>,
@@ -116,6 +135,8 @@ pub(crate) struct VirtualList {
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     overscan_override: Option<(f32, f32)>,
+    /// Offscreen overscan fill policy (`El::virtual_fill`); defaults to [`VirtualFill::Budgeted`].
+    fill_mode: VirtualFill,
     /// App-supplied accessibility set position callback (`El::virtual_row_set_pos`), invoked
     /// only for mounted rows during a11y passes.
     pub(crate) set_pos: Option<crate::el::virtual_rows::RowSetPos>,
@@ -127,9 +148,9 @@ pub(crate) struct VirtualList {
     pub(crate) eager_set_items: Option<crate::el::virtual_rows::EagerSetItems>,
     /// The rows the last applied commit mounted. Every measurement of a commit compares with
     /// these, not with the pass before it.
-    pub shown: HashSet<String>,
+    pub shown: HashSet<RowKey>,
     /// The rows drawn inside the viewport on the last frame (`Runtime::note_drawn_rows`).
-    pub drawn: Vec<String>,
+    pub drawn: Vec<RowKey>,
     /// The row holding the focused element, kept while that row is scrolled out.
     pub focused_row: Option<String>,
     /// Offscreen row state for text selection: the rows its anchor and focus pin, their texts
@@ -311,8 +332,8 @@ impl VirtualList {
     /// replaces leave with their exits. Rows mounting with their transition are noted in
     /// `entering`, and the runtime lands the ones that drew out of view, so only what shows fades.
     pub fn mounts_quietly(&mut self, i: usize, commit: u64) -> bool {
-        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(self.keys[i].as_str()));
-        if !quiet { self.entering.insert(self.keys[i].as_str().to_owned()); }
+        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i]));
+        if !quiet { self.entering.insert(self.keys[i].clone()); }
         quiet
     }
 
@@ -358,6 +379,18 @@ impl VirtualList {
         self.overscan_override = override_vp;
         if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
         changed
+    }
+
+    pub(crate) fn set_fill_mode(&mut self, mode: VirtualFill) -> bool {
+        let changed = self.fill_mode != mode;
+        self.fill_mode = mode;
+        if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
+        changed
+    }
+
+    #[inline]
+    pub(crate) fn fill_mode(&self) -> VirtualFill {
+        self.fill_mode
     }
 
     pub(crate) fn set_visible_inset(&mut self, inset: Option<(f32, f32)>) {

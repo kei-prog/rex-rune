@@ -367,6 +367,10 @@ pub struct Settings {
     /// Default on and omitted from `workspace.json` when true.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub sync_shared_hosts: bool,
+    /// Layer this computer's Rex config over every session, other hosts' included (#379).
+    /// Default on and omitted from `workspace.json` when true.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub local_rex_config: bool,
     /// None follows the current hostname rather than persisting a snapshot of it.
     pub client_label: Option<String>,
     pub last_host: Option<String>,
@@ -538,6 +542,7 @@ impl Default for Settings {
                 shared: None,
             }],
             sync_shared_hosts: true,
+            local_rex_config: true,
             client_label: None,
             last_host: None,
             sessions: HashMap::new(),
@@ -1031,7 +1036,9 @@ fn merge_settings(
             }
         }
     }
+    let font_before = typography::saved_font(disk).cloned();
     merge_object(disk, &base, &next);
+    typography::merge_face(disk, font_before.as_ref(), &base, &next);
     // One choice in two keys. Otherwise a window picking Sidebar from Top
     // could keep another window's By state bit (absent in both base and next).
     const TAB_POSITION: [&str; 2] = ["vertical_tabs", "tabs_by_state"];
@@ -1877,8 +1884,13 @@ mod tests {
             serde_json::from_str(r#"{"hosts":[{"label":"a","endpoint":"unix:///run/rex.sock"}]}"#)
                 .unwrap();
         assert!(old.sync_shared_hosts);
+        assert!(old.local_rex_config);
         assert_eq!(old.hosts[0].shared, None);
         let default_json = serde_json::to_value(&old).unwrap();
+        assert!(
+            default_json.get("local_rex_config").is_none(),
+            "local_rex_config is omitted when default true"
+        );
         assert!(
             default_json.get("sync_shared_hosts").is_none(),
             "sync_shared_hosts is omitted when default true"
@@ -1890,18 +1902,21 @@ mod tests {
 
         let mut modified = old;
         modified.sync_shared_hosts = false;
+        modified.local_rex_config = false;
         modified.hosts[0].shared = Some(SharedLink {
             id: "host:0199abcd-1234-7abc-8def-0123456789ab".into(),
             from: "unix:///run/user/1000/rex/server.sock".into(),
         });
         let saved = serde_json::to_value(&modified).unwrap();
         assert_eq!(saved["sync_shared_hosts"], false);
+        assert_eq!(saved["local_rex_config"], false);
         assert_eq!(
             saved["hosts"][0]["shared"]["id"],
             "host:0199abcd-1234-7abc-8def-0123456789ab"
         );
         let back: Settings = serde_json::from_value(saved).unwrap();
         assert!(!back.sync_shared_hosts);
+        assert!(!back.local_rex_config);
         assert_eq!(back.hosts[0].shared, modified.hosts[0].shared);
     }
 

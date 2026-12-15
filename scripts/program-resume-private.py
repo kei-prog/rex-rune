@@ -141,6 +141,8 @@ def metadata_only(obj):
     obj.pop("command", None)
     if "reported_command" in obj:
         obj["reported_command"] = True  # Keep only the field-presence check.
+    if "program_path" in obj:
+        obj["program_path"] = os.path.isabs(obj["program_path"])
     if "env" in obj:
         obj["env"] = obj["env"] == [f"{FIXTURE_ENV_NAME}={FIXTURE_ENV_VALUE}"]
     return obj
@@ -354,7 +356,7 @@ def worker(probe, fixture, sid, maximum):
             assert line, "worker exited without reporting its model"
             assert not any(
                 marker in line
-                for marker in ('"command"', '"reported_command"', '"env"',
+                for marker in ('"command"', '"reported_command"', '"env"', '"program_path"',
                                FIXTURE_ARG, FIXTURE_EXTRA_ARG, FIXTURE_ENV_VALUE)
             ), "unexpected launch arguments in worker output"
             return json.loads(line)
@@ -514,7 +516,7 @@ def verify_new_metadata(probe, fixture):
                 flush=True,
             )
             return
-        maximum = min(revision, 37)
+        maximum = min(revision, 41)
         if maximum >= 31:
             fixture.config.write_text(rule + f', env = {{ {FIXTURE_ENV_NAME} = "keep" }} }})\n')
             fixture.reload()
@@ -537,7 +539,7 @@ def verify_new_metadata(probe, fixture):
         fixture.start_reporter(control, sid, reported, "unlisted", FIXTURE_ARG)
         record, = control.changed(reported, "report")
         assert record.get("trusted") and "source" not in record and "reported_command" not in record
-        assert "env" not in record
+        assert "env" not in record and "program_path" not in record
         for revision in range(24, maximum + 1):
             with ExitStack() as observer:
                 wire = Control(observer, fixture.sock, revision)
@@ -546,6 +548,10 @@ def verify_new_metadata(probe, fixture):
                 assert ("source" in record) == (revision >= 27) and "env" not in record
                 record, = wire.records(sid, reported)
                 assert record.get("trusted") and ("reported_command" in record) == (revision >= 25)
+                if revision >= 38:
+                    assert record.get("program_path") is True, "missing absolute program path"
+                else:
+                    assert "program_path" not in record
                 if revision >= 31:
                     assert record.get("env") is True, "missing or incorrect Program Resume env"
                 else:

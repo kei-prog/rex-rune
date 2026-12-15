@@ -25,6 +25,8 @@ mod keymap_tests;
 mod launch_tests;
 #[path = "layout_drop_tests.rs"]
 mod layout_drop_tests;
+#[path = "merged_keymap_tests.rs"]
+mod merged_keymap_tests;
 #[path = "navigation_tests.rs"]
 mod navigation_tests;
 #[path = "perform_tests.rs"]
@@ -35,6 +37,8 @@ mod ports_tests;
 mod program_resume_tests;
 #[path = "prompt_wire_tests.rs"]
 mod prompt_wire_tests;
+#[path = "relay_tests.rs"]
+mod relay_tests;
 #[path = "server_controls_tests.rs"]
 mod server_controls_tests;
 #[path = "server_info_tests.rs"]

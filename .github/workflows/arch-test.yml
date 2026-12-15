@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Test prerequisites
-        run: sudo apt-get update && sudo apt-get install -y minisign gnupg zstd desktop-file-utils
+        run: sudo apt-get update && sudo apt-get install -y minisign gnupg zstd desktop-file-utils rpm createrepo-c
       - name: Receipt and source-install invalidation
         run: python3 scripts/test-install-receipt.py
       - name: Real makepkg, signed rebuild, pacman install/upgrade and tamper refusals

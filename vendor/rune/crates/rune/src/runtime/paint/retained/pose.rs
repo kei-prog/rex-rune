@@ -11,32 +11,6 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 
 impl RuntimeCore {
-    /// Returns the baked scroll offset at capture time for node `root_node`: if `root_node` is a
-    /// real scroll viewport, uses its live `ScrollState` offset baked into `drained`; otherwise
-    /// uses `spec.scroll.initial_offset` (or `Vec2::ZERO`).
-    #[inline]
-    pub(super) fn baked_scroll_offset_for_capture(
-        &self,
-        root_node: NodeId,
-        spec: &crate::present::RetainedLayerSpec,
-    ) -> Vec2 {
-        if let Some(st) = self.scroll.scrolls.get(&root_node) {
-            // Match the exact drawn scroll pose baked into child instances in `finish.rs:358-389`.
-            let y = match st.drawn {
-                crate::runtime::PixelHold::Unseen => st.offset as f32,
-                _ => st.drawn.y() as f32,
-            };
-            let x = if st.drawn_x != 0.0 || st.x.offset == 0.0 {
-                st.drawn_x
-            } else {
-                st.x.offset as f32
-            };
-            Vec2::new(x, y)
-        } else {
-            spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset)
-        }
-    }
-
     /// Routes a resolved wheel scroll on viewport `viewport_id` into the armed retained pose fast
     /// path strictly AFTER owner, axis, phase, modifier, cancellation, and scroll-chain resolution.
     ///
@@ -84,12 +58,16 @@ impl RuntimeCore {
                 && bridge.contents.len() == 1
                 && bridge.contents[0].root_node == viewport_id
                 && self.viewport_allows_lazy_pose_arm(viewport_id, new_offset, &bridge.contents[0]);
+            let sub = self.classify_unarmed_pose_subreason(viewport_id, can_lazy_arm);
+            if can_lazy_arm {
+                self.note_lazy_pose_arm_viewport(Some(viewport_id));
+            }
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.record_pose_wheel_frame();
                 if can_lazy_arm {
                     bridge.request_lazy_pose_arm();
                 }
-                bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
+                bridge.record_pose_no_armed_rejection(sub);
             }
             return Err(PoseRejectReason::NoArmedLayer);
         };
@@ -281,8 +259,9 @@ impl RuntimeCore {
             .get()
             .and_then(|c| c.rare.get())
             .and_then(|r| r.scroll_chrome.as_ref())
-            && (chrome.snapshot_vertical_native(self.now_clock()).is_none()
-                || self.scroll_chrome_animating(viewport_idx))
+            && chrome
+                .snapshot_vertical_native(self.now_clock())
+                .is_none_or(|snap| self.scroll_chrome_blocking_anim(viewport_idx, snap.overlay))
         {
             return false;
         }
@@ -429,11 +408,17 @@ impl RuntimeCore {
         {
             return Err(PoseRejectReason::CompositorOrEffectPass);
         }
-        let sources = self.motion.anim_sources();
-        if (sources & !self.pose_frame_allowed_anim_sources(now_clock)) != 0 {
+        if self.armed_chrome_hit_target_missing() {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if self.animating && !bridge.is_animating() && !coast_pose && !wheel_pose {
+        let chrome_fade = self.only_armed_chrome_opacity_tracks_active();
+        let allowed = self.pose_frame_allowed_anim_sources(now_clock)
+            | if chrome_fade { crate::runtime::AnimSource::TRACKS } else { 0 };
+        let sources = self.motion.anim_sources();
+        if (sources & !allowed) != 0 {
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+        }
+        if self.animating && !bridge.is_animating() && !coast_pose && !wheel_pose && !chrome_fade {
             let only_exempt_paced = sources != 0
                 && self.paced_loops_exempt_for_pose_frame(now_clock)
                 && (sources & !super::wheel_pose::PACED_LOOP_ANIM_SOURCES) == 0;
@@ -477,6 +462,7 @@ impl RuntimeCore {
             .as_deref()
             .is_some_and(|b| !b.has_pending_pose_wheel())
             && self.any_wheel_ease_active();
+        let prev_clock = self.clock;
         let wheel_step = if step_wheel {
             self.advance_wheel_ease_for_pose(explicit_dt_s)?
         } else {
@@ -526,6 +512,11 @@ impl RuntimeCore {
             ),
             Err(_) => (None, None),
         };
+        let res = res.map(|mut plan| {
+            let ev = applied_chrome.as_ref().map(|(_, _, e, _)| e);
+            self.step_pose_chrome_opacity(prev_clock, wheel_step.is_some(), explicit_dt_s, ev, &mut plan, &mut bridge);
+            plan
+        });
         self.paint.present = Some(bridge);
         match res {
             Ok(plan) => {
@@ -707,6 +698,7 @@ impl RuntimeCore {
                 && self.tree.built
                 && self.tree.built_matches()
             {
+                self.paint.keep.retained.preserve_scroll_on_next_commit = true;
                 self.paint.present = Some(bridge);
                 self.build();
                 return true;
@@ -717,6 +709,7 @@ impl RuntimeCore {
                 return true;
             }
             if self.tree.built && self.tree.built_matches() {
+                self.paint.keep.retained.preserve_scroll_on_next_commit = true;
                 self.paint.present = Some(bridge);
                 self.paint.keep.off_once = true;
                 self.build();

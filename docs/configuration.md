@@ -84,6 +84,9 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   when on). Set it to `false` or turn off **Prompt cool-down** in Settings →
   Interface → Prompts to skip the 10-second per-host wait after cancelling a
   script prompt;
+- whether this computer's Rex config also applies to sessions on other hosts
+  (`local_rex_config`, on by default and omitted when on; see
+  [Shortcuts](shortcuts.md#this-computers-rex-config-in-every-session));
 - the activity and notification choices (`notifications`), the Activity popup's
   last view (`activity_view`: `"session"` or `"priority"`, the default, omitted
   when saved), the tabs muted on this client (`muted_tabs`), automatic update
@@ -211,6 +214,19 @@ close actions returned by a server still require confirmation when offered. Clos
 permanent. Closing the app leaves server programs running. The default is
 omitted from the settings file, and unknown values fall back to **Always**.
 
+**Undo Close time limit**, in the same card (`interface.undo_close`), says how
+long Rex keeps a closed pane, tab or session, with its programs still running,
+for **Undo close** in Commands: **Off** (`"off"`), **30 seconds** (`"30s"`),
+**1 minute** (the default, left out of the settings file), **2 minutes** (`"2m"`)
+or **5 minutes** (`"5m"`). An unknown value reads as 1 minute. With **Off**,
+closed programs end right away and Undo close is unavailable unless Rex may
+still hold an earlier close. Choosing the time needs Rex Server API 33 or later
+(Rex 1.0.2-preview.1 or newer), which is sent `undoable_for_secs`; an API 20 to
+32 server holds a close for its own minute unless the limit is **Off**, when
+nothing asks it to hold the close. A close that skipped its question under **If
+a program is running** is held for 10 minutes whatever this limit, because Undo
+close is what makes skipping the question safe.
+
 **Toolbar visibility** in Interface settings (`interface.toolbar`) offers **Always
 show** (`"always"`, the default and fallback for unknown values), **Show on
 hover** (`"on_hover"`) and **Hidden** (`"hidden"`). The latter two give the
@@ -234,6 +250,20 @@ Commands or your shortcuts to run the same actions. This applies whenever the
 toolbar is visible, including on hover and in the macOS title row. The switch
 is off by default and is saved locally as `interface.hide_toolbar_buttons: true`
 only when on.
+
+On Linux, **Settings → Interface → Appearance → Rounded window corners**
+uses a continuous 12 pt curve on all four corners of a floating window, so
+the window agrees with the rounded panes inside it. The corners stay square
+when the window is maximized, full screen or reported as tiled by the window
+manager, as sway reports its tiles. A tiling compositor that does not report
+tiling gets rounded tiles. The desktop has to show what is
+behind the corners: every Wayland compositor does. On X11 the corners are
+rounded only while a compositing manager runs (Rex asks again each time the
+window comes forward) and only with a graphics driver that offers a
+transparent X11 surface; otherwise the window stays square in its own colour.
+The switch is off by default and is not offered on macOS or Windows, which
+shape their own windows. Rex saves `interface.rounded_window_corners: true`
+locally only when you turn it on.
 
 **Window buttons** on Linux follow the desktop's button layout; there is no setting
 in Rex. The toolbar ends in Close alone by default. Where the desktop's Settings
@@ -401,7 +431,7 @@ absent and unknown values; other stored values are `"always"`, `"active_pane"` a
 `"active_tab"`. Only existing glyphs are tinted; labels, status and terminal
 output stay unchanged. Always tints every header's glyph; Active pane and Active
 tab tint it only while its pane has the keyboard. The inert active/inactive
-preview uses the same renderer. Shell-theme styling remains deferred. See [count
+preview uses the same renderer. Shell-theme styling is not built yet. See [count
 checks](parity-2026-11/M2.8-tab-icons.md) and [colour checks and
 limits](parity-2026-11/M2.8-tab-icon-colours.md).
 
@@ -516,7 +546,16 @@ declared theme's background.
 
 Headed cards include steady typography, cursor and selection previews. Cursor
 style chooses Block, Bar or Underline as the local default; explicit program
-requests win unless **Force style** is on. **Copy on selection** and **Primary
+requests win unless **Force style** is on. **Blink speed** is Off by default;
+Slow, Normal and Fast blink the cursor of the pane with the keyboard once every
+1.6, 1.2 or 0.8 seconds (half on, half off), and Custom adds a **Blink cycle**
+field of 400 to 10,000 ms. The cursor is drawn at once when you type, when it
+moves and when its row changes. A program that asks for a steady cursor
+(DECSCUSR 2, 4 or 6) keeps it unless **Force style** is on. Hollow cursors, copy
+mode's cursor and hidden cursors never blink, and nothing blinks in an unfocused
+or covered window or while the system asks for reduced motion. Rex saves `terminal.cursor_blink`
+(`slow`, `normal`, `fast` or `custom`) only when it is not Off, and
+`terminal.cursor_blink_ms` only when it is not 1200. **Copy on selection** and **Primary
 selection** work as described in [Terminal, search, selection and
 clipboard](terminal.md#selection-and-local-history); both default off. Selection
 foreground/background each offer Theme, Cell foreground and Cell background; equal
@@ -540,14 +579,21 @@ picker does not load every installed font. The catalog of installed families
 (fontconfig's on Linux, Core Text's on macOS) is read once per launch, on a thread
 of its own; without fontconfig on Linux the bundled families remain available.
 Monospaced excludes proportional and mixed-spacing families; installed dual-width
-CJK families count as fixed-pitch. **Font style** chooses the face of ordinary
-text. **Advanced font settings** has line height (−20% to +100%), character
-spacing (−3 to +12 points, or −30% to +100%), program bold/italic rendering, and an
-ordered fallback list with Add, Move up/down and Remove. Switch between **pt**
+CJK families count as fixed-pitch. **Font weight** lists the weights the family
+terminals are drawn in has (every hundred where the platform does not list
+them). **Advanced font settings** has line height (−20% to +100%), character
+spacing (−3 to +12 points, or −30% to +100%), **Italic** for ordinary text,
+**Bold weight**, program bold/italic rendering, and an ordered fallback list with
+Add, Move up/down and Remove. Bold weight is Automatic or one of the family's
+weights: Automatic draws text a program marks bold 300 heavier than ordinary
+text, at the family's nearest heavier weight (the heavier of two equally near),
+and asks for the 300 more itself where the family has nothing heavier. Fallback
+fonts use the same weights where they have them. Switch between **pt**
 and **%** beside the spacing value. Tab switches between monospaced and all
 families while the picker is open. The subpage participates in Settings search
-and Back/Forward history. Family changes take effect when you reopen the
-client. The server and its sessions keep running.
+and Back/Forward history. A family, fallback, size, weight, line height or
+spacing change is drawn at once in every terminal of the window, without
+reopening the client; another open window keeps its fonts until it is reopened.
 The initial family is `JetBrainsMono Nerd Font`. An unavailable family uses SF
 Mono, else Menlo, on macOS; Cascadia Mono, else Consolas, on Windows; and bundled
 IBM Plex Mono on Linux, keeping the saved choice for when it is installed. Missing glyphs come from the named fallbacks in order,
@@ -562,15 +608,22 @@ copied. Linux discovery of the automatic fallbacks includes fontconfig's fonts,
 including fonts installed through Nix. Fallback faces supply missing glyphs
 without changing the primary font's grid metrics; install a suitable CJK font,
 such as Noto Sans CJK, for Chinese, Japanese and Korean. `--font` and
-`--font-fallback` take precedence over saved family choices without replacing
-them, so remove those flags from launchers when you want Settings to control the
-family. Saved-versus-active help explains pending changes and launch overrides.
-Style and metric preferences apply live to the grid, previews, sprites, cursor,
-selection, find and mouse coordinates; only owned panes send new sizes, with no
-ownership claim or split-layout change. Defaults preserve the existing metrics and
-output. New values live under `terminal.font`; `font_family`, `font_size` and
-`font_fallbacks` stay top-level. See [M2.6 checks and
-limits](parity-2026-11/M2.6.md).
+`--font-fallback` take precedence over saved family choices at launch without
+replacing them, until a family is chosen or the fallback list is changed in
+Settings, which is then what the window draws; remove those flags from launchers
+when you want Settings to control the family from the start. Help under the card
+names a launch override and the stand-in for a family that isn't installed.
+Family, style and metric preferences apply live to the grid, previews, sprites,
+cursor, selection, find and mouse coordinates; only owned panes send new sizes,
+with no ownership claim or split-layout change. Defaults preserve the existing
+metrics and output. New values live under `terminal.font`; `font_family`,
+`font_size` and `font_fallbacks` stay top-level. `terminal.font.style` still holds
+`regular`, `italic`, `bold` or `bold_italic` and means what it did; a weight other
+than Regular (400) or Bold (700) is saved beside it as `terminal.font.weight`, and
+a chosen bold weight as `terminal.font.bold_weight`. Both keys are written only
+when set, and an older client reading the file keeps the style. See [M2.6 checks and
+limits](parity-2026-11/M2.6.md) and [font weights and live font
+changes](parity-2026-11/font-weights.md).
 
 A host's default shell (empty means the server user's login shell) is used for
 every new session, tab and split this client creates on that host. New tabs and

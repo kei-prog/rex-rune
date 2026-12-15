@@ -296,6 +296,168 @@ pub struct Listener {
     pub primary: Option<bool>,
 }
 
+/// Whether the policy allows remote access at all. When it doesn't, tailscale, anonymous, and
+/// pairing are off too.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct RemoteAccess {
+    /// True if the user may turn the feature on.
+    pub allowed: bool,
+    /// Why the feature is off: 'key' (a policy key turns it off), 'untrusted' (a policy can't be
+    /// trusted), or 'minimum_version' (this Rex is older than the policy allows). Left out when
+    /// allowed. Show a value you don't know as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// The policy key that turned the feature off, such as allow_pairing or allow_remote_access.
+    /// Present when cause is 'key'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Where the policy that turned the feature off is stored, such as a file path. Sent only to
+    /// callers on the server's Unix socket or named pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// A sentence that says why the feature is off, to show to a person. Left out when allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Which browser origin patterns the server may allow.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct WebsocketOrigin {
+    /// True if the policy allows every browser origin pattern.
+    pub any: bool,
+    /// The only origin patterns the server may allow. Present, possibly empty, when any is false.
+    /// An empty list allows none.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub patterns: Vec<String>,
+    /// Why origins are limited, as in a rule. Left out when any is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// Where the policy that limits origins is stored. Sent only to callers on the server's Unix
+    /// socket or named pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// A sentence that says why origins are limited. Left out when any is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Store {
+    /// The kind of store: 'file', 'profile' (a macOS configuration profile), or 'registry' (the
+    /// Windows registry). Show a value you don't know as it is.
+    pub kind: String,
+    /// Where the store is, such as a file path. Sent only to callers on the server's Unix socket or
+    /// named pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// What the store holds: 'absent' (no policy), 'valid', or 'untrusted'. Treat a value you don't
+    /// know as 'untrusted'.
+    pub state: String,
+    /// Whom a configuration profile applies to: 'system' (the whole Mac) or 'user' (the account the
+    /// server runs as). Left out when the store has no scope or the server can't tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// What is wrong with an untrusted store and how to fix it. Sent only to callers on the
+    /// server's Unix socket or named pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Disabled {
+    /// The policy key that governs the item, such as allow_anonymous or websocket_origins.
+    pub setting: String,
+    /// What the item is, such as an endpoint, a flag like --tailscale, or an origin pattern.
+    pub name: String,
+    /// Where the request for the item came from, such as --extra-listen or
+    /// --websocket-origin-pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Why the item is off, as in a rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// The policy key that turned the item off. Present when cause is 'key'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Where the policy that turned the item off is stored. Sent only to callers on the server's
+    /// Unix socket or named pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// A sentence that says why the item is off, to show to a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The device policy of the server's machine: who manages it, which remote features it turns off
+/// and why, and whether the server must restart to apply it. Left out when there is no policy. A
+/// server that leaves it out for that reason lists the device_policy feature in its welcome.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct DevicePolicy {
+    /// True if the machine has a device policy. False only when the policy was removed after the
+    /// server started and disabled still lists what it turned off then.
+    pub managed: bool,
+    /// The organization that manages the machine, such as Example Corp. For display only. Left out
+    /// when the policy doesn't name one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
+    /// The oldest Rex version that may use remote features. An older Rex has all of them turned
+    /// off. Left out when the policy sets none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_version: Option<String>,
+    /// True if a policy exists that the server can't trust, such as one that other users can write
+    /// or that isn't valid. Every remote feature is then off. Left out when false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted: Option<bool>,
+    /// Whether the policy allows remote access at all. When it doesn't, tailscale, anonymous, and
+    /// pairing are off too.
+    pub remote_access: RemoteAccess,
+    /// Whether the policy allows built-in Tailscale and tailnet listeners.
+    pub tailscale: RemoteAccess,
+    /// Whether the policy allows listeners that let in anyone who can connect, such as TCP
+    /// listeners started with --allow-anonymous.
+    pub anonymous: RemoteAccess,
+    /// Whether the policy allows pairing devices with the server.
+    pub pairing: RemoteAccess,
+    /// Which browser origin patterns the server may allow.
+    pub websocket_origins: WebsocketOrigin,
+    /// Each place the server looked for a policy, in the order it read them.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub stores: Vec<Store>,
+    /// Problems that don't change what the policy allows, such as a key this version of Rex doesn't
+    /// know. Show them as they are. Left out when there are none.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub warnings: Vec<String>,
+    /// What the server was asked to serve when it started but didn't, because of the policy, such
+    /// as a listener or an origin pattern. It doesn't change while the server runs. Left out when
+    /// there is nothing.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub disabled: Vec<Disabled>,
+    /// What the server still serves that the policy now turns off. The server turns these off only
+    /// when it restarts. Left out when no restart is needed.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub restart_required: Vec<Disabled>,
+}
+
 /// The server's status, as server.status returns it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct ServerStatus {
@@ -340,6 +502,12 @@ pub struct ServerStatus {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub listeners: Vec<Listener>,
+    /// The device policy of the server's machine: who manages it, which remote features it turns
+    /// off and why, and whether the server must restart to apply it. Left out when there is no
+    /// policy. A server that leaves it out for that reason lists the device_policy feature in its
+    /// welcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_policy: Option<DevicePolicy>,
 }
 
 /// The session the server chose and attached. Null if you sent attach_session_ids, or if no session

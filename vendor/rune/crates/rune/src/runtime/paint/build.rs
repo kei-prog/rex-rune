@@ -499,9 +499,9 @@ impl RuntimeCore {
             } else {
                 let growth_row = row_h >= 0.0;
                 let mut frac_applied = false;
-                let motion = if exact_snap
-                    && unscaled
-                    && !is_flight
+                // Launches use their children's scroll grid; rounding twice can flip a baseline by a pixel.
+                let motion = if exact_snap && unscaled
+                    && (!is_flight || (flight_dest.is_none() && has_children && pixel_snap::frames(&n.vis)))
                     && n.above.is_none()
                     && let (Some(rest_key), Some((exact_rest, rest_y64))) = (rest, self.scene.exact_rest_with_y_f64(n.id))
                 {
@@ -556,6 +556,7 @@ impl RuntimeCore {
             };
             let mut growth_card_clamped = false;
             if let Some([inset_b, min_h]) = n.vis.cold.get().and_then(|c| c.growth_card)
+                && !n.instant_changes()
                 && let Some(gb) = pcold.growth_bottom
             {
                 let target_b = (gb - inset_b * sc * s).max(r[1] + min_h * sc * s);
@@ -715,7 +716,7 @@ impl RuntimeCore {
             debug_assert!(!pinh.anchor_hidden(), "anchored overlay {:?} reached paint without a resolved anchor", n.path);
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.
             #[cfg(feature = "media")]
-            if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::video::fold_unpulled(video_signature, surface); }
+            if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::runtime::hooks::fold_unpulled_video(video_signature, surface); }
             self.paint.node_animated_icon = false;
             self.paint.node_image = paint_keep::NodeImage::None;
             let un_snapped_offset = n.vis.offset != [0.0; 2] && !own_offset_snapped && !no_off_snap;

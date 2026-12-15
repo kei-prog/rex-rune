@@ -1,8 +1,11 @@
-//! Two production host workers on one session of the disposable server that
-//! independent-tabs-private.py starts (#237): each keeps its own active tab.
+//! Two production host workers on the disposable server independent-tabs-private.py
+//! starts: independent choices in one session (#237) or transfers between two.
 use anyhow::{Context, Result, ensure};
 use rex_rune::{
-    connection::{HostCommand, HostConnection, HostModel, HumanClose},
+    connection::{
+        Command, Connection, HostCommand, HostConnection, HostModel, HumanClose, LayoutDrop,
+        NewSession,
+    },
     layout::shell_layout,
 };
 use serde_json::json;
@@ -119,9 +122,184 @@ fn close_tab(host: &HostConnection, session: &str, window: &str) -> Result<()> {
     Ok(())
 }
 
+fn start_session(
+    endpoint: &str,
+    revision: u32,
+    label: &str,
+) -> Result<(HostConnection, String, String)> {
+    let host = HostConnection::spawn_with_max_revision(
+        endpoint.into(),
+        None,
+        Some(NewSession {
+            label: Some(label.into()),
+            shell: Some("/bin/sh".into()),
+            ..Default::default()
+        }),
+        None,
+        true,
+        None,
+        revision,
+    );
+    let (sid, window) = wait(&host, "new session", |m| {
+        let sid = m.selected.as_ref()?;
+        let window = tab(m, sid)?;
+        streams(m, sid, &window).then(|| (sid.clone(), window))
+    })?;
+    ensure!(host.model.lock().unwrap().protocol.api_revision == Some(revision));
+    Ok((host, sid, window))
+}
+
+fn transfer(host: &HostConnection, from: &str, window: &str, to: &str) -> Result<()> {
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    host.commands.send(HostCommand::LayoutDrop {
+        epoch,
+        operation: LayoutDrop::TransferWindow(rexrs::api::session::TransferWindow::new(
+            from, window, to,
+        )),
+    })?;
+    Ok(())
+}
+
+/// Keep the PID in the shell. Only a match can print the marker, even if input echoes.
+fn check_shell(
+    host: &HostConnection,
+    term: &Connection,
+    command: &str,
+    marker: &str,
+) -> Result<()> {
+    term.commands.try_send(Command::Paste(command.into()))?;
+    term.commands.try_send(Command::Key(json!({
+        "key":"enter","mods":"","text":"","action":"press","composing":false
+    })))?;
+    wait(host, marker, |_| {
+        let model = term.model.lock().unwrap();
+        let frame = model.frame.as_ref()?;
+        frame
+            .cells
+            .iter()
+            .any(|row| {
+                row.iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<String>()
+                    .contains(marker)
+            })
+            .then_some(())
+    })
+}
+
+fn transfers(endpoint: &str, revision: u32) -> Result<()> {
+    let (a, source, moving) = start_session(endpoint, revision, "source")?;
+    let (b, destination, original) = start_session(endpoint, revision, "destination")?;
+    wait(&a, "both sessions listed", |m| {
+        (m.sessions.len() == 2).then_some(())
+    })?;
+    if revision == 21 {
+        transfer(&a, &source, &moving, &destination)?;
+        // The following request fences the worker's refusal. The wire test
+        // separately checks there was no session.transfer_window request.
+        new_tab(&a, &source, false)?;
+        wait(&a, "older source still has original tab and new tab", |m| {
+            (tabs(m, &source).len() == 2 && streams(m, &source, &moving)).then_some(())
+        })?;
+        ensure!(tabs(&b.model.lock().unwrap(), &destination) == [original]);
+        pass("API 21: transfer did not move the tab; source still accepts requests");
+        return Ok(());
+    }
+
+    let anchor = blocks_of(&a.model.lock().unwrap(), &source, &moving)[0].clone();
+    a.commands.send(HostCommand::Request {
+        method: "session.new_split".into(),
+        payload: json!({"session_id":source,"anchor_id":anchor,"direction":"horizontal",
+            "side":"after","layout":shell_layout(Some("/bin/sh"), None),"focus":true}),
+    })?;
+    let (blocks, focused, before) = wait(&a, "both panes streaming", |m| {
+        let blocks = blocks_of(m, &source, &moving);
+        let focused = m.focused()?;
+        (blocks.len() == 2 && focused != anchor && streams(m, &source, &moving))
+            .then(|| (blocks, focused.to_owned(), m.terminals[focused].clone()))
+    })?;
+    check_shell(&a, &before, "saved=$$; echo ready-''here", "ready-here")?;
+
+    // The move must not replace this close in A's undo history.
+    new_tab(&a, &source, false)?;
+    let held = wait(&a, "tab to close", |m| {
+        tabs(m, &source).into_iter().find(|t| t != &moving)
+    })?;
+    close_tab(&a, &source, &held)?;
+    wait(&a, "one source tab", |m| {
+        (tabs(m, &source) == [moving.as_str()]).then_some(())
+    })?;
+    transfer(&a, &source, &moving, &destination)?;
+    wait(&a, "empty source", |m| {
+        (m.selected.as_ref() == Some(&source)
+            && m.view()?.windows.is_empty()
+            && m.window().is_none()
+            && !m.terminals.contains_key(&focused))
+        .then_some(())
+    })?;
+    wait(&b, "appended at destination", |m| {
+        (tabs(m, &destination) == [original.as_str(), moving.as_str()]
+            && m.is_active_window(&destination, &original)
+            && server_tab(m, &destination).as_ref() == Some(&original)
+            && blocks_of(m, &destination, &moving) == blocks)
+            .then_some(())
+    })?;
+    pass("empty source stayed selected; observer saw the same split appended without focus");
+    let epoch = a.model.lock().unwrap().connection_epoch;
+    a.commands.send(HostCommand::UndoClose { epoch })?;
+    wait(&a, "previously closed tab restored", |m| {
+        streams(m, &source, &held).then_some(())
+    })?;
+    pass("Undo close still restored the tab closed before the transfer");
+
+    navigate(&b, 1, &destination, &moving)?;
+    let there = wait(&b, "destination streams both panes", |m| {
+        (m.focused() == Some(&focused) && streams(m, &destination, &moving))
+            .then(|| m.terminals[&focused].clone())
+    })?;
+    check_shell(
+        &b,
+        &there,
+        "test \"$saved\" = $$ && echo same-''there",
+        "same-there",
+    )?;
+    transfer(&b, &destination, &moving, &source)?;
+    wait(&b, "source falls back to original tab", |m| {
+        (m.selected.as_ref() == Some(&destination)
+            && tabs(m, &destination) == [original.as_str()]
+            && streams(m, &destination, &original))
+        .then_some(())
+    })?;
+    wait(&a, "observer sees both panes return", |m| {
+        (tabs(m, &source) == [held.as_str(), moving.as_str()]
+            && m.is_active_window(&source, &held)
+            && blocks_of(m, &source, &moving) == blocks)
+            .then_some(())
+    })?;
+    navigate(&a, 1, &source, &moving)?;
+    let back = wait(&a, "new stream to original shell", |m| {
+        (m.focused() == Some(&focused) && streams(m, &source, &moving))
+            .then(|| m.terminals[&focused].clone())
+    })?;
+    ensure!(!std::sync::Arc::ptr_eq(&before.model, &back.model));
+    check_shell(
+        &a,
+        &back,
+        "test \"$saved\" = $$ && echo same-''back",
+        "same-back",
+    )?;
+    pass(
+        "reverse move fell back to the remaining tab; fresh stream, same focused shell PID both ways",
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    ensure!(args.len() == 2, "private Unix endpoint required");
+    ensure!(
+        args.len() == 2 || (args.len() == 4 && args[2] == "--transfer"),
+        "private Unix endpoint required"
+    );
     let path = Path::new(
         args[1]
             .strip_prefix("unix://")
@@ -138,6 +316,15 @@ fn main() -> Result<()> {
         "only the fixture's private socket is accepted"
     );
     let endpoint = args[1].clone();
+    if let Some(revision) = args.get(3) {
+        transfers(&endpoint, revision.parse()?)?;
+        ensure!(
+            rex_rune::connection::wait_for_hosts(Duration::from_secs(3)),
+            "workers did not stop"
+        );
+        println!("API {revision}: transfer checks passed");
+        return Ok(());
+    }
 
     let a = HostConnection::spawn(
         endpoint.clone(),

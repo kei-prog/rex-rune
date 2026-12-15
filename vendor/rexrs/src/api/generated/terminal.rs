@@ -1089,11 +1089,16 @@ pub struct Record {
     pub rule: Option<String>,
     /// Why Rex doesn't trust the record. 'wrapped': its process runs under a program, such as
     /// bwrap, that running the command alone would leave out. 'no_rule': no trust rule names the
-    /// command. 'program_differs': its process isn't the program the command starts.
-    /// 'flag_not_listed': its process was started with a flag the rule doesn't list. 'flag_value':
-    /// a flag's values don't fit the rule. 'word_excepted': its process was started with a
-    /// subcommand, such as run in crush run, that the rule lists in except because it means there
-    /// is no interactive session. 'flags_differ': the command goes on after the part the rule
+    /// command. 'program_differs': its process isn't the program the command starts, or the command
+    /// starts with a path that ends in the program's name but leads to a file other than the one
+    /// its process runs. 'program_not_found': no absolute entry of the PATH its process was started
+    /// with holds the command's program, or that PATH couldn't be read and the process the shell
+    /// started isn't named after the program. 'program_in_dir': every file that PATH finds for the
+    /// program lies inside the directory the command starts in, and none of them is the running
+    /// program. 'flag_not_listed': its process was started with a flag the rule doesn't list.
+    /// 'flag_value': a flag's values don't fit the rule. 'word_excepted': its process was started
+    /// with a subcommand, such as run in crush run, that the rule lists in except because it means
+    /// there is no interactive session. 'flags_differ': the command goes on after the part the rule
     /// names, and the rule allows nothing there. 'extra_argument': a detected program's command
     /// line has an argument that the rule doesn't name. 'dir_not_allowed': the command would start
     /// outside the directories the rule allows. 'launch_unreadable': the server couldn't read its
@@ -1127,6 +1132,13 @@ pub struct Record {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub env: Vec<String>,
+    /// The absolute path of the file a restart runs for the first element of command, such as
+    /// /opt/homebrew/bin/codex. Rex either found it in the PATH the process was started with, or
+    /// took it from the start of the reported command after checking that it leads to the running
+    /// program. Set only for a trusted record whose command starts with a bare name, and left out
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_path: Option<String>,
 }
 
 /// The result of [`ProgramResumeRecords`].
