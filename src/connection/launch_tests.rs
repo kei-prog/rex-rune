@@ -359,3 +359,83 @@ async fn a_launch_creates_its_session_once_and_selects_it() {
     );
     drop(host);
 }
+
+#[test]
+fn a_session_link_is_read_on_the_command_line() {
+    use crate::session_link::{LinkHost, SessionLink};
+    let link = "rex://session?host=ssh://box&session=s&tab=w";
+    for args in [
+        &["rex-rune", link][..],
+        &["rex-rune", "--config", "/private/workspace.json", link],
+        &[
+            "rex-rune",
+            link,
+            "--font-size=18",
+            "--",
+            "--snap",
+            "out.png",
+        ],
+    ] {
+        let options = parse(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        assert_eq!(
+            options.session_link,
+            Some(SessionLink {
+                host: LinkHost::Endpoint("ssh://box".into()),
+                session: "s".into(),
+                window: Some("w".into()),
+            }),
+            "{args:?}"
+        );
+        assert!(!options.creates_session());
+    }
+    assert_eq!(parse(&["rex-rune"]).unwrap().session_link, None);
+    let snapped = parse(&["rex-rune", "--", "rex://session?host=local&session=s"]).unwrap();
+    assert_eq!(snapped.session_link, None, "after `--` it is Rune's");
+}
+
+#[test]
+fn a_link_does_not_mix_with_flags_that_choose_or_create_a_session() {
+    use clap::error::ErrorKind;
+    let link = "rex://session?host=local&session=s";
+    for flag in [
+        &["--endpoint", "ssh://box"][..],
+        &["--session", "s"],
+        &["--block", "b"],
+        &["--new", "n"],
+        &["--dir", "/d"],
+        &["--title", "T"],
+        &["--hold"],
+        &["--check-update"],
+        &["-e", "htop"],
+    ] {
+        let mut args = vec!["rex-rune", link];
+        args.extend(flag);
+        let error = parse(&args)
+            .err()
+            .unwrap_or_else(|| panic!("{args:?} parsed"));
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        assert_eq!(error.exit_code(), 2);
+    }
+}
+
+#[test]
+fn a_refused_link_is_a_usage_error_that_never_repeats_it() {
+    for (link, words) in [
+        (
+            "rex://pair?code=123456&token=s3cr3t",
+            "does not support pairing links",
+        ),
+        (
+            "rex://session?host=local&session=s&token=s3cr3t",
+            "does not know",
+        ),
+        ("https://s3cr3t.example", "not a Rex link"),
+    ] {
+        let error = parse(&["rex-rune", link]).err().unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(error.exit_code(), 2);
+        let said = error.to_string();
+        assert!(said.contains(words), "{said}");
+        assert!(!said.contains("s3cr3t"), "{said}");
+    }
+}

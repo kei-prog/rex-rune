@@ -13,7 +13,7 @@
 use crate::transport::Client;
 use rexrs::api::{
     Method,
-    server::{Listener, Status, Tailscale, Version},
+    server::{Listener, Pairing, Status, Tailscale, Version},
 };
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -75,6 +75,8 @@ pub struct Process {
     pub listeners: Vec<Listener>,
     /// Present only when the server can run built-in Tailscale.
     pub tailscale: Option<Tailscale>,
+    /// Present only on an owner-local connection to a pairing-capable server.
+    pub pairing: Option<Pairing>,
 }
 
 /// A host's server identity on its current control connection; kept, as last read, while the
@@ -132,6 +134,13 @@ impl ServerInfo {
     pub(super) fn tailscale_changed(&mut self, tailscale: Tailscale) {
         if let Answer::Reported(process) = &mut self.process {
             process.tailscale = Some(tailscale);
+        }
+    }
+
+    /// Apply an immediate pairing write reply without changing unrelated process facts.
+    pub(super) fn pairing_changed(&mut self, pairing: Pairing) {
+        if let Answer::Reported(process) = &mut self.process {
+            process.pairing = Some(pairing);
         }
     }
 
@@ -208,6 +217,7 @@ fn process(payload: &Value) -> Process {
             .filter_map(|l| serde_json::from_value(l.clone()).ok())
             .collect(),
         tailscale: serde_json::from_value(payload["tailscale"].clone()).ok(),
+        pairing: serde_json::from_value(payload["pairing"].clone()).ok(),
     }
 }
 
@@ -280,6 +290,11 @@ impl Reader {
         if !self.asked {
             return Ok(());
         }
+        self.pairing_status(control).await
+    }
+
+    /// Pairing has its own on-demand status watch, even without an identity consumer.
+    pub async fn pairing_status(&mut self, control: &mut Client) -> rexrs::Result<()> {
         let reply = control
             .transport()
             .detach(Status::NAME, Status::new())
@@ -290,6 +305,15 @@ impl Reader {
 
     pub fn in_flight(&self) -> bool {
         self.version.is_some() || self.status.is_some()
+    }
+
+    pub fn status_in_flight(&self) -> bool {
+        self.status.is_some()
+    }
+
+    /// A pairing write supersedes a status read that began before it.
+    pub fn cancel_status(&mut self) {
+        self.status = None;
     }
 
     /// Wait for a read in flight to answer or time out. Cancel-safe: dropping this leaves
@@ -369,6 +393,43 @@ mod tests {
             "an unreadable listener is skipped, not the list"
         );
         assert_eq!(process.tailscale.as_ref().unwrap().state, "running");
+    }
+
+    #[test]
+    fn pairing_from_bootstrap_and_status_and_write_preserves_other_facts() {
+        let pairing = json!({"state":"on","open_until":"2026-12-15T12:00:00Z",
+            "request":{"device_id":format!("nodekey:{}", "a".repeat(64)),"name":"Phone","code":"123456","requested_at":"2026-12-15T11:00:00Z"},
+            "devices":[]});
+        let status = json!({"pid":42,"instance_id":"instance:pair","pairing":pairing,
+            "started_at":"2026-12-15T00:00:00Z","exit_empty":false,"session_count":0,
+            "config":{"generation":1,"hash":""}});
+        let mut info = ServerInfo::default();
+        let boot: rexrs::api::session::ServerStatus =
+            serde_json::from_value(status.clone()).unwrap();
+        info.bootstrapped(&boot);
+        assert_eq!(
+            info.process
+                .reported()
+                .unwrap()
+                .pairing
+                .as_ref()
+                .unwrap()
+                .request
+                .as_ref()
+                .unwrap()
+                .code,
+            "123456"
+        );
+        info.apply(Reply::Status(response(status)));
+        let changed = Pairing {
+            state: "off".into(),
+            ..Default::default()
+        };
+        info.pairing_changed(changed);
+        let process = info.process.reported().unwrap();
+        assert_eq!(process.pid, Some(42));
+        assert_eq!(process.instance_id.as_deref(), Some("instance:pair"));
+        assert_eq!(process.pairing.as_ref().unwrap().state, "off");
     }
 
     #[test]

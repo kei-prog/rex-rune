@@ -44,8 +44,9 @@ client, launcher and icons, never the `rex` server.
   transport and admission rules.
 - **Sessions and tabs.** A host contains sessions; each session's Rex windows
   become tabs. Searchable switcher (`Ctrl K`), optional sidebar, Back/Forward
-  history, server-side focus history (API 19+, across panes, tabs and sessions)
-  and a `<tab> - <session> · <host>` window title.
+  history, server-side focus history (API 19+, across panes, tabs and sessions),
+  `rex://session` links to a session or tab, and a `<tab> - <session> · <host>`
+  window title.
 - **Tab management.** Close, rename, mute, reorder in server order, close other
   tabs or fill the toolbar; optional generated program and directory titles, and
   optional tab numbers (each tab's position, the index **Go to tab** takes).
@@ -85,7 +86,11 @@ client, launcher and icons, never the `rex` server.
 - **Listening ports.** **Show listening ports…** in Commands lists TCP listeners
   in this session (API 15+); the pane menu puts that pane first. Enter copies the
   bind address. Ctrl+Enter (Cmd+Enter on macOS) opens supported ports on Unix-socket
-  hosts or copies an `ssh -L` command for SSH hosts.
+  hosts or copies an `ssh -L` command for SSH hosts. On SSH hosts, choose
+  **Forward** or press Ctrl+Shift+Enter (Cmd+Shift+Enter on macOS) for a
+  `127.0.0.1` or `0.0.0.0` listener. Once the local address appears, Ctrl+Enter
+  opens it in your browser. **Stop** ends the forward. If the listener disappears
+  or Rex disconnects, look under **Managed forwards** on that host.
   [Scope and limits](docs/parity-2026-11/listening-ports.md#slice-2-ui).
 - **Program resume.** **Show program resume…** in Commands lists resume
   records by pane (API 24+), including the detected source on API 27;
@@ -190,6 +195,9 @@ rex-rune --endpoint ssh://me@my-host.example.ts.net --session work
 
 # Run a command in a new session, starting in a folder; keep it open after it exits.
 rex-rune --title Logs --dir ~/app --hold -e tail -f log/dev.log
+
+# Open a session, or one of its tabs, from a link copied in Rex Rune.
+rex-rune 'rex://session?host=ssh://me%40my-host.example.ts.net&session=session:01234567-89ab-cdef-0123-456789abcde1'
 ```
 
 `--endpoint` overrides a nonblank `REX_SERVER`, which overrides the last active
@@ -225,6 +233,17 @@ exits, its terminal closes (or stays, with `--hold`, or after a quick failure),
 and the empty session and the window stay until you close them. Opening the
 terminal with no program runs plain `rex-rune`, which opens the saved workspace
 as usual.
+
+### Session and tab links
+
+Right-click a session for **Copy session link**, or a tab for **Copy tab link**,
+to copy a `rex://session` link. Opening the link (clicking it, `xdg-open`, or
+`rex-rune <link>`) switches to that session or tab in a Rex Rune window already
+open on the same display, or opens one. A link only opens hosts you have saved:
+it never adds or connects to another. Copied links never contain a password,
+token or user name from a web endpoint. The desktop entry registers
+`x-scheme-handler/rex`, so the `.deb`, `.rpm`, pacman package, AppImage and
+`install.sh` launchers all accept links. See [Session links](docs/session-links.md).
 
 ### Work with several servers in one window
 

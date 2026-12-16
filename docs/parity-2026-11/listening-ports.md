@@ -164,14 +164,14 @@ Enter does nothing until another port is selected.
 | Host attachment | Enter or Copy | Ctrl+Enter (Cmd+Enter on macOS) |
 | --- | --- | --- |
 | Unix socket | Copy the reported bind address and port | Open an HTTP URL in the desktop handler, with wildcard addresses mapped to loopback |
-| SSH | Copy the bind address and port, with a notice naming the host | Copy an `ssh -N -L` command; never run it |
+| SSH | Copy the bind address and port, with a notice naming the host | Open an active forward, otherwise copy an `ssh -N -L` command |
 | Other remote endpoints, including loopback URLs | Copy the bind address and port, with a notice naming the host | No action |
 
 Zoned IPv6 and invalid addresses never open or offer a forwarding command. An invalid
 address copies only the numeric port. A remote-host banner names where the listeners are.
 Locality comes only from the saved endpoint: a manually forwarded Unix socket or a Rex
-server in another network namespace still looks local. Rex Rune does not probe a port,
-check whether it speaks HTTP, or infer which remote sockets are reachable.
+server in another network namespace still looks local. Discovery does not probe a port
+or check whether it speaks HTTP.
 
 Escape, an outside press, a panel change or leaving the session stops the watch. Reconnect
 starts one watch in the new connection epoch if the list is still open on the same session.
@@ -195,3 +195,31 @@ PTY. The forwarding command is never executed.
 
 Both native cases passed with Rex `0.1.0-snapshot.2562` (API 21). Only the local case invoked
 the opener, exactly once, and both PTYs received exactly the two markers.
+
+## Managed SSH forwards
+
+On Linux and macOS, **Forward** starts a separate OpenSSH process for a TCP port
+reported on `127.0.0.1` or `0.0.0.0` on an `ssh://` host. Both ends use
+`127.0.0.1`. The local port defaults to the remote one (plus 10000 below 1024).
+If busy, the OS picks a free port. The row shows the assigned address once the
+listener accepts a connection and SSH stays up. That check can reach the remote
+service. It sends no application data and does not imply that HTTP works.
+**Open** requests `http://127.0.0.1:<local>` only when clicked or chosen by keyboard.
+Other programs on this computer can also connect to the local listener.
+
+Ctrl+Shift+Enter (Cmd+Shift+Enter on macOS) starts, stops or retries the selected
+forward. Up to 16 can run per host. Closing the list, switching sessions and
+losing the Rex connection leave them running. If discovery no longer shows one,
+**Managed forwards** still offers its controls. **Stop all** acts on the whole
+host, including rows hidden by a filter. Closing the originating session, editing
+the endpoint, removing the host or quitting ends its running forwards.
+
+SSH uses the host's normal strict key checks and agent selection. The process runs
+in its own group. A transient loss retries after 1, 2, 4, 8, 16 and 30 seconds,
+resetting after a minute of stable operation. Reconnect keeps the local port or
+reports a conflict. Key, authentication and configuration failures need a manual
+retry. Error text comes from fixed labels. No command, output or key is persisted.
+
+`src/connection/ssh_agent_tests.rs` exercises the host worker with a fake SSH
+program and real loopback listeners. `ports_managed_draw` captures the list
+under the same settings as the other port captures.

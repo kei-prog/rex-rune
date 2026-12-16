@@ -1122,6 +1122,16 @@ impl Workspace {
             )
             .enabled(self.pair_address().is_some())
             .keywords("tailscale qr phone"),
+            Command::action(
+                "host.pairing.open",
+                G,
+                "Pair new device…",
+                super::server_pairing::ACTION,
+            )
+            .enabled(
+                super::server_pairing::available(&self.hosts[host].model, &saved.endpoint).is_ok(),
+            )
+            .keywords("pair qr phone device"),
             Command::new("host.reconnect", G, "Reconnect host", Intent::Retry)
                 .keywords("retry connection"),
             Command::action(actions::UNDO_CLOSE, G, "Undo close", actions::UNDO_CLOSE)

@@ -232,6 +232,10 @@ fn the_refused_set_is_pinned() {
         "server.tailscale",
         "server.tailscale.set",
         "server.tailscale.logout",
+        "server.pairing",
+        "server.pairing.open",
+        "server.pairing.confirm",
+        "server.pairing.remove",
         "hosts.put",
         "hosts.remove",
     ];

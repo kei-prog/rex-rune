@@ -36,11 +36,16 @@ fn published_rs_generator_and_remainder() {
 
 #[test]
 fn published_capacities_and_boundaries() {
-    let data = [16, 28, 44, 64, 86, 108, 124, 154, 182, 216];
+    let data = [
+        16, 28, 44, 64, 86, 108, 124, 154, 182, 216, 254, 290, 334, 365, 415, 453, 507, 563, 627,
+        669,
+    ];
     let capacity = [14, 26, 42, 62, 84, 106, 122, 152, 180, 213];
     for (i, &(total, ecc, blocks)) in BLOCKS.iter().enumerate() {
         assert_eq!(total - ecc * blocks, data[i]);
-        assert_eq!(encode(&vec![b'x'; capacity[i]]).unwrap().size(), 21 + i * 4);
+        if i < capacity.len() {
+            assert_eq!(encode(&vec![b'x'; capacity[i]]).unwrap().size(), 21 + i * 4);
+        }
         if i < 9 {
             assert_eq!(
                 encode(&vec![b'x'; capacity[i] + 1]).unwrap().size(),
@@ -48,9 +53,24 @@ fn published_capacities_and_boundaries() {
             );
         }
     }
-    assert_eq!(encode(&[0; 214]), Err(TooLong));
+    assert_eq!(encode(&[0; 213]).unwrap().size(), 57);
+    assert_eq!(encode(&[0; 214]).unwrap().size(), 61);
+    assert_eq!(encode(&[0; 666]).unwrap().size(), 97);
+    assert_eq!(encode(&[0; 667]), Err(TooLong));
     assert_eq!(encode(&[0; 1000]), Err(TooLong));
     assert_eq!(encode(b"").unwrap().size(), 21);
+}
+
+#[test]
+fn long_pairing_link_fits_version_twenty() {
+    let link = format!(
+        "rex://pair?a={}&n=Studio&t={}",
+        "a".repeat(240),
+        "b".repeat(120)
+    );
+    assert!(link.len() > 213 && link.len() <= 666);
+    let symbol = encode(link.as_bytes()).unwrap();
+    assert!(symbol.size() > 57 && symbol.size() <= 97);
 }
 
 fn fixture(path: &std::path::Path) -> (Vec<u8>, Symbol) {
@@ -196,4 +216,13 @@ fn finder_penalty_counts_both_orientations_scaled_and_at_edges() {
     assert_eq!(finder_penalty(&bits("1011101")), 80);
     assert_eq!(finder_penalty(&bits("000000001100111111001100000000")), 80);
     assert_eq!(finder_penalty(&bits("00001011010000")), 0);
+}
+
+#[test]
+fn symbol_redacts_debug_and_clears_modules() {
+    let mut symbol = encode(b"rex://pair?secret").unwrap();
+    assert!(symbol.modules.iter().any(|dark| *dark));
+    assert_eq!(format!("{symbol:?}"), "Symbol(<redacted>)");
+    symbol.clear();
+    assert!(symbol.modules.iter().all(|dark| !*dark));
 }

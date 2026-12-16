@@ -104,6 +104,8 @@ mod remote_typing_tests;
 mod server_page_tests;
 #[path = "session_close_tests.rs"]
 mod session_close_tests;
+#[path = "session_link_tests.rs"]
+mod session_link_tests;
 #[path = "session_word_tests.rs"]
 mod session_word_tests;
 #[path = "settings_nav_tests.rs"]
@@ -1642,6 +1644,7 @@ fn session_menu_acts_on_its_row_not_the_current_session() {
             ("Rename session…".to_owned(), true),
             ("Move up".to_owned(), true),
             ("Move down".to_owned(), true),
+            ("Copy session link".to_owned(), true),
             ("Close session…".to_owned(), true),
         ]
     );
@@ -1737,6 +1740,7 @@ fn session_menu_on_an_edge_row_and_an_offline_host() {
             ("Rename session…".to_owned(), false),
             ("Move up".to_owned(), false),
             ("Move down".to_owned(), false),
+            ("Copy session link".to_owned(), true),
             ("Retry connection".to_owned(), true),
             ("Edit host…".to_owned(), true),
             ("Close session…".to_owned(), false),

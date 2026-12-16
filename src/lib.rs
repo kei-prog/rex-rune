@@ -28,6 +28,7 @@ pub mod platform;
 pub mod ports;
 pub mod program_resume;
 pub mod qr;
+pub mod session_link;
 pub mod settings;
 pub mod slots;
 pub mod ssh;

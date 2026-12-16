@@ -40,6 +40,8 @@ pub enum TabAction {
     Rename,
     /// Mute, or unmute a muted tab.
     Mute,
+    /// Copy its `rex://session` link; nothing is sent to the server.
+    CopyLink,
     Pin,
     /// A new workspace slot beside the focused one, showing this tab.
     OpenInSplitRight,
@@ -441,7 +443,7 @@ impl Workspace {
         }
     }
 
-    /// A tab's menu: Rename and Mute; with multi-server workspaces on, Pin and Open in split
+    /// A tab's menu: Rename, Mute and Copy tab link; with multi-server workspaces on, Pin and Open in split
     /// right or down; Move left and right within its session, disabled at the ends; New tab;
     /// then Close other tabs and Close, last. Mute is local, so it stays available on an
     /// offline host.
@@ -462,6 +464,8 @@ impl Workspace {
         let mut rows = vec![
             ("Rename tab…", TabAction::Rename, connected, 0),
             (self.mute_label(target), TabAction::Mute, count > 0, 0),
+            // Local like Mute: offline too.
+            ("Copy tab link", TabAction::CopyLink, count > 0, 0),
         ];
         let multi = self.multi_server_enabled();
         if multi {
@@ -658,6 +662,7 @@ impl Workspace {
                 let muted = !self.tab_muted(target.host, &target.window);
                 self.set_tab_muted(&target, muted);
             }
+            TabAction::CopyLink => self.copy_tab_link(&target, tx),
             TabAction::Pin => self.toggle_pin(&target),
             TabAction::OpenInSplitRight | TabAction::OpenInSplitDown => {
                 let axis = if action == TabAction::OpenInSplitRight {

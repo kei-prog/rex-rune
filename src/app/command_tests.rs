@@ -105,6 +105,7 @@ const IDS: &[&str] = &[
     "host.shell",
     "host.remote_control",
     "host.pair_device",
+    "host.pairing.open",
     "host.reconnect",
     "client.undo_close",
     "host.filter",
@@ -448,14 +449,24 @@ fn a_search_still_finds_sessions_and_tabs_after_the_commands() {
     let groups: Vec<&str> = entries.iter().map(|e| e.group.as_str()).collect();
     assert_eq!(
         groups,
-        ["Commands", "Commands", "Tabs · test-0 / s-label"],
-        "Pair device and listening ports match dev, followed by the tab named dev"
+        [
+            "Commands",
+            "Commands",
+            "Commands",
+            "Tabs · test-0 / s-label"
+        ],
+        "Pair device, Pair new device, and listening ports match dev, followed by the tab named dev"
     );
     assert_eq!(
         labels(&ws),
-        ["Pair device…", "Show listening ports…", "dev"]
+        [
+            "Pair device…",
+            "Pair new device…",
+            "Show listening ports…",
+            "dev"
+        ]
     );
-    assert!(matches!(&entries[2].action, Intent::Tab(id) if id == "split"));
+    assert!(matches!(&entries[3].action, Intent::Tab(id) if id == "split"));
 
     // Commands come first when both match.
     search(&mut ws, "server");

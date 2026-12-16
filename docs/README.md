@@ -8,6 +8,7 @@ What is in this folder, one line per document or subfolder.
 - [building.md](building.md): requirements, Linux/macOS/Windows builds, development commands, scripts and vendored patches.
 - [configuration.md](configuration.md): command-line options, preference files, Settings pages, themes, fonts and notifications.
 - [shortcuts.md](shortcuts.md): default keys, macOS keys, shortcut-file layers, Rex action compatibility and remote control.
+- [session-links.md](session-links.md): `rex://session` links to a session or tab, Copy session link and Copy tab link, and how a link reaches an open window.
 - [hosts.md](hosts.md): tailnet discovery, manual endpoints, SSH forwarding and the opt-in personal-server setup.
 - [terminal.md](terminal.md): terminal rendering, search, selection, links, OSC 52 clipboard behaviour and uploads.
 - [downloads.md](downloads.md): API 13 file downloads, destinations, limits, cleanup and known limits.

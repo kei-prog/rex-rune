@@ -11,6 +11,7 @@ pub mod keys;
 pub mod notify;
 pub mod open;
 pub mod selection;
+pub mod session_link;
 
 /// Whether a Unix sound player can be run. Windows has no sound player backend yet.
 pub fn sound_player_executable(path: &std::path::Path) -> bool {

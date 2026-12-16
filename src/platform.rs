@@ -38,6 +38,7 @@ pub fn init() {
 pub mod dirs;
 pub mod downloads;
 pub mod fs;
+pub(crate) mod group;
 pub mod local;
 pub mod net;
 pub(crate) mod notifications;

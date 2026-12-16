@@ -50,6 +50,8 @@ desktop_exec_quote() {
     value="${value//\"/\\\"}"
     value="${value//\`/\\\`}"
     value="${value//\$/\\\$}"
+    # A literal percent sign; a single one would start a field code such as %u.
+    value="${value//%/%%}"
     printf '"%s"' "$value"
 }
 
@@ -104,7 +106,8 @@ elif [[ -f "$bin_dir/rex-linux" && ! -L "$bin_dir/rex-linux" ]]; then
     # This launcher starts the build in place, and nothing here owns that file.
     echo "An older copy remains at $bin_dir/rex-linux and still starts the old client; remove it, or install with --copy." >&2
 fi
-exec_value="$(desktop_exec_quote "$binary")"
+# %u: the `rex://session` link the desktop opens Rex Rune with (x-scheme-handler/rex).
+exec_value="$(desktop_exec_quote "$binary") %u"
 
 for size in 32 128 256; do
     install -Dm644 "$root/resources/icons/${size}x${size}/apps/dev.shuv.rex-rune.png" \

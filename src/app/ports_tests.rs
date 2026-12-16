@@ -79,14 +79,172 @@ fn publish(ws: &mut Workspace, tx: &mut Tx) {
 }
 
 fn modified_enter(rt: &mut Runtime<Workspace>) {
+    port_shortcut(rt, false);
+}
+
+fn port_shortcut(rt: &mut Runtime<Workspace>, shift: bool) {
     rt.key(KeyEvent {
         key: Key::Enter,
         mods: Mods {
             ctrl: true,
+            shift,
             ..Mods::default()
         },
     });
     rt.frame(1. / 60.);
+}
+
+#[test]
+fn managed_forward_actions_follow_the_remote_port_and_stay_out_of_the_pty() {
+    use rex_rune::ports::PortForwardState::*;
+    let (mut ws, rx) = fixture(SSH);
+    let (sender, sent) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:b", &sender, b"listener");
+    fill(&mut ws);
+    ws.show_ports(Some("block:b".into()));
+    watches(&rx);
+    let mut rt = runtime_at(ws, (640., 480.));
+    let board = clipboard(&mut rt);
+    for _ in 0..30 {
+        rt.frame(1. / 60.);
+    }
+    if !rex_rune::platform::local::SSH_AVAILABLE {
+        assert!(!has(&rt, "Forward"));
+        return;
+    }
+    click(&mut rt, "Forward");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HostCommand::StartPortForward { remote_port: 3000 })
+    ));
+    assert_eq!(board.text().unwrap().as_str(), "untouched");
+    let update = |rt: &mut Runtime<Workspace>, state| {
+        rt.update(|ws, tx| {
+            ws.hosts[0].model.port_forwards.insert(3000, state);
+            publish(ws, tx);
+        });
+        for _ in 0..30 {
+            rt.frame(1. / 60.);
+        }
+    };
+    update(&mut rt, Starting);
+    assert!(has(&rt, "Stop"));
+    assert!(rt.state.opened_links.is_empty());
+    update(&mut rt, Active { local: 41234 });
+    assert!(rt.state.opened_links.is_empty());
+    press(&mut rt, Key::Enter);
+    assert_eq!(board.text().unwrap().as_str(), "127.0.0.1:3000");
+    modified_enter(&mut rt);
+    assert_eq!(rt.state.opened_links, ["http://127.0.0.1:41234"]);
+    assert_eq!(rt.state.entries()[0].detail, "Forwarded to 127.0.0.1:41234");
+    rt.update(|ws, tx| {
+        ws.hosts[0].model.ports.clear();
+        ws.hosts[0].model.connected = false;
+        ws.hosts[0].model.port_forwards.insert(1234, Starting);
+        publish(ws, tx);
+    });
+    update(
+        &mut rt,
+        Reconnecting {
+            local: 41234,
+            attempt: 2,
+        },
+    );
+    let rows = rt.state.entries();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].group, "Managed forwards");
+    assert_eq!(rows[1].detail, "Reconnecting (attempt 2)");
+    assert!(!has(&rt, "Open"));
+    assert_eq!(rt.state.panel.as_ref().unwrap().row.as_ref().unwrap().0, 1);
+    assert!(!rx.try_iter().any(|cmd| matches!(
+        cmd,
+        HostCommand::StartPortForward { .. }
+            | HostCommand::StopPortForward { .. }
+            | HostCommand::StopAllPortForwards
+    )));
+    port_shortcut(&mut rt, true);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HostCommand::StopPortForward { remote_port: 3000 })
+    ));
+    click(&mut rt, "Stop all");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HostCommand::StopAllPortForwards)
+    ));
+    update(&mut rt, Stopping);
+    assert!(!has(&rt, "Stop"));
+    port_shortcut(&mut rt, true);
+    assert!(rx.is_empty());
+    update(
+        &mut rt,
+        Failed {
+            reason: "SSH host key rejected",
+        },
+    );
+    click(&mut rt, "Retry");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HostCommand::StartPortForward { remote_port: 3000 })
+    ));
+    click(&mut rt, "Dismiss");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HostCommand::StopPortForward { remote_port: 3000 })
+    ));
+    assert!(sent.try_iter().all(|cmd| !matches!(
+        cmd,
+        HostCommand::Terminal {
+            command: Command::Key(_) | Command::KeyWithPrefix { .. } | Command::Paste(_),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn managed_forward_toggle_only_applies_to_eligible_rows_and_filters_by_local_port() {
+    use rex_rune::ports::PortForwardState::*;
+    for (endpoint, address) in [
+        (SSH, "::1"),
+        (SSH, "127.0.0.2"),
+        ("https://box", "127.0.0.1"),
+        (UNIX, "0.0.0.0"),
+        (SSH, "0.0.0.0"),
+    ] {
+        let (mut ws, rx) = fixture(endpoint);
+        ws.hosts[0]
+            .model
+            .ports
+            .insert("block:b".into(), report("ok", &[(80, address)], "app"));
+        ws.show_ports(None);
+        watches(&rx);
+        let mut rt = runtime(ws);
+        port_shortcut(&mut rt, true);
+        assert!(rt.state.opened_links.is_empty());
+        if endpoint != SSH || address != "0.0.0.0" || !rex_rune::platform::local::SSH_AVAILABLE {
+            assert!(rx.is_empty());
+            assert!(!has(&rt, "Forward"));
+            continue;
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostCommand::StartPortForward { remote_port: 80 })
+        ));
+        rt.update(|ws, tx| {
+            ws.hosts[0]
+                .model
+                .port_forwards
+                .insert(80, Active { local: 49765 });
+            publish(ws, tx);
+        });
+        rt.ime(Ime::Commit("49765".into()));
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.entries().len(), 1);
+        assert_eq!(rt.state.entries()[0].group, "dev · Frontend");
+        press(&mut rt, Key::Escape);
+        assert_eq!(watches(&rx), [(3, None)]);
+        assert_eq!(rt.state.model().port_forwards.len(), 1);
+    }
 }
 
 fn clipboard(rt: &mut Runtime<Workspace>) -> rune::clipboard::MemoryClipboard {
@@ -94,6 +252,33 @@ fn clipboard(rt: &mut Runtime<Workspace>) -> rune::clipboard::MemoryClipboard {
     clipboard.set_text("untouched");
     rt.use_clipboard(&clipboard);
     clipboard
+}
+
+#[test]
+fn filtering_out_managed_forwards_shows_no_matches() {
+    for (connected, api_revision) in [(false, 21), (true, 14), (true, 21)] {
+        let (mut ws, _rx) = fixture(SSH);
+        let model = &mut ws.hosts[0].model;
+        model.connected = connected;
+        model.protocol.api_revision = Some(api_revision);
+        for id in ["block:a", "block:b", "block:c"] {
+            model.ports.insert(id.into(), report("ok", &[], ""));
+        }
+        model
+            .port_forwards
+            .insert(80, rex_rune::ports::PortForwardState::Starting);
+        ws.show_ports(None);
+        assert_eq!(ws.entries().len(), 1);
+        assert_eq!(ws.entries()[0].group, "Managed forwards");
+        ws.panel.as_mut().unwrap().inputs[0].text = "no such port".into();
+        assert!(ws.entries().is_empty());
+        let rt = runtime(ws);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("No matching ports."))
+        );
+    }
 }
 
 #[test]
@@ -476,6 +661,26 @@ fn draw(name: &str, endpoint: &str, api: u32) {
     if endpoint == SSH {
         ws.hosts[0].model.ports.get_mut("block:b").unwrap().status =
             rex_rune::ports::PortsStatus::Partial;
+        if name == "managed" {
+            use rex_rune::ports::PortForwardState::*;
+            ws.hosts[0].model.ports.remove("block:c");
+            ws.hosts[0].model.port_forwards.extend([
+                (3000, Active { local: 49765 }),
+                (
+                    4173,
+                    Reconnecting {
+                        local: 4173,
+                        attempt: 3,
+                    },
+                ),
+                (
+                    9000,
+                    Failed {
+                        reason: "SSH authentication failed",
+                    },
+                ),
+            ]);
+        }
     }
     ws.show_ports(Some("block:b".into()));
     ws.viewport = [size.0, size.1];
@@ -520,6 +725,13 @@ fn ports_local_draw() {
 #[test]
 fn ports_remote_ssh_draw() {
     draw("remote-ssh", SSH, 21);
+}
+
+#[test]
+fn ports_managed_draw() {
+    if rex_rune::platform::local::SSH_AVAILABLE {
+        draw("managed", SSH, 21);
+    }
 }
 
 #[test]
