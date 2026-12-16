@@ -431,6 +431,13 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> Option<El> {
         } if method == super::server_tailscale::LOGOUT => {
             confirm_with(&panel.title, description, "Cancel", "Sign out")
         }
+        PanelKind::Confirm {
+            method,
+            description,
+            ..
+        } if method == super::server_pairing::REMOVE => {
+            confirm_with(&panel.title, description, "Cancel", "Remove device")
+        }
         PanelKind::Confirm { description, .. } => confirm(
             &panel.title,
             description,

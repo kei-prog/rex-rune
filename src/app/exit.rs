@@ -34,6 +34,8 @@ const EXIT_WAIT: Duration = Duration::from_secs(2);
 struct Pending {
     sounds: sounds::Shutdown,
     coord: rex_rune::notify_coord::Coordinator,
+    /// Where later launches hand this window their links.
+    links: super::platform::session_link::Registration,
     target: Target,
     restart: Restart,
 }
@@ -49,12 +51,14 @@ fn take() -> Option<Pending> {
 pub(super) fn arm(
     sounds: sounds::Shutdown,
     coord: rex_rune::notify_coord::Coordinator,
+    links: super::platform::session_link::Registration,
     target: Target,
     restart: Restart,
 ) {
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pending {
         sounds,
         coord,
+        links,
         target,
         restart,
     });
@@ -93,6 +97,8 @@ impl Pending {
         // Stopped first, so a player ends while the hosts do.
         self.sounds.stop();
         self.coord.unregister();
+        // Before the hosts: a link handed over now would find this window gone.
+        self.links.unregister();
         hosts();
         self.sounds.finish();
         let binary = self.target.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -148,10 +154,23 @@ fn report(
 /// This launch's arguments for the restarted client: every override (font, window size,
 /// config, endpoint, app id, Rune's own after `--`) except those that create a session
 /// (`--new`, `--dir`, `--title`, `--hold`, and `--exec` with its command), which this launch
-/// already did.
+/// already did, and a `rex://session` link, which this launch already opened.
 pub fn restart_args(args: Vec<OsString>) -> Vec<OsString> {
     // Each was already fulfilled on this launch; never create a second session.
     const CREATING: [&str; 3] = ["--new", "--dir", "--title"];
+    // Their next argument is their value, never a link.
+    const VALUED: [&str; 10] = [
+        "--endpoint",
+        "--session",
+        "--block",
+        "--app-id",
+        "--font",
+        "--font-fallback",
+        "--font-size",
+        "--background-opacity",
+        "--config",
+        "--window-size",
+    ];
     let mut result = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -162,6 +181,11 @@ pub fn restart_args(args: Vec<OsString>) -> Vec<OsString> {
             break;
         } else if CREATING.contains(&&*text) {
             args.next();
+        } else if VALUED.contains(&&*text) {
+            result.push(arg);
+            result.extend(args.next());
+        } else if rex_rune::session_link::looks_like_link(&text) {
+            // Opened once; a restart after an update must not switch there again.
         } else if arg == "--" {
             result.push(arg);
             result.extend(args);
@@ -280,6 +304,34 @@ mod tests {
     }
 
     #[test]
+    fn restart_never_opens_a_link_again() {
+        let restart = |args: &[&str]| -> Vec<String> {
+            restart_args(args.iter().map(Into::into).collect())
+                .into_iter()
+                .map(|a| a.into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            restart(&[
+                "--config",
+                "/private/workspace.json",
+                "rex://session?host=local&session=s",
+                "--font-size=18",
+            ]),
+            ["--config", "/private/workspace.json", "--font-size=18"]
+        );
+        assert_eq!(
+            restart(&["REX://session?host=local&session=s&tab=w"]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            restart(&["--font", "rex:odd", "--", "rex://x"]),
+            ["--font", "rex:odd", "--", "rex://x"],
+            "a flag's value and Rune's arguments are left alone"
+        );
+    }
+
+    #[test]
     fn nothing_asks_rune_for_an_orderly_exit() {
         // Its teardown crashed in libwayland-client on GNOME Wayland (#256); every quit,
         // Restart to finish included, ends through the fast exit's last step here.
@@ -309,6 +361,7 @@ mod tests {
         Pending {
             sounds: sounds::Shutdown::default(),
             coord: Default::default(),
+            links: Default::default(),
             target: Arc::new(Mutex::new(target.map(PathBuf::from))),
             restart: Box::new(move |binary| {
                 restarted
@@ -363,6 +416,7 @@ mod tests {
         Pending {
             sounds: shutdown,
             coord: Default::default(),
+            links: Default::default(),
             target,
             restart: Box::new(|_| panic!("nothing to restart")),
         }

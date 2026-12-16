@@ -11,7 +11,7 @@ use rex_rune::{
     connection::{HostCommand, HostModel, activity::TERMINAL},
     ports::{
         self, AddressScope, HostLocality, PORTS_EVENTS_MIN_API_REVISION, PORTS_MIN_API_REVISION,
-        PortSnapshot, PortsStatus,
+        PortAddress, PortForwardState as State, PortsStatus,
     },
 };
 use rexrs::api::session::{LayerBlock, Window};
@@ -39,18 +39,28 @@ pub struct Watch {
 
 #[derive(Clone, Debug)]
 pub struct PortKey {
-    block: String,
-    address: String,
+    host: HostId,
+    block: Option<String>,
+    address: PortAddress,
     port: u16,
+    managed: bool,
 }
 
 impl PortKey {
     fn id(&self) -> String {
         // Length-prefix the block, since a raw address may itself contain delimiters.
+        let prefix = if self.managed {
+            format!("forward:{}:", self.port)
+        } else {
+            String::new()
+        };
+        let Some(block) = &self.block else {
+            return prefix;
+        };
         format!(
-            "ports:{}:{}:{}:{}",
-            self.block.len(),
-            self.block,
+            "{prefix}ports:{}:{}:{}:{}",
+            block.len(),
+            block,
             self.port,
             self.address
         )
@@ -75,6 +85,39 @@ impl Reach {
 pub struct Presentation {
     pub process: Option<String>,
     pub reach: Option<Reach>,
+    state: Option<State>,
+    managed: bool,
+}
+
+impl Presentation {
+    fn toggle(&self) -> Option<&'static str> {
+        match self.state {
+            Some(State::Stopping) => None,
+            Some(State::Failed { .. }) => Some("Retry"),
+            Some(_) => Some("Stop"),
+            None => self.managed.then_some("Forward"),
+        }
+    }
+}
+
+fn status(state: State) -> String {
+    match state {
+        State::Starting => "Starting…".into(),
+        State::Active { local } => format!("Forwarded to 127.0.0.1:{local}"),
+        State::Reconnecting { attempt, .. } => format!("Reconnecting (attempt {attempt})"),
+        State::Failed { reason } => reason.into(),
+        State::Stopping => "Stopping…".into(),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PortAction {
+    Copy,
+    Alternate,
+    Reach(Reach),
+    Toggle,
+    Start,
+    Stop,
 }
 
 #[derive(Default)]
@@ -206,18 +249,22 @@ impl Workspace {
 
     pub fn ports_entries(&self, target: &Target, lower: &str) -> Vec<Entry> {
         let model = self.model();
-        if !self.ports_in_context(target)
-            || !supported(model)
-            || target
-                .session
-                .as_ref()
-                .is_some_and(|session| model.background_views.contains(session))
-        {
+        if !self.ports_in_context(target) {
             return Vec::new();
         }
         let host = &self.settings.hosts[self.active];
         let locality = HostLocality::from_endpoint(&host.endpoint);
-        let mut ordered: Vec<_> = blocks(model).collect();
+        let mut missing = model.port_forwards.clone();
+        let mut ordered: Vec<_> = if supported(model)
+            && !target
+                .session
+                .as_ref()
+                .is_some_and(|s| model.background_views.contains(s))
+        {
+            blocks(model).collect()
+        } else {
+            Vec::new()
+        };
         if let Some(i) = ordered
             .iter()
             .position(|(_, _, id)| Some(*id) == target.first.as_deref())
@@ -242,15 +289,27 @@ impl Workspace {
                 let label = format!(":{}", port.port);
                 let process = snapshot.process(port.pid);
                 let process_label = process.map(|p| p.basename()).filter(|p| !p.is_empty());
+                let managed = rex_rune::platform::local::SSH_AVAILABLE
+                    && ports::managed_forward_target(&host.endpoint, port).is_some();
+                let state = if managed {
+                    missing.remove(&port.port);
+                    model.port_forwards.get(&port.port).copied()
+                } else {
+                    None
+                };
+                let progress = state.map(status);
                 if !lower.is_empty()
                     && !label.contains(lower)
                     && !address.to_lowercase().contains(lower)
                     && !group_search.contains(lower)
+                    && !progress
+                        .as_ref()
+                        .is_some_and(|s| s.to_lowercase().contains(lower))
                     && !process_label.is_some_and(|p| p.to_lowercase().contains(lower))
                 {
                     continue;
                 }
-                let detail = match port.address.scope() {
+                let detail = progress.unwrap_or_else(|| match port.address.scope() {
                     AddressScope::Loopback if locality == HostLocality::Local => {
                         "this computer only".into()
                     }
@@ -258,11 +317,13 @@ impl Workspace {
                     AddressScope::Wildcard => "all interfaces".into(),
                     AddressScope::Specific | AddressScope::LinkLocalZoned => address.clone(),
                     AddressScope::Unparsable => "port only".into(),
-                };
+                });
                 let key = PortKey {
-                    block: id.into(),
-                    address,
+                    host: target.host,
+                    block: Some(id.into()),
+                    address: port.address.clone(),
                     port: port.port,
+                    managed,
                 };
                 let row_id = key.id();
                 let mut entry =
@@ -271,10 +332,49 @@ impl Workspace {
                 entry.group_key = Some(id.into());
                 entry.port = Some(Presentation {
                     process: process_label.map(str::to_owned),
-                    reach: reach(&host.endpoint, locality, port),
+                    reach: if matches!(state, Some(State::Active { .. })) {
+                        Some(Reach::Open)
+                    } else {
+                        reach(&host.endpoint, locality, port)
+                    },
+                    state,
+                    managed,
                 });
                 entries.push(entry);
             }
+        }
+        for (port, state) in missing {
+            let group = "Managed forwards";
+            let label = format!(":{port}");
+            let detail = status(state);
+            if !label.contains(lower)
+                && !detail.to_lowercase().contains(lower)
+                && !group.to_lowercase().contains(lower)
+                && !"127.0.0.1".contains(lower)
+            {
+                continue;
+            }
+            let key = PortKey {
+                host: target.host,
+                block: None,
+                address: PortAddress::parse("127.0.0.1"),
+                port,
+                managed: true,
+            };
+            let id = key.id();
+            let mut entry = Entry::new(label, detail, group, Intent::Port(key)).group_named(group);
+            entry.id = Some(id.into());
+            entry.port = Some(Presentation {
+                process: None,
+                managed: true,
+                state: Some(state),
+                reach: Some(if matches!(state, State::Active { .. }) {
+                    Reach::Open
+                } else {
+                    Reach::Forward
+                }),
+            });
+            entries.push(entry);
         }
         entries
     }
@@ -292,12 +392,26 @@ impl Workspace {
             }),
             ..Coverage::default()
         };
-        if !model.connected {
-            coverage.empty = "Host is disconnected.";
-            return coverage;
+        let has_forwards = !model.port_forwards.is_empty();
+        if has_forwards {
+            coverage.locality = Some(locality);
+            coverage.remote = Some(if model.connected {
+                format!("Remote ports on {}", host.label)
+            } else {
+                format!(
+                    "{} is offline. SSH forwards are managed separately.",
+                    host.label
+                )
+            });
         }
         if !supported(model) {
-            coverage.empty = "This Rex server can't list ports. Update Rex on the host.";
+            coverage.empty = if has_forwards {
+                "No matching ports."
+            } else if !model.connected {
+                "Host is disconnected."
+            } else {
+                "This Rex server can't list ports. Update Rex on the host."
+            };
             return coverage;
         }
         coverage.locality = Some(locality);
@@ -332,7 +446,7 @@ impl Workspace {
             (false, true) => Some(CAPPED),
             _ => None,
         };
-        coverage.empty = if any_ports {
+        coverage.empty = if any_ports || has_forwards {
             "No matching ports."
         } else if reading {
             "Reading ports…"
@@ -349,53 +463,70 @@ impl Workspace {
     }
 
     pub(super) fn seed_ports_selection(&mut self) {
-        if self.ports_target().is_some() && self.panel.as_ref().is_some_and(|p| p.row.is_none()) {
+        if self.ports_target().is_none() {
+            return;
+        }
+        let Some((_, id)) = self.panel.as_ref().and_then(|p| p.row.as_ref()) else {
             self.select_row(0);
+            return;
+        };
+        // Follow a forward between its pane and the host-only group. Never
+        // give a removed row's selection to a different remote port.
+        if id.starts_with("forward:") {
+            let entries = self.entries();
+            if !entries.iter().any(|e| e.id.as_deref() == Some(id))
+                && let Some(index) = entries.iter().position(|e| {
+                    let Intent::Port(key) = &e.action else {
+                        return false;
+                    };
+                    let prefix = format!("forward:{}:", key.port);
+                    key.managed && (id == &prefix || key.block.is_none() && id.starts_with(&prefix))
+                })
+            {
+                self.select_row(index);
+            }
         }
     }
 
-    pub fn submit_port(&mut self, alternate: bool, tx: &mut Tx) {
+    pub(super) fn submit_port(&mut self, action: PortAction, tx: &mut Tx) {
         if tx.key_repeat() {
             return;
         }
         let Some((_, id)) = self.panel.as_ref().and_then(|p| p.row.as_ref()) else {
             return;
         };
-        if let Some(Intent::Port(key)) = self
+        self.run_port_action(&id.clone(), action, tx);
+    }
+
+    pub(super) fn use_port(&mut self, key: &PortKey, action: PortAction, tx: &mut Tx) {
+        if self.hosts[self.active].id == key.host {
+            self.run_port_action(&key.id(), action, tx);
+        }
+    }
+
+    fn run_port_action(&mut self, id: &str, action: PortAction, tx: &mut Tx) {
+        if self.remote_dispatch.is_some() || self.ports_target().is_none() {
+            return;
+        }
+        let Some(entry) = self
             .entries()
             .into_iter()
-            .find(|entry| entry.id.as_deref() == Some(id))
-            .map(|entry| entry.action)
-        {
-            self.use_port(&key, alternate, tx);
-        }
-    }
-
-    fn current_ports(&self, key: &PortKey) -> Option<&PortSnapshot> {
-        let target = self.ports_target()?;
-        let model = self.model();
-        if !self.ports_in_context(target)
-            || !supported(model)
-            || !blocks(model).any(|(_, _, id)| id == key.block)
-        {
-            return None;
-        }
-        model.ports.get(&key.block)
-    }
-
-    pub(super) fn use_port(&mut self, key: &PortKey, alternate: bool, tx: &mut Tx) {
-        let Some(port) = self.current_ports(key).and_then(|snapshot| {
-            snapshot
-                .ports
-                .iter()
-                .find(|p| p.port == key.port && p.address.canonical() == key.address)
-        }) else {
+            .find(|e| e.id.as_deref() == Some(id))
+        else {
             return;
         };
+        let (Intent::Port(key), Some(row)) = (entry.action, entry.port) else {
+            return;
+        };
+        // A button labelled Copy ssh -L must never open the browser.
+        if matches!(action, PortAction::Reach(expected) if row.reach != Some(expected)) {
+            return;
+        }
         let host = &self.settings.hosts[self.active];
         let locality = HostLocality::from_endpoint(&host.endpoint);
-        if !alternate {
-            let address = ports::copy_address(&port.address, port.port);
+        let remote_port = key.port;
+        if matches!(action, PortAction::Copy) {
+            let address = ports::copy_address(&key.address, remote_port);
             let notice = if locality == HostLocality::Local {
                 format!("Copied {address}")
             } else {
@@ -403,10 +534,31 @@ impl Workspace {
             };
             tx.copy(address);
             self.inform(notice);
-        } else if let Some(url) = ports::open_url(locality, &port.address, port.port) {
+        } else if matches!(
+            action,
+            PortAction::Start | PortAction::Stop | PortAction::Toggle
+        ) {
+            if !row.managed || matches!(row.state, Some(State::Stopping)) {
+                return;
+            }
+            let start = matches!(row.state, None | Some(State::Failed { .. }));
+            let command = match action {
+                PortAction::Start if !start => return,
+                PortAction::Stop if row.state.is_none() => return,
+                PortAction::Start | PortAction::Toggle if start => {
+                    HostCommand::StartPortForward { remote_port }
+                }
+                _ => HostCommand::StopPortForward { remote_port },
+            };
+            self.send(self.active, command);
+        } else if let Some(State::Active { local }) = row.state {
+            if let Some(url) = ports::forwarded_url(local) {
+                self.open_link(url);
+            }
+        } else if let Some(url) = ports::open_url(locality, &key.address, remote_port) {
             self.open_link(url);
         } else if let Some(command) =
-            ports::ssh_forward_command(&host.endpoint, &port.address, port.port)
+            ports::ssh_forward_command(&host.endpoint, &key.address, remote_port)
         {
             let notice = format!("Copied ssh -L command for {}", host.label);
             tx.copy(command);
@@ -437,7 +589,13 @@ pub fn port_row(
         .px(9.)
         .center_y()
         .cursor(Cursor::Pointer)
-        .on_hover(move |s: &mut Workspace| {
+        // A live report can move a different row under a resting pointer.
+        // Only pointer movement should take the selection from the keyboard.
+        .on_pointer_move_local(move |s: &mut Workspace, _, tx| {
+            if selected {
+                tx.live_only();
+                return;
+            }
             if let Some(i) = s
                 .entries()
                 .iter()
@@ -446,7 +604,7 @@ pub fn port_row(
                 s.select_row(i);
             }
         })
-        .on_press(move |s: &mut Workspace, tx: &mut Tx| s.use_port(&copy, false, tx));
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| s.use_port(&copy, PortAction::Copy, tx));
     if selected {
         result = result.child(list_highlight("sel:ports", false, search_focused));
     }
@@ -480,23 +638,51 @@ pub fn port_row(
             text(entry.detail.clone())
                 .key(format!("port-scope:{index}"))
                 .font(ui(11.))
-                .color(secondary)
+                .color(
+                    if matches!(
+                        port.state,
+                        Some(State::Failed { .. } | State::Reconnecting { .. })
+                    ) {
+                        rgb(warning())
+                    } else {
+                        secondary
+                    },
+                )
                 .truncate()
                 .help_when_truncated(entry.detail.clone()),
         );
     result.child(content).children(selected.then(|| {
+        let button = |label, action| {
+            let key = controls.clone();
+            port_button(label)
+                .on_press(move |s: &mut Workspace, tx: &mut Tx| s.use_port(&key, action, tx))
+        };
         row()
             .ml(8.)
             .gap(5.)
-            .child(port_button("Copy", controls.clone(), false))
+            .child(button("Copy", PortAction::Copy))
             .children(
                 port.reach
-                    .map(|action| port_button(action.label(), controls, true)),
+                    .map(|action| button(action.label(), PortAction::Reach(action))),
+            )
+            .children(port.toggle().map(|label| {
+                button(
+                    label,
+                    if matches!(port.state, None | Some(State::Failed { .. })) {
+                        PortAction::Start
+                    } else {
+                        PortAction::Stop
+                    },
+                )
+            }))
+            .children(
+                matches!(port.state, Some(State::Failed { .. }))
+                    .then(|| button("Dismiss", PortAction::Stop)),
             )
     }))
 }
 
-fn port_button(label: &'static str, key: PortKey, alternate: bool) -> El {
+fn port_button(label: &'static str) -> El {
     el().key(label)
         .role("button")
         .label(label)
@@ -510,16 +696,57 @@ fn port_button(label: &'static str, key: PortKey, alternate: bool) -> El {
         .preserve_focus_on_press(true)
         .tab_index(-1)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut Workspace, tx: &mut Tx| s.use_port(&key, alternate, tx))
         .child(text(label).font(medium(11.5)).color(rgb(ink())))
 }
 
-pub fn ports_footer(coverage: &Coverage) -> El {
-    let hint = |modifier: Option<&str>, label: &str| {
+pub fn remote_line(s: &Workspace, label: &str) -> El {
+    let count = s
+        .model()
+        .port_forwards
+        .values()
+        .filter(|state| {
+            matches!(
+                state,
+                State::Starting | State::Active { .. } | State::Reconnecting { .. }
+            )
+        })
+        .count();
+    let host = s.hosts[s.active].id;
+    row()
+        .w_full()
+        .h(24.)
+        .px(10.)
+        .center_y()
+        .gap(8.)
+        .child(
+            text(label.to_owned())
+                .font(ui(11.))
+                .color(rgb(muted_on_popover()))
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .truncate()
+                .help_when_truncated(label.to_owned()),
+        )
+        .children((count > 1).then(|| {
+            port_button("Stop all").on_press(move |s: &mut Workspace, _: &mut Tx| {
+                if s.remote_dispatch.is_none()
+                    && s.ports_target()
+                        .is_some_and(|target| target.host == host && s.ports_in_context(target))
+                {
+                    s.send(s.active, HostCommand::StopAllPortForwards);
+                }
+            })
+        }))
+}
+
+pub fn ports_footer(coverage: &Coverage, selected: Option<&Presentation>) -> El {
+    let hint = |modifier: bool, shift: bool, label: &str| {
         row()
             .gap(3.)
             .center_y()
-            .children(modifier.map(|key| keycap(key, false)))
+            .children(modifier.then(|| keycap(super::platform::keys::primary_name(), false)))
+            .children(shift.then(|| keycap("Shift", false)))
             .child(keycap("Enter", false))
             .child(
                 text(label.to_owned())
@@ -532,21 +759,23 @@ pub fn ports_footer(coverage: &Coverage) -> El {
     if coverage.api15 {
         footer = footer.child(coverage_line(API_15));
     }
-    if let Some(locality) = coverage.locality {
+    if coverage.locality.is_some() {
         footer = footer.child(
             row()
                 .h(28.)
                 .px(10.)
-                .gap(16.)
+                .gap(12.)
                 .center_y()
-                .child(hint(None, "Copy"))
+                .child(hint(false, false, "Copy"))
                 .children(
-                    match locality {
-                        HostLocality::Local => Some("Open"),
-                        HostLocality::Ssh => Some("Copy ssh -L"),
-                        HostLocality::Remote => None,
-                    }
-                    .map(|label| hint(Some(super::platform::keys::primary_name()), label)),
+                    selected
+                        .and_then(|p| p.reach)
+                        .map(|reach| hint(true, false, reach.label())),
+                )
+                .children(
+                    selected
+                        .and_then(Presentation::toggle)
+                        .map(|label| hint(true, true, label)),
                 ),
         );
     }

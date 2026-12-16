@@ -266,7 +266,17 @@ pub fn list_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.navigate_panel(if ev.key == Key::Up { -1 } else { 1 });
             tx.instant();
         }
-        Key::Enter if ctrl(ev) && s.ports_target().is_some() => s.submit_port(true, tx),
+        Key::Enter if ctrl(ev) && s.ports_target().is_some() => {
+            use super::ports::PortAction;
+            s.submit_port(
+                if ev.mods.shift {
+                    PortAction::Toggle
+                } else {
+                    PortAction::Alternate
+                },
+                tx,
+            )
+        }
         // Commands: the highlighted command's shortcut, in Settings.
         Key::Enter
             if ctrl(ev)

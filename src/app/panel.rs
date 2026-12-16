@@ -169,6 +169,8 @@ impl Intent {
             Self::Window(_, tab) => match tab {
                 TabAction::Rename => ("client.tab.rename", Value::Null),
                 TabAction::Mute => ("client.tab.mute", Value::Null),
+                // A menu row only: no action copies a link.
+                TabAction::CopyLink => return None,
                 TabAction::Pin => (super::pinned_tabs::PIN, Value::Null),
                 // The target's tab, which the focused slot's may not be.
                 TabAction::OpenInSplitRight | TabAction::OpenInSplitDown => return None,
@@ -291,6 +293,8 @@ pub enum SessionAction {
     Rename,
     MoveUp,
     MoveDown,
+    /// Copy its `rex://session` link; nothing is sent to the server.
+    CopyLink,
     Close,
 }
 
@@ -562,6 +566,7 @@ pub enum PanelKind {
     /// Download a file from the captured pane's machine; see `downloads.rs`.
     Download(super::downloads::Dialog),
     PairDevice(super::pair_device::Dialog),
+    PairingSheet(super::server_pairing::Sheet),
     Prompt(super::prompts::PromptKey),
     Directory(super::directory::Browser),
     /// The Downloads popover: this launch's transfers.
@@ -585,6 +590,7 @@ pub struct Panel {
     pub activity_refresh: Option<std::time::Instant>,
     pub server_refresh: Option<std::time::Instant>,
     pub stop_server: Option<super::server_page::StopTarget>,
+    pub pairing_remove: Option<super::server_pairing::RemoveTarget>,
     /// The built-in Tailscale change a confirmation was opened for.
     pub tailscale: Option<super::server_tailscale::TailscaleTarget>,
     pub error: Option<String>,
@@ -645,6 +651,7 @@ impl Panel {
             activity_refresh: None,
             server_refresh: None,
             stop_server: None,
+            pairing_remove: None,
             tailscale: None,
             error: None,
             target: None,
@@ -705,6 +712,7 @@ impl Panel {
             | PanelKind::AgentChange { .. }
             | PanelKind::Download(_)
             | PanelKind::PairDevice(_)
+            | PanelKind::PairingSheet(_)
             | PanelKind::Prompt(_)
             | PanelKind::Directory(_)
             | PanelKind::Downloads => false,
@@ -828,7 +836,7 @@ impl Entry {
 
 impl Workspace {
     /// A sidebar session's menu, in groups: Switch (unless current); Rename, Move up and down
-    /// within its host; Close, last and destructive. An offline host keeps Switch and offers
+    /// within its host, and Copy session link; Close, last and destructive. An offline host keeps Switch and offers
     /// Retry and Edit host… before Close, with the rest unavailable.
     fn session_entries(&self, target: &SessionTarget) -> Vec<Entry> {
         let host = &self.hosts[target.host].model;
@@ -907,6 +915,16 @@ impl Workspace {
             entry.enabled = enabled && host.connected;
             entries.push(entry);
         }
+        // A link names the saved host and the session: offline too, as Mute tab is.
+        entries.push(
+            Entry::new(
+                "Copy session link",
+                "",
+                "",
+                Intent::Session(target.clone(), SessionAction::CopyLink),
+            )
+            .in_section(1 + multi),
+        );
         if !host.connected {
             entries.push(
                 Entry::new("Retry connection", "", "", Intent::RetryHost(target.host))

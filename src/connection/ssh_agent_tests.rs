@@ -1,6 +1,350 @@
 use super::*;
 use tokio::net::UnixListener;
 
+// The control connection stays offline. Only a managed -L can open a listener.
+const FORWARD_SSH: &str = r#"
+exec python3 - "$@" <<'PY'
+import json, os, pathlib, socket, sys, time
+path = pathlib.Path
+args = sys.argv[1:]
+if '-L' not in args or not args[args.index('-L')+1].startswith('127.0.0.1:'):
+    print('Permission denied (publickey).', file=sys.stderr)
+    sys.exit(255)
+spec = args[args.index('-L')+1].split(':')
+assert spec[::2] == ['127.0.0.1', '127.0.0.1']
+assert os.getenv('LC_ALL') == 'C'
+with open('calls', 'a') as f:
+    print(json.dumps([args, os.getenv('SSH_AUTH_SOCK')]), file=f)
+if path('reject').exists():
+    print('private banner ' * 1000, file=sys.stderr)
+    print('Host key verification failed.', file=sys.stderr)
+    sys.exit(255)
+if path('conflict').exists():
+    path('conflict').unlink()
+    print('bind: Address already in use', file=sys.stderr)
+    sys.exit(255)
+if path('transient').exists():
+    path('transient').unlink()
+    print('Connection refused', file=sys.stderr)
+    sys.exit(255)
+while not path('ready').exists(): time.sleep(.01)
+s = socket.socket()
+s.bind((spec[0], int(spec[1])))
+s.listen()
+while not path('disconnect').exists(): time.sleep(.01)
+path('disconnect').unlink()
+PY
+"#;
+
+fn forward_host(dir: &std::path::Path) -> HostConnection {
+    let ssh = crate::ssh::fake_tool::write(&dir.join("ssh"), FORWARD_SSH);
+    spawn_with_fake_ssh(
+        "ssh://dev@box:2222/socket",
+        ssh,
+        Some(dir.join("agent")),
+        dir.join("sockets"),
+    )
+}
+
+#[tokio::test]
+async fn managed_forwards_are_bounded_stop_on_session_close_and_ignore_switches() {
+    use crate::ports::{MAX_PORT_FORWARDS, PortForwardState::*};
+    let shared = test_shared(HostModel {
+        sessions: boot().attach_all.sessions,
+        selected: Some(SESSION.into()),
+        views: [(SESSION.into(), terminal_view(SESSION, 1, &[("b", None)]))].into(),
+        ..Default::default()
+    });
+    let startup = Startup {
+        label: "fixture".into(),
+        preferred: None,
+        create: None,
+        block: None,
+        theme: None,
+        ssh_auth_sock: None,
+        prompts_enabled: false,
+        max_api_revision: transport::API_REVISION,
+        ssh_program: Some(PathBuf::new()),
+        tunnel_dir: None,
+    };
+    let report = crate::ports::PortSnapshot::parse(&json!({
+        "ports": (1..=17).map(|port| json!({"port":port,"protocol":"tcp","address":"127.0.0.1"})).collect::<Vec<_>>()
+    }));
+    shared.update(|m| {
+        m.ports.insert("b".into(), report);
+        m.ports.insert(
+            "other".into(),
+            crate::ports::PortSnapshot::parse(&json!({
+                "ports":[{"port":99, "address":"127.0.0.1", "protocol":"tcp"}]
+            })),
+        );
+    });
+    // Dispatch synchronously before any job gets its first poll.
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut manager = forwards::ForwardManager::new("ssh://fixture", &startup, &shared);
+            for remote_port in [0, 99, 1].into_iter().chain(1..=17) {
+                manager.handle(&HostCommand::StartPortForward { remote_port });
+            }
+            let states = || shared.model.lock().unwrap().port_forwards.clone();
+            assert_eq!(
+                states().keys().copied().collect::<Vec<_>>(),
+                (1..=16).collect::<Vec<_>>()
+            );
+            assert_eq!(states().len(), MAX_PORT_FORWARDS);
+            shared.update(|m| {
+                m.selected = None;
+                m.ports.clear();
+            });
+            manager.stop_closed_sessions();
+            assert!(states().values().all(|s| *s == Starting));
+            shared.update(|m| m.sessions.clear());
+            manager.stop_closed_sessions();
+            assert!(states().values().all(|s| *s == Stopping));
+            wait_for(Duration::from_secs(2), || states().is_empty()).await;
+        })
+        .await;
+}
+
+async fn start_forward(host: &HostConnection, port: u16) {
+    wait_for(Duration::from_secs(5), || {
+        host.model.lock().unwrap().ssh_problem == Some(crate::ssh::Problem::AuthFailed)
+    })
+    .await;
+    let report = crate::ports::PortSnapshot::parse(&json!({
+        "ports":[{"port":port, "address":"0.0.0.0", "protocol":"tcp"}]
+    }));
+    {
+        let mut model = host.model.lock().unwrap();
+        model.selected = Some(SESSION.into());
+        model
+            .views
+            .insert(SESSION.into(), terminal_view(SESSION, 1, &[("b", None)]));
+        model.ports.insert("b".into(), report);
+    }
+    host.commands
+        .send(HostCommand::StartPortForward { remote_port: port })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn managed_forward_waits_for_listener_reconnects_on_same_port_and_stops_offline() {
+    use crate::ports::PortForwardState::*;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let remote = occupied.local_addr().unwrap().port();
+    let host = forward_host(root);
+    let state = || {
+        host.model
+            .lock()
+            .unwrap()
+            .port_forwards
+            .get(&remote)
+            .copied()
+    };
+    let limit = Duration::from_secs(6);
+    start_forward(&host, remote).await;
+    wait_for(limit, || root.join("calls").exists()).await;
+    assert_eq!(state(), Some(Starting));
+    std::fs::write(root.join("ready"), "").unwrap();
+    wait_for(limit, || matches!(state(), Some(Active { .. }))).await;
+    let Some(Active { local }) = state() else {
+        unreachable!()
+    };
+    assert_ne!(local, remote);
+    host.commands
+        .send(HostCommand::SshAgent {
+            socket: Some(root.join("new-agent")),
+            wake_auth_retry: false,
+        })
+        .unwrap();
+    std::fs::write(root.join("disconnect"), "").unwrap();
+    wait_for(limit, || {
+        state() == Some(Reconnecting { local, attempt: 1 })
+    })
+    .await;
+    wait_for(limit, || state() == Some(Active { local })).await;
+    let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+    for (line, agent) in calls.lines().zip(["agent", "new-agent"]) {
+        let (args, socket): (Vec<String>, PathBuf) = serde_json::from_str(line).unwrap();
+        assert_eq!(socket, root.join(agent));
+        assert!(args.ends_with(&[
+            "-N".into(),
+            "-T".into(),
+            "-o".into(),
+            "ExitOnForwardFailure=yes".into(),
+            "-o".into(),
+            "GatewayPorts=no".into(),
+            "-o".into(),
+            "ForkAfterAuthentication=no".into(),
+            "-L".into(),
+            format!("127.0.0.1:{local}:127.0.0.1:{remote}"),
+            "--".into(),
+            "dev@box".into()
+        ]));
+        assert!(args.windows(2).any(|pair| pair == ["-p", "2222"]));
+        assert!(args.contains(&"StrictHostKeyChecking=yes".into()));
+        assert!(!args.iter().any(|s| s.contains("IdentityAgent")));
+    }
+    host.commands
+        .send(HostCommand::StopPortForward {
+            remote_port: remote,
+        })
+        .unwrap();
+    wait_for(limit, || state().is_none()).await;
+    std::net::TcpListener::bind(("127.0.0.1", local)).unwrap();
+}
+
+#[tokio::test]
+async fn managed_forward_can_change_ports_before_first_active_listener() {
+    use crate::{ports::PortForwardState::*, ssh::forward::Forward};
+    use std::{cell::RefCell, net::TcpListener};
+    use tokio::sync::{oneshot, watch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let program = crate::ssh::fake_tool::write(&root.join("ssh"), FORWARD_SSH);
+    std::fs::write(root.join("transient"), "").unwrap();
+    let preferred = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let remote = preferred.local_addr().unwrap().port();
+    let (_agent, agent) = watch::channel(None);
+    let (stop, stopped) = oneshot::channel();
+    let stop = std::cell::Cell::new(Some(stop));
+    let occupied = RefCell::new(None);
+    let forward = Forward {
+        target: crate::ssh::Target::parse("ssh://fixture").unwrap().unwrap(),
+        program,
+        agent,
+        remote,
+    };
+    let report = |state| match state {
+        Reconnecting { local, attempt: 1 } => {
+            // Claim the first candidate synchronously, before the retry can start.
+            let listener = TcpListener::bind(("127.0.0.1", local)).unwrap();
+            occupied.replace(Some(listener));
+            std::fs::write(root.join("ready"), "").unwrap();
+        }
+        Active { local } => {
+            let first = occupied.borrow();
+            assert_ne!(local, first.as_ref().unwrap().local_addr().unwrap().port());
+            stop.take().unwrap().send(()).unwrap();
+        }
+        other => panic!("unexpected forward state: {other:?}"),
+    };
+    let result = tokio::time::timeout(Duration::from_secs(6), forward.run(stopped, report))
+        .await
+        .unwrap();
+    assert_eq!(result, None);
+}
+
+#[tokio::test]
+async fn managed_forward_reports_a_taken_reconnect_port_and_stop_all_reaps_the_rest() {
+    use crate::ports::PortForwardState::*;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let host = forward_host(root);
+    let limit = Duration::from_secs(6);
+    let states = || host.model.lock().unwrap().port_forwards.clone();
+    std::fs::write(root.join("ready"), "").unwrap();
+    start_forward(&host, 80).await;
+    wait_for(limit, || matches!(states().get(&80), Some(Active { .. }))).await;
+    let Active { local } = states()[&80] else {
+        unreachable!()
+    };
+    std::fs::write(root.join("disconnect"), "").unwrap();
+    wait_for(limit, || {
+        matches!(states().get(&80), Some(Reconnecting { .. }))
+    })
+    .await;
+    let _occupied = std::net::TcpListener::bind(("127.0.0.1", local)).unwrap();
+    wait_for(limit, || {
+        states().get(&80)
+            == Some(&Failed {
+                reason: "Local port in use",
+            })
+    })
+    .await;
+    for port in [81, 82] {
+        start_forward(&host, port).await;
+        wait_for(limit, || matches!(states().get(&port), Some(Active { .. }))).await;
+    }
+    let running = states();
+    host.commands
+        .send(HostCommand::StopAllPortForwards)
+        .unwrap();
+    wait_for(limit, || states().len() == 1).await;
+    assert!(matches!(states().get(&80), Some(Failed { .. })));
+    for port in [81, 82] {
+        let Active { local } = running[&port] else {
+            unreachable!()
+        };
+        std::net::TcpListener::bind(("127.0.0.1", local)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn managed_forward_rejects_early_exit_retries_bind_and_reaps_on_host_exit() {
+    use crate::ports::PortForwardState::*;
+    for fast_exit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let host = forward_host(root);
+        let remote = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let state = || {
+            host.model
+                .lock()
+                .unwrap()
+                .port_forwards
+                .get(&remote)
+                .copied()
+        };
+        let limit = Duration::from_secs(6);
+        std::fs::write(root.join("reject"), "").unwrap();
+        start_forward(&host, remote).await;
+        wait_for(limit, || matches!(state(), Some(Failed { .. }))).await;
+        assert_eq!(
+            state(),
+            Some(Failed {
+                reason: "SSH host key rejected"
+            })
+        );
+        std::fs::remove_file(root.join("reject")).unwrap();
+        std::fs::write(root.join("conflict"), "").unwrap();
+        std::fs::write(root.join("ready"), "").unwrap();
+        host.model.lock().unwrap().ports.clear();
+        host.commands
+            .send(HostCommand::StartPortForward {
+                remote_port: remote,
+            })
+            .unwrap();
+        wait_for(limit, || matches!(state(), Some(Active { .. }))).await;
+        let Some(Active { local }) = state() else {
+            unreachable!()
+        };
+        assert_eq!(
+            std::fs::read_to_string(root.join("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        let id = Arc::as_ptr(&host.model) as usize;
+        if fast_exit {
+            shut_down_hosts_where(|h| h == id);
+        } else {
+            drop(host);
+        }
+        assert!(wait_until(Duration::from_secs(2), |running| !running.contains(&id)));
+        std::net::TcpListener::bind(("127.0.0.1", local)).unwrap();
+    }
+}
+
 fn spawn_with_fake_ssh(
     endpoint: &str,
     ssh_program: PathBuf,

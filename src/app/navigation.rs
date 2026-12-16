@@ -25,6 +25,8 @@ pub struct Pending {
     pub remote: bool,
     /// The exact history occurrence to restore, remapped together with the cursor.
     origin: usize,
+    /// The host to restore even when it did not have a loaded visit.
+    origin_host: Option<HostId>,
 }
 
 #[derive(Default)]
@@ -70,9 +72,6 @@ impl History {
     }
 
     fn retain(&mut self, valid: impl Fn(&Visit) -> bool) {
-        if self.pending.as_ref().is_some_and(|p| !valid(&p.visit)) {
-            self.cancel();
-        }
         let old = self.cursor;
         let old_origin = self.origin();
         let mut kept = Vec::new();
@@ -119,6 +118,37 @@ impl Workspace {
     }
 
     pub fn observe_navigation(&mut self) {
+        if let Some(pending) = &self.navigation.pending {
+            let (host, id) = (pending.visit.host, pending.id);
+            let target = self.hosts.iter().find(|h| h.id == host);
+            let result = target
+                .and_then(|h| h.model.navigation_result)
+                .filter(|(request, _)| *request == id);
+            match result {
+                Some((_, false)) => {
+                    self.cancel_navigation();
+                    self.link_navigation_ended(host, id, false);
+                }
+                // The worker has applied the visit. Even if focus moved meanwhile,
+                // this request is finished, not waiting to time out.
+                Some((_, true)) => {
+                    self.navigation.pending = None;
+                    self.link_navigation_ended(host, id, true);
+                }
+                None if target.is_none_or(|h| {
+                    !h.model
+                        .sessions
+                        .iter()
+                        .any(|s| s.session_id == pending.visit.session)
+                }) =>
+                {
+                    self.cancel_navigation();
+                    self.link_navigation_ended(host, id, false);
+                }
+                // A cached view can lag the worker; only prune closed tabs from past visits.
+                None => {}
+            }
+        }
         let hosts = &self.hosts;
         // Sessions establish validity even when reconnect empties the view cache.
         // A loaded view also lets us prune closed windows and dedupe their neighbours.
@@ -134,21 +164,9 @@ impl Workspace {
                     })
             })
         });
-        if let Some(pending) = &self.navigation.pending {
-            let result = hosts
-                .iter()
-                .find(|h| h.id == pending.visit.host)
-                .and_then(|h| h.model.navigation_result);
-            match result {
-                Some((id, false)) if id == pending.id => self.cancel_navigation(),
-                // The worker has applied the visit. Even if focus moved meanwhile,
-                // this request is finished, not waiting to time out.
-                Some((id, true)) if id == pending.id => self.navigation.pending = None,
-                // Neither an unrelated notice nor a stale view acknowledges our request.
-                _ => return,
-            }
-        }
-        if let Some(visit) = self.current_visit() {
+        if self.navigation.pending.is_none()
+            && let Some(visit) = self.current_visit()
+        {
             self.navigation.observe(visit);
         }
     }
@@ -182,12 +200,12 @@ impl Workspace {
         // host's previously selected tab and truncate Forward as if we visited it.
         let origin = self
             .navigation
-            .entries
-            .get(self.navigation.origin())
-            .cloned();
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.origin_host);
         self.navigation.cancel();
         if !self.slots.in_workspace()
-            && let Some(host) = origin.and_then(|v| self.host_index(v.host))
+            && let Some(host) = origin.and_then(|id| self.host_index(id))
             && host != self.active
         {
             self.active = host;
@@ -242,6 +260,10 @@ impl Workspace {
         self.cancel_rearrange();
         self.navigation.serial += 1;
         let now = Instant::now();
+        let origin_host = self.navigation.pending.as_ref().map_or_else(
+            || self.hosts.get(self.active).map(|h| h.id),
+            |pending| pending.origin_host,
+        );
         self.navigation.pending = Some(Pending {
             visit,
             id: self.navigation.serial,
@@ -249,6 +271,7 @@ impl Workspace {
             dispatch_at: defer.then_some(now + SETTLE),
             remote: self.remote_dispatch.is_some(),
             origin,
+            origin_host,
         });
         if defer {
             tx.wake_after(SETTLE);
@@ -583,6 +606,7 @@ mod tests {
             dispatch_at: None,
             remote: false,
             origin: 2,
+            origin_host: Some(HostId(0)),
         });
         h.observe(visit("c"));
         assert!(h.pending.is_some());
@@ -627,6 +651,7 @@ mod tests {
                     dispatch_at: None,
                     remote: false,
                     origin,
+                    origin_host: Some(HostId(0)),
                 });
                 h.retain(|v| v.window.as_deref() != Some("gone"));
                 assert_eq!(h.cursor, [0, 0, 0, 1, 2][cursor]);

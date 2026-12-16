@@ -1,14 +1,27 @@
-//! QR Code Model 2, byte mode, level M, versions 1–10 (ISO/IEC 18004).
+//! QR Code Model 2, byte mode, level M, versions 1–20 (ISO/IEC 18004).
 //! No ECI, structured append, drawing or quiet zone; callers add four light modules.
 use std::fmt;
 
 /// A square symbol, in row-major order. Coordinates exclude the quiet zone.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Symbol {
     size: usize,
     modules: Vec<bool>,
 }
+impl fmt::Debug for Symbol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Symbol(<redacted>)")
+    }
+}
+impl Drop for Symbol {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 impl Symbol {
+    fn clear(&mut self) {
+        self.modules.fill(false);
+    }
     pub fn size(&self) -> usize {
         self.size
     }
@@ -21,14 +34,14 @@ impl Symbol {
 pub struct TooLong;
 impl fmt::Display for TooLong {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("QR byte input exceeds version 10-M capacity (213 bytes)")
+        f.write_str("QR byte input exceeds version 20-M capacity (666 bytes)")
     }
 }
 impl std::error::Error for TooLong {}
 
 // Total codewords, ECC codewords per block, number of blocks. Short blocks precede
 // long blocks; long blocks have exactly one extra data codeword (Table 9).
-const BLOCKS: [(usize, usize, usize); 10] = [
+const BLOCKS: [(usize, usize, usize); 20] = [
     (26, 10, 1),
     (44, 16, 1),
     (70, 26, 1),
@@ -39,6 +52,16 @@ const BLOCKS: [(usize, usize, usize); 10] = [
     (242, 22, 4),
     (292, 22, 5),
     (346, 26, 5),
+    (404, 30, 5),
+    (466, 22, 8),
+    (532, 22, 9),
+    (581, 24, 9),
+    (655, 24, 10),
+    (733, 28, 10),
+    (815, 28, 11),
+    (901, 26, 13),
+    (991, 26, 14),
+    (1085, 26, 16),
 ];
 
 /// Encode the smallest version that fits. Empty byte strings are supported.
@@ -47,10 +70,10 @@ pub fn encode(bytes: &[u8]) -> Result<Symbol, TooLong> {
 }
 
 fn encode_mask(bytes: &[u8], forced: Option<u8>) -> Result<(Symbol, u8), TooLong> {
-    if bytes.len() > 213 {
+    if bytes.len() > 666 {
         return Err(TooLong);
     }
-    let version = (1..=10)
+    let version = (1..=20)
         .find(|&v| {
             let (total, ecc, blocks) = BLOCKS[v - 1];
             4 + if v < 10 { 8 } else { 16 } + bytes.len() * 8 <= (total - ecc * blocks) * 8
@@ -251,6 +274,16 @@ impl Builder {
             8 => &[6, 24, 42],
             9 => &[6, 26, 46],
             10 => &[6, 28, 50],
+            11 => &[6, 30, 54],
+            12 => &[6, 32, 58],
+            13 => &[6, 34, 62],
+            14 => &[6, 26, 46, 66],
+            15 => &[6, 26, 48, 70],
+            16 => &[6, 26, 50, 74],
+            17 => &[6, 30, 54, 78],
+            18 => &[6, 30, 56, 82],
+            19 => &[6, 30, 58, 86],
+            20 => &[6, 34, 62, 90],
             _ => unreachable!(),
         };
         for (iy, &y) in centers.iter().enumerate() {

@@ -18,6 +18,20 @@ pub const MAX_PORTS_PER_BLOCK: usize = 256;
 /// Maximum listening ports kept across all blocks on a single host connection.
 pub const MAX_PORTS_PER_HOST: usize = 4096;
 
+pub const MAX_PORT_FORWARDS: usize = 16;
+
+/// Local to one saved host, independent of the session and Rex connection epoch.
+pub type PortForwardSnapshot = BTreeMap<u16, PortForwardState>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortForwardState {
+    Starting,
+    Active { local: u16 },
+    Reconnecting { local: u16, attempt: usize },
+    Failed { reason: &'static str },
+    Stopping,
+}
+
 const MAX_LABEL_CHARS: usize = 48;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_USER_CHARS: usize = 64;
@@ -184,6 +198,9 @@ impl HostLocality {
 pub struct PortEntry {
     pub port: u16,
     pub address: PortAddress,
+    // Display and clipboard policy normalize IPv4-mapped IPv6. A managed
+    // forward needs a report of the IPv4 bind itself.
+    reported_ipv4: bool,
     /// Validated RFC 3339 timestamp when first observed by Rex (tooltip-only metadata).
     pub first_seen_at: Option<String>,
     /// Positive PID holding the socket, when Rex could identify it.
@@ -279,6 +296,7 @@ impl PortSnapshot {
                 let key = (entry.port, entry.address.canonical());
                 match dedup.get_mut(&key) {
                     Some(existing) => {
+                        existing.reported_ipv4 |= entry.reported_ipv4;
                         if existing.pid.is_none() && entry.pid.is_some() {
                             existing.pid = entry.pid;
                             if entry.first_seen_at.is_some() {
@@ -355,6 +373,7 @@ fn parse_port_entry(item: &Value) -> Option<PortEntry> {
     Some(PortEntry {
         port,
         address,
+        reported_ipv4: raw_address.trim().parse::<std::net::Ipv4Addr>().is_ok(),
         first_seen_at,
         pid,
     })
@@ -502,6 +521,41 @@ pub fn copy_address(address: &PortAddress, port: u16) -> String {
     }
 }
 
+/// Managed forwards always connect to 127.0.0.1 on the SSH host.
+pub fn managed_forward_target(endpoint: &str, entry: &PortEntry) -> Option<crate::ssh::Target> {
+    use std::net::Ipv4Addr;
+    if entry.port == 0
+        || !entry.reported_ipv4
+        || !matches!(
+            entry.address,
+            PortAddress::Ip {
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST | Ipv4Addr::UNSPECIFIED),
+                zone: None
+            }
+        )
+    {
+        return None;
+    }
+    let target = crate::ssh::Target::parse(endpoint).ok()??;
+    let destination = target.destination();
+    if destination.is_empty() || destination.chars().any(has_control_or_bidi) {
+        return None;
+    }
+    Some(target)
+}
+
+pub fn preferred_local_port(remote: u16) -> u16 {
+    if remote < 1024 {
+        10_000 + remote
+    } else {
+        remote
+    }
+}
+
+pub fn forwarded_url(local: u16) -> Option<String> {
+    (local != 0).then(|| format!("http://127.0.0.1:{local}"))
+}
+
 /// Safe `ssh -N -L ...` port-forwarding command for an `ssh://` host endpoint.
 ///
 /// Returns `None` for non-`ssh://` endpoints, malformed SSH endpoints, zoned addresses,
@@ -525,11 +579,7 @@ pub fn ssh_forward_command(endpoint: &str, address: &PortAddress, port: u16) -> 
     if destination.is_empty() || destination.chars().any(has_control_or_bidi) {
         return None;
     }
-    let local_port: u32 = if port < 1024 {
-        10_000 + u32::from(port)
-    } else {
-        u32::from(port)
-    };
+    let local_port = preferred_local_port(port);
     let forward_spec = format!("{local_port}:{bind_target}:{port}");
     // Quote IPv6 bracketed specs so shells such as zsh do not attempt globbing.
     let forward_arg = if forward_spec.contains(['[', ']']) {

@@ -114,11 +114,68 @@ impl Workspace {
         &mut self,
         now: std::time::Instant,
     ) -> (bool, Option<std::time::Duration>) {
-        let visible = self.settings_page() == super::panel::SettingsSection::Server
+        let visible = (self.settings_page() == super::panel::SettingsSection::Server
             && self
                 .panel
                 .as_ref()
-                .is_some_and(|p| matches!(p.kind, super::panel::PanelKind::Settings));
+                .is_some_and(|p| matches!(p.kind, super::panel::PanelKind::Settings)))
+            || self
+                .panel
+                .as_ref()
+                .is_some_and(|p| matches!(p.kind, super::panel::PanelKind::PairingSheet(_)));
+        let watch = if visible {
+            self.hosts.get(self.active).and_then(|h| {
+                let active = h.model.connected
+                    && h.model
+                        .server_info
+                        .process
+                        .reported()
+                        .and_then(|p| p.pairing.as_ref())
+                        .is_some_and(|p| {
+                            p.open_until
+                                .as_deref()
+                                .and_then(|t| {
+                                    rex_rune::connection::pairing::remaining(
+                                        t,
+                                        std::time::SystemTime::now(),
+                                    )
+                                })
+                                .is_some()
+                        });
+                active.then_some((h.id, h.model.connection_epoch))
+            })
+        } else {
+            None
+        };
+        let previous = self.pairing_watch;
+        if previous != watch {
+            if let Some((id, epoch)) = previous
+                && let Some(index) = self.hosts.iter().position(|h| h.id == id)
+            {
+                self.send(
+                    index,
+                    rex_rune::connection::HostCommand::WatchPairing {
+                        epoch,
+                        enabled: false,
+                    },
+                );
+            }
+            if let Some((id, epoch)) = watch
+                && let Some(index) = self.hosts.iter().position(|h| h.id == id)
+            {
+                self.send(
+                    index,
+                    rex_rune::connection::HostCommand::WatchPairing {
+                        epoch,
+                        enabled: true,
+                    },
+                );
+            }
+            self.pairing_watch = watch;
+            if let Some(panel) = self.panel.as_mut() {
+                panel.server_refresh = None;
+            }
+        }
         let Some(panel) = self.panel.as_mut() else {
             return (false, None);
         };
@@ -126,12 +183,13 @@ impl Workspace {
             panel.server_refresh = None;
             return (false, None);
         }
+        let cadence = if watch.is_some() { 1 } else { 60 };
         let deadline = panel
             .server_refresh
-            .get_or_insert(now + std::time::Duration::from_secs(60));
+            .get_or_insert(now + std::time::Duration::from_secs(cadence));
         let changed = now >= *deadline;
         if changed {
-            *deadline = now + std::time::Duration::from_secs(60);
+            *deadline = now + std::time::Duration::from_secs(cadence);
         }
         (changed, Some(deadline.saturating_duration_since(now)))
     }
@@ -347,6 +405,7 @@ pub fn section(s: &Workspace) -> El {
     let info = &model.server_info;
     let current = summary(s);
     let p_missing = absent(&info.process, model.connected);
+    let pairing = super::server_pairing::section(s, model, &saved.endpoint);
     let tailscale =
         super::server_tailscale::section(s, model, &saved.label, &saved.endpoint, p_missing);
     let build = info.build.reported();
@@ -450,5 +509,5 @@ pub fn section(s: &Workspace) -> El {
             ),
         ],
     );
-    page([current, tailscale, build, process_rows, listeners])
+    page([current, pairing, tailscale, build, process_rows, listeners])
 }

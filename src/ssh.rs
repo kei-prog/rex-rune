@@ -18,6 +18,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub mod agent;
+pub(crate) mod forward;
 pub mod hostkey;
 pub mod install;
 pub mod setup;

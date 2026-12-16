@@ -3,6 +3,75 @@ use serde_json::json;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[test]
+fn managed_forwards_only_reach_ipv4_loopback_over_valid_ssh() {
+    let ssh = "ssh://user@box:2222/socket";
+    let mut entry = PortEntry {
+        port: 80,
+        address: PortAddress::parse("127.0.0.1"),
+        reported_ipv4: true,
+        pid: None,
+        first_seen_at: None,
+    };
+    for endpoint in [
+        "unix:///socket",
+        "http://box",
+        "https://box",
+        "ws://box",
+        "wss://box",
+        "ssh://-bad",
+        "ssh://box:0",
+        "ssh://user\u{7f}@box",
+        "ssh://user@bo\u{202e}x",
+    ] {
+        assert!(managed_forward_target(endpoint, &entry).is_none());
+        assert!(ssh_forward_command(endpoint, &entry.address, entry.port).is_none());
+    }
+    for addr in ["127.0.0.1", "0.0.0.0"] {
+        entry.address = PortAddress::parse(addr);
+        let target = managed_forward_target(ssh, &entry).unwrap();
+        assert_eq!(target.destination(), "user@box");
+        assert_eq!(target.port, Some(2222));
+    }
+    entry.port = 0;
+    assert!(managed_forward_target(ssh, &entry).is_none());
+    entry.port = 8080;
+    for addr in [
+        "::",
+        "::1",
+        "fe80::1%eth0",
+        "127.0.0.2",
+        "192.0.2.3",
+        "invalid",
+    ] {
+        entry.address = PortAddress::parse(addr);
+        assert!(managed_forward_target(ssh, &entry).is_none());
+    }
+    assert_eq!(
+        [1, 80, 1023, 1024, 65535].map(preferred_local_port),
+        [10001, 10080, 11023, 1024, 65535]
+    );
+    assert_eq!(forwarded_url(0), None);
+    let mapped = json!({"port":80, "protocol":"tcp", "address":"::ffff:127.0.0.1"});
+    let literal = json!({"port":80, "protocol":"tcp", "address":"127.0.0.1"});
+    for rows in [
+        vec![&mapped],
+        vec![&mapped, &literal],
+        vec![&literal, &mapped],
+    ] {
+        let report = PortSnapshot::parse(&json!({"ports":rows}));
+        assert_eq!(report.ports.len(), 1);
+        assert_eq!(
+            managed_forward_target(ssh, &report.ports[0]).is_some(),
+            rows.len() == 2
+        );
+    }
+    assert_eq!(
+        forwarded_url(10080).as_deref(),
+        Some("http://127.0.0.1:10080")
+    );
+}
+
+#[test]
 fn status_parsing_and_unsupported_forces_empty_list() {
     assert_eq!(PortsStatus::parse(Some("ok")), PortsStatus::Ok);
     assert_eq!(PortsStatus::parse(Some("partial")), PortsStatus::Partial);

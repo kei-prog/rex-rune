@@ -1,6 +1,8 @@
 //! Cached Server facts, privacy, navigation and read-only behavior.
 #[path = "server_controls_tests.rs"]
 mod controls;
+#[path = "server_pairing_tests.rs"]
+mod pairing;
 #[path = "server_tailscale_tests.rs"]
 mod tailscale;
 use super::pane_verb_tests::{Camera, framed_terminal, rect};
@@ -45,6 +47,7 @@ fn reported(version: &str) -> ServerInfo {
                 }),
                 ..Default::default()
             }),
+            pairing: None,
         }),
         tailscale_stale: false,
     }
@@ -743,7 +746,7 @@ fn pair_code_copy_and_text_hold_exactly_the_same_sanitized_address_and_return() 
 #[test]
 fn pair_too_long_keeps_full_selectable_text_without_a_code() {
     let _families = rune::text::with_families("Inter", "Inter");
-    let address = format!("https://build.tail1234.ts.net/{}", "a".repeat(220));
+    let address = format!("https://build.tail1234.ts.net/{}", "a".repeat(700));
     let mut ws = fixture();
     pair_report(&mut ws, 0, "available", &address);
     let mut rt = open(ws, (640., 480.));

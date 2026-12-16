@@ -71,11 +71,14 @@ pub fn verdict(method: &str, args: Option<&Value>) -> Verdict {
     let refused = match name.as_str() {
         "" => true,
         "session.attach" | "session.attach_all" | "session.bootstrap" | "session.detach" => true,
-        "server.stop" | "server.tailscale" | "hosts.put" | "hosts.remove" => true,
+        "server.stop" | "server.tailscale" | "server.pairing" | "hosts.put" | "hosts.remove" => {
+            true
+        }
         name => {
             name.starts_with("client.")
                 || name.starts_with("data.")
                 || name.starts_with("server.tailscale.")
+                || name.starts_with("server.pairing.")
         }
     };
     if refused {

@@ -1145,7 +1145,12 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     }
     if let Some(ports) = &ports {
         surface = surface
-            .children(ports.remote.as_deref().map(super::ports::coverage_line))
+            .children(
+                ports
+                    .remote
+                    .as_deref()
+                    .map(|label| super::ports::remote_line(s, label)),
+            )
             .children(ports.partial.then(super::ports::partial_line))
             .children(ports.limits.map(super::ports::coverage_line))
             .child(hairline().key("ports-preamble-rule"));
@@ -1177,7 +1182,13 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             .child(footer.px(0.).py(0.));
     }
     if let Some(ports) = &ports {
-        surface = surface.child(super::ports::ports_footer(ports));
+        let selected = panel.row.as_ref().and_then(|(_, id)| {
+            entries
+                .iter()
+                .find(|e| e.id.as_deref() == Some(id))
+                .and_then(|e| e.port.as_ref())
+        });
+        surface = surface.child(super::ports::ports_footer(ports, selected));
     }
     if let Some(resume) = &resume {
         surface = surface

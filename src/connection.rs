@@ -26,8 +26,10 @@ pub mod clipboard;
 pub mod directory;
 pub mod downloads;
 pub mod focus_history;
+mod forwards;
 pub mod hosts;
 mod input;
+pub mod pairing;
 pub mod ports;
 mod prefetch;
 mod program_resume;
@@ -159,6 +161,18 @@ pub struct Options {
     /// Check signed release metadata for updates and exit (0 = up to date, 10 = update available, 1 = error).
     #[arg(long)]
     pub check_update: bool,
+    /// Open a `rex://session` link: a session, or one of its tabs, on a saved host. A Rex
+    /// Rune window already open on this display takes it instead of a new one (Linux).
+    #[arg(
+        value_name = "URL",
+        conflicts_with_all = [
+            "endpoint", "session", "block", "new", "exec", "dir", "title", "hold", "check_update"
+        ]
+    )]
+    pub link: Option<String>,
+    /// The link, read (`Options::try_from_arguments`).
+    #[arg(skip)]
+    pub session_link: Option<crate::session_link::SessionLink>,
     /// Rune's own flags (`--snap out.png`, `--tree`, `--script steps.json`), after `--`.
     #[arg(last = true, hide = true)]
     pub rune: Vec<String>,
@@ -210,6 +224,17 @@ impl Options {
                     })
                 })
                 .collect::<std::result::Result<_, _>>()?;
+        }
+        if let Some(link) = &options.link {
+            // Said without the link: a pairing link carries a secret, and none is repeated.
+            let parsed = crate::session_link::parse(link).map_err(|refusal| {
+                clap::Error::raw(
+                    clap::error::ErrorKind::ValueValidation,
+                    format!("{refusal}\n"),
+                )
+                .with_cmd(&command)
+            })?;
+            options.session_link = Some(parsed);
         }
         Ok(options)
     }
@@ -737,6 +762,10 @@ pub struct HostModel {
     pub tailscale_in_flight: bool,
     /// The last built-in Tailscale change's outcome on this connection, for Server settings.
     pub tailscale_result: Option<String>,
+    pub pairing_in_flight: bool,
+    pub pairing_result: Option<String>,
+    pub pairing_link: Option<pairing::PairingLink>,
+    pub pairing_symbol: Option<crate::qr::Symbol>,
     /// How long a Tailscale change waits for its reply, when a test shortens it.
     #[cfg(test)]
     pub tailscale_timeout: Option<Duration>,
@@ -818,6 +847,8 @@ pub struct HostModel {
     pub shared_writes: Vec<hosts::WriteResult>,
     /// Listening TCP ports last read or reported for each terminal block in a held view.
     pub ports: HashMap<String, crate::ports::PortSnapshot>,
+    /// This client's SSH forwards, keyed by remote port. Survives control reconnects.
+    pub port_forwards: crate::ports::PortForwardSnapshot,
     /// Terminal blocks with an on-demand `com.superlogical.terminal.ports` read in flight or queued.
     pub ports_reading: HashSet<String>,
     /// Monotonic count of completed `com.superlogical.terminal.ports` reads on this connection.
@@ -1230,6 +1261,31 @@ pub enum HostCommand {
         epoch: u64,
         action: tailscale::TailscaleAction,
     },
+    OpenPairing {
+        epoch: u64,
+    },
+    ClosePairing {
+        epoch: u64,
+    },
+    ConfirmPairing {
+        epoch: u64,
+        device_id: String,
+    },
+    RejectPairing {
+        epoch: u64,
+        device_id: String,
+    },
+    RemovePairedDevice {
+        epoch: u64,
+        device_id: String,
+    },
+    WatchPairing {
+        epoch: u64,
+        enabled: bool,
+    },
+    ForgetPairingLink {
+        epoch: u64,
+    },
     PerformReply {
         epoch: u64,
         call_id: String,
@@ -1270,6 +1326,14 @@ pub enum HostCommand {
         epoch: u64,
         session: String,
     },
+    /// Local operations only. None of these go on the Rex connection.
+    StartPortForward {
+        remote_port: u16,
+    },
+    StopPortForward {
+        remote_port: u16,
+    },
+    StopAllPortForwards,
     /// Open or close on-demand Program Resume inspection on this epoch (API 24+).
     /// Only the selected foreground session is eligible for reads.
     WatchProgramResume {
@@ -3166,6 +3230,7 @@ async fn run_host(
     sender: flume::Sender<HostCommand>,
     shared: &Shared,
 ) -> Result<()> {
+    let mut forwards = forwards::ForwardManager::new(&configured, &startup, shared);
     let Startup {
         mut preferred,
         mut create,
@@ -3199,7 +3264,7 @@ async fn run_host(
             let endpoint = match &ssh {
                 Some(target) => {
                     shared.status("Connecting over SSH…", false);
-                    let opened = {
+                    let opening = async {
                         #[cfg(test)]
                         if ssh_program.is_some() || tunnel_dir.is_some() {
                             crate::ssh::Tunnel::open_with(
@@ -3209,14 +3274,27 @@ async fn run_host(
                                     .map_or(std::ffi::OsStr::new("ssh"), std::path::Path::as_os_str),
                                 ssh_auth_sock.as_deref(),
                                 tunnel_dir.as_deref(),
-                            )
-                            .await?
+                            ).await
                         } else {
-                            crate::ssh::Tunnel::open(target, ssh_auth_sock.as_deref()).await?
+                            crate::ssh::Tunnel::open(target, ssh_auth_sock.as_deref()).await
                         }
                         #[cfg(not(test))]
                         {
-                            crate::ssh::Tunnel::open(target, ssh_auth_sock.as_deref()).await?
+                            crate::ssh::Tunnel::open(target, ssh_auth_sock.as_deref()).await
+                        }
+                    };
+                    tokio::pin!(opening);
+                    // A stalled SSH login must not hold up Stop on a live forward.
+                    let opened = loop {
+                        tokio::select! {
+                            result = &mut opening => break result?,
+                            command = commands.recv_async(), if forwards.has_jobs() => {
+                                let Ok(command) = command else { return Ok(true) };
+                                if matches!(command, HostCommand::Shutdown) { return Ok(true); }
+                                if !forwards.handle(&command) {
+                                    deferred_commands.push_back(command);
+                                }
+                            }
                         }
                     };
                     let local = opened.endpoint().to_owned();
@@ -3264,6 +3342,11 @@ async fn run_host(
                 // where the last one left things.
                 m.tailscale_in_flight = false;
                 m.tailscale_result = None;
+                if let Some(link) = &m.pairing_link { link.clear(); }
+                m.pairing_link = None;
+                m.pairing_symbol = None;
+                m.pairing_in_flight = false;
+                m.pairing_result = None;
                 m.views.clear();
                 m.background_views.clear();
                 m.attached.clear();
@@ -3299,6 +3382,7 @@ async fn run_host(
                 .map_or_else(tailscale::Writer::default, tailscale::Writer::with_timeout);
             #[cfg(not(test))]
             let mut tailscale_change = tailscale::Writer::default();
+            let mut pairing_change = pairing::Writer::default();
             let mut inputs = input::Queue::new(shared.model.lock().expect("host model").rtt.clone());
             let mut busy_since = Some(Instant::now());
             let bundle_tickets = control.welcome().api_revision >= BOOTSTRAP_DATA_TICKETS_MIN_API_REVISION;
@@ -3413,6 +3497,9 @@ async fn run_host(
                 if !exclusive && tailscale_change.reread_due() {
                     tailscale_change.reread(&mut control, &mut server_reads).await?;
                 }
+                if !exclusive {
+                    pairing_change.poll(&mut control, &mut server_reads, shared).await?;
+                }
                 if metadata_due && !exclusive && inputs.in_flight() == 0 {
                     declare_themes(&mut control, shared, &mut state, &workers, theme.as_ref(), &mut deferred_events).await?;
                     query_activity(&mut control, shared, &mut state, &mut deferred_events).await?;
@@ -3513,6 +3600,7 @@ async fn run_host(
                 let blocked_front = !queued_ready && !deferred_commands.is_empty();
                 tokio::select! {
                     _ = expiry.tick() => {
+                        forwards.stop_closed_sessions();
                         shared.wake.flush_due();
                         state.prompts.expire(shared);
                         if exclusive { continue; }
@@ -3699,6 +3787,9 @@ async fn run_host(
                     finished = tailscale_change.finished(), if tailscale_change.in_flight() => {
                         tailscale_change.settle(shared, finished);
                     }
+                    finished = pairing_change.finished(), if pairing_change.in_flight() => {
+                        pairing_change.settle(shared, finished);
+                    }
                     reply = hosts_reads.finished(), if !exclusive && hosts_reads.in_flight() => hosts::record(shared, reply),
                     _ = directory_reads.finished(shared), if !exclusive && directory_reads.in_flight() => {}
                     _ = session_close_checks.finished(shared), if session_close_checks.in_flight() => {}
@@ -3804,6 +3895,7 @@ async fn run_host(
                         // gone must not send the worker into a reconnect.
                         let Ok(mut command) = command else { let _ = control.close().await; return Ok(true); };
                         if matches!(command, HostCommand::Shutdown) { let _ = control.close().await; return Ok(true); }
+                        if forwards.handle(&command) { continue; }
                         if matches!(command, HostCommand::Reconnect) { return Ok(false); }
                         if let HostCommand::Prompts(enabled) = command {
                             prompts_enabled = enabled;
@@ -3843,6 +3935,16 @@ async fn run_host(
                                 );
                                 metadata_due = true;
                             }
+                            continue;
+                        }
+                        if let HostCommand::ForgetPairingLink { epoch } = command {
+                            let live_epoch = shared.model.lock().expect("host model").connection_epoch;
+                            if epoch == live_epoch { pairing_change.forget(shared); }
+                            continue;
+                        }
+                        if let HostCommand::WatchPairing { epoch, enabled } = command {
+                            let live_epoch = shared.model.lock().expect("host model").connection_epoch;
+                            if epoch == live_epoch { pairing_change.watch(enabled); }
                             continue;
                         }
                         if exclusive || blocked_front || !inputs.admits(&command, shared) {
@@ -4052,6 +4154,18 @@ async fn run_host(
                         }
                         if let HostCommand::Tailscale { epoch, action } = command {
                             tailscale_change.start(&mut control, shared, epoch, action).await?;
+                            continue;
+                        }
+                        let pairing = match &command {
+                            HostCommand::OpenPairing { epoch } => Some((*epoch, pairing::Action::Open)),
+                            HostCommand::ClosePairing { epoch } => Some((*epoch, pairing::Action::Close)),
+                            HostCommand::ConfirmPairing { epoch, device_id } => Some((*epoch, pairing::Action::Confirm(device_id.clone()))),
+                            HostCommand::RejectPairing { epoch, device_id } => Some((*epoch, pairing::Action::Reject(device_id.clone()))),
+                            HostCommand::RemovePairedDevice { epoch, device_id } => Some((*epoch, pairing::Action::Remove(device_id.clone()))),
+                            _ => None,
+                        };
+                        if let Some((epoch, action)) = pairing {
+                            pairing_change.start(&mut control, &mut server_reads, shared, epoch, action, ssh.is_some() || configured.starts_with("unix://")).await?;
                             continue;
                         }
                         if let HostCommand::ResizeLayer {
@@ -4305,6 +4419,7 @@ async fn run_host(
         }.await;
         tunnel = None;
         tailscale::connection_lost(shared);
+        pairing::connection_lost(shared);
         if matches!(result, Ok(true)) {
             deferred_commands.clear();
             shared.update(|m| {
@@ -4367,6 +4482,9 @@ async fn run_host(
                     }
                 }
             };
+            if forwards.handle(&command) {
+                continue;
+            }
             match command {
                 HostCommand::Shutdown => return Ok(()),
                 HostCommand::Reconnect => retry_now = true,
@@ -4464,6 +4582,15 @@ async fn run_host(
                     m.server_stop_result = m.notice.clone();
                 }),
                 HostCommand::Tailscale { .. } => tailscale::reject(shared, in_backoff),
+                HostCommand::OpenPairing { .. }
+                | HostCommand::ClosePairing { .. }
+                | HostCommand::ConfirmPairing { .. }
+                | HostCommand::RejectPairing { .. }
+                | HostCommand::RemovePairedDevice { .. } => shared.update(|m| {
+                    m.pairing_in_flight = false;
+                    m.pairing_result = Some("Pairing action not sent while disconnected.".into());
+                }),
+                HostCommand::WatchPairing { .. } | HostCommand::ForgetPairingLink { .. } => {},
                 HostCommand::ReloadConfig { .. } => {
                     shared.update(|m| m.config_reloads.push(ConfigReload::NotSent));
                 }
@@ -5674,6 +5801,13 @@ async fn handle_command(
         | HostCommand::StopServer { .. }
         | HostCommand::ReloadConfig { .. }
         | HostCommand::Tailscale { .. }
+        | HostCommand::OpenPairing { .. }
+        | HostCommand::ClosePairing { .. }
+        | HostCommand::ConfirmPairing { .. }
+        | HostCommand::RejectPairing { .. }
+        | HostCommand::RemovePairedDevice { .. }
+        | HostCommand::WatchPairing { .. }
+        | HostCommand::ForgetPairingLink { .. }
         | HostCommand::ResizeLayer { .. }
         | HostCommand::PrefetchViews(_)
         | HostCommand::FetchView { .. }
@@ -5684,6 +5818,9 @@ async fn handle_command(
         | HostCommand::WatchSharedHosts
         | HostCommand::WatchPorts { .. }
         | HostCommand::ReadPorts { .. }
+        | HostCommand::StartPortForward { .. }
+        | HostCommand::StopPortForward { .. }
+        | HostCommand::StopAllPortForwards
         | HostCommand::WatchProgramResume { .. }
         | HostCommand::PutSharedHost { .. }
         | HostCommand::RemoveSharedHost { .. }

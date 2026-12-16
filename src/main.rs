@@ -55,6 +55,11 @@ fn main() -> anyhow::Result<()> {
             recovery_notice.or(Some(app::StartupNotice::Error(notice)))
         }
     };
+    // A `rex://session` link goes to a window already open, if one takes it; a recovery or
+    // migration notice still opens a window of its own to say so.
+    if recovery_notice.is_none() && app::forward_link(&options) {
+        return Ok(());
+    }
     // A quit ends the process inside app::run, where Restart to finish starts the installed
     // client with this launch's overrides (`app::exit`).
     app::run(
