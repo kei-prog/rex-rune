@@ -1,4 +1,5 @@
 //! Ask before closing's "If a program is running" choice at every close that asks (#223).
+use super::mock_rex_tests::MockRex;
 use super::*;
 use crate::app::{panel::PaneAction, tabs::TabAction};
 use rex_rune::{
@@ -555,6 +556,8 @@ struct HoldingRex {
     /// What it answered, in order: each close with the seconds it was held for, each undo as
     /// `restored` or `nothing`, and `sentinel`.
     log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Stopped and joined when this drops (#404).
+    _server: MockRex,
 }
 
 impl HoldingRex {
@@ -562,13 +565,8 @@ impl HoldingRex {
     fn serve() -> Self {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{Message, handshake::server::Response};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let rex = Self {
-            endpoint: format!("http://{}", listener.local_addr().unwrap()),
-            log: Default::default(),
-        };
-        let log = rex.log.clone();
+        let log: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let answered = log.clone();
         let terminal = rex_rune::connection::activity::TERMINAL;
         let view = json!({"session_id": "s", "revision": 1, "active_window_id": "split",
             "windows": [{"window_id": "split", "label": "dev", "focused_block_id": "block:b",
@@ -577,110 +575,106 @@ impl HoldingRex {
                     "after": {"block_id": "block:c"}}},
                 "blocks": [{"block_id": "block:b", "creator_name": terminal},
                     {"block_id": "block:c", "creator_name": terminal}]}]}]});
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
+        let server = MockRex::serve(move |listener| async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(tcp, |_: &_, mut response: Response| {
+                    let name = "rex.control.v1".parse().unwrap();
+                    response
+                        .headers_mut()
+                        .insert("Sec-WebSocket-Protocol", name);
+                    Ok(response)
+                })
+                .await
                 .unwrap();
-            runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let Ok((tcp, _)) = listener.accept().await else {
-                    return;
-                };
-                let mut ws =
-                    tokio_tungstenite::accept_hdr_async(tcp, |_: &_, mut response: Response| {
-                        let name = "rex.control.v1".parse().unwrap();
-                        response
-                            .headers_mut()
-                            .insert("Sec-WebSocket-Protocol", name);
-                        Ok(response)
-                    })
-                    .await
-                    .unwrap();
-                let text = |value: Value| Message::Text(value.to_string().into());
-                let _hello = ws.next().await;
-                let welcome = json!({"type": "welcome", "protocol": "rex.control.v1",
-                    "api_revision": 37, "limits": {"max_message_bytes": 65536},
-                    "client": {"id": "client:test", "reconnect_token": "test-token"}});
-                ws.send(text(welcome)).await.unwrap();
-                let mut held = 0;
-                while let Some(Ok(frame)) = ws.next().await {
-                    let Message::Text(frame) = frame else {
-                        if frame.is_close() {
-                            return;
-                        }
-                        continue;
-                    };
-                    let request: Value = serde_json::from_str(&frame).unwrap();
-                    let method = request["method"].as_str().unwrap_or_default();
-                    let mut said = None;
-                    let answer = match method {
-                        "session.bootstrap" => {
-                            let mut boot = json!(rexrs::api::session::BootstrapResponse {
-                                client_id: "client:test".into(),
-                                ..Default::default()
-                            });
-                            boot["attach_all"] =
-                                json!({"sessions": [{"session_id": "s", "label": "s"}]});
-                            boot["selected_session"] = json!({
-                                "session": {"session_id": "s", "label": "s"},
-                                "view": view.clone()});
-                            Ok(boot)
-                        }
-                        "session.attach" => Ok(json!({"client_id": "client:test", "view": view})),
-                        "session.view" => Ok(view.clone()),
-                        "session.attach_all" => {
-                            Ok(json!({"sessions": [{"session_id": "s", "label": "s"}]}))
-                        }
-                        "block.close" | "session.close_window" | "session.destroy" => {
-                            held += 1;
-                            let secs = &request["payload"]["undoable_for_secs"];
-                            said = Some(format!("{method} {secs}"));
-                            Ok(json!({}))
-                        }
-                        "client.undo_close" if held > 0 => {
-                            held -= 1;
-                            said = Some("client.undo_close restored".into());
-                            Ok(json!({"session_id": "s", "window_id": "split",
-                                "block_id": "block:b"}))
-                        }
-                        "client.undo_close" => {
-                            said = Some("client.undo_close nothing".into());
-                            Err(json!({"code": "not_found", "message": "Nothing to reopen",
-                                "status": 404}))
-                        }
-                        "test.sentinel" => {
-                            said = Some("sentinel".into());
-                            Ok(json!({}))
-                        }
-                        m if m == format!("{terminal}.program_status") => {
-                            Ok(json!({"records": []}))
-                        }
-                        m if m == format!("{terminal}.title") => Ok(json!({"title": "~"})),
-                        m if m == format!("{terminal}.process") => {
-                            Ok(json!({"foreground": {"name": "zsh", "pid": 10}}))
-                        }
-                        _ => Ok(json!({})),
-                    };
-                    let reply = match answer {
-                        Ok(payload) => json!({"type": "response", "id": request["id"],
-                            "seq": 10, "payload": payload}),
-                        Err(error) => json!({"type": "response", "id": request["id"],
-                            "error": error}),
-                    };
-                    // Logged only once answered, so a test waiting for an entry knows the
-                    // worker has the reply.
-                    let sent = ws.send(text(reply)).await;
-                    log.lock()
-                        .unwrap()
-                        .push(said.unwrap_or_else(|| method.to_owned()));
-                    if sent.is_err() {
+            let text = |value: Value| Message::Text(value.to_string().into());
+            let _hello = ws.next().await;
+            let welcome = json!({"type": "welcome", "protocol": "rex.control.v1",
+                "api_revision": 37, "limits": {"max_message_bytes": 65536},
+                "client": {"id": "client:test", "reconnect_token": "test-token"}});
+            ws.send(text(welcome)).await.unwrap();
+            let mut held = 0;
+            while let Some(Ok(frame)) = ws.next().await {
+                let Message::Text(frame) = frame else {
+                    if frame.is_close() {
                         return;
                     }
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&frame).unwrap();
+                let method = request["method"].as_str().unwrap_or_default();
+                let mut said = None;
+                let answer = match method {
+                    "session.bootstrap" => {
+                        let mut boot = json!(rexrs::api::session::BootstrapResponse {
+                            client_id: "client:test".into(),
+                            ..Default::default()
+                        });
+                        boot["attach_all"] =
+                            json!({"sessions": [{"session_id": "s", "label": "s"}]});
+                        boot["selected_session"] = json!({
+                            "session": {"session_id": "s", "label": "s"},
+                            "view": view.clone()});
+                        Ok(boot)
+                    }
+                    "session.attach" => Ok(json!({"client_id": "client:test", "view": view})),
+                    "session.view" => Ok(view.clone()),
+                    "session.attach_all" => {
+                        Ok(json!({"sessions": [{"session_id": "s", "label": "s"}]}))
+                    }
+                    "block.close" | "session.close_window" | "session.destroy" => {
+                        held += 1;
+                        let secs = &request["payload"]["undoable_for_secs"];
+                        said = Some(format!("{method} {secs}"));
+                        Ok(json!({}))
+                    }
+                    "client.undo_close" if held > 0 => {
+                        held -= 1;
+                        said = Some("client.undo_close restored".into());
+                        Ok(json!({"session_id": "s", "window_id": "split",
+                            "block_id": "block:b"}))
+                    }
+                    "client.undo_close" => {
+                        said = Some("client.undo_close nothing".into());
+                        Err(json!({"code": "not_found", "message": "Nothing to reopen",
+                            "status": 404}))
+                    }
+                    "test.sentinel" => {
+                        said = Some("sentinel".into());
+                        Ok(json!({}))
+                    }
+                    m if m == format!("{terminal}.program_status") => Ok(json!({"records": []})),
+                    m if m == format!("{terminal}.title") => Ok(json!({"title": "~"})),
+                    m if m == format!("{terminal}.process") => {
+                        Ok(json!({"foreground": {"name": "zsh", "pid": 10}}))
+                    }
+                    _ => Ok(json!({})),
+                };
+                let reply = match answer {
+                    Ok(payload) => json!({"type": "response", "id": request["id"],
+                        "seq": 10, "payload": payload}),
+                    Err(error) => json!({"type": "response", "id": request["id"],
+                        "error": error}),
+                };
+                // Logged only once answered, so a test waiting for an entry knows the
+                // worker has the reply.
+                let sent = ws.send(text(reply)).await;
+                answered
+                    .lock()
+                    .unwrap()
+                    .push(said.unwrap_or_else(|| method.to_owned()));
+                if sent.is_err() {
+                    return;
                 }
-            });
+            }
         });
-        rex
+        Self {
+            endpoint: server.endpoint.clone(),
+            log,
+            _server: server,
+        }
     }
 
     /// The closes, undos and sentinels it answered, in order.

@@ -267,6 +267,7 @@ fn notification_worker_reconnects_after_a_private_bus_restart() {
     let notifications = || calls("Notify");
     let send = |worker: &Notifier, summary: &str| {
         assert!(worker.send(Command::Send(Note {
+            note_gen: None,
             summary: summary.into(),
             body: "\0cat < tuna & water > milk\0".into(),
             kind: Kind::Activity(Blocked),
@@ -278,7 +279,7 @@ fn notification_worker_reconnects_after_a_private_bus_restart() {
         })));
     };
     let (bus, service) = start();
-    let worker = Notifier::spawn(workspace().handle);
+    let worker = Notifier::spawn(workspace().handle, Default::default());
     send(&worker, "before bus loss");
     wait(&|| notifications().len() == 1);
     assert_eq!(notifications()[0]["body"], "cat < tuna & water > milk");

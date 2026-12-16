@@ -22,14 +22,19 @@ pub const OWN_FRAME: bool = !cfg!(target_os = "macos");
 /// and Windows shape their own windows, so the setting is not offered there.
 pub const ROUND_WINDOW: bool = cfg!(target_os = "linux");
 
+/// Whether Rex can draw its window's background translucent (Background opacity, #392):
+/// only on Linux, the one platform where a transparent Rune window has been checked. Elsewhere
+/// the setting is not offered and a saved or `--background-opacity` value draws opaque.
+pub const TRANSLUCENT_WINDOW: bool = cfg!(target_os = "linux");
+
 /// The radius of a rounded window's corners, in window points at every interface zoom: the
 /// design system's radius for pane cards and popovers.
 pub const WINDOW_RADIUS: f32 = 12.;
 
 /// Whether the desktop shows what is behind the window where the window draws nothing, so
-/// a rounded corner shows the desktop instead of black: always on Wayland, and on X11 only
-/// while a compositing manager runs. Asked when the setting is switched on, at launch and
-/// each time the window comes forward, never per frame.
+/// a rounded corner or a translucent background shows the desktop instead of black: always
+/// on Wayland, and on X11 only while a compositing manager runs. Asked when either setting
+/// changes, at launch and each time the window comes forward, never per frame.
 pub fn composited() -> bool {
     // Tests never open a display connection.
     cfg!(test) || desktop_composites()
@@ -42,7 +47,7 @@ fn desktop_composites() -> bool {
     named("WAYLAND_DISPLAY") || named("WAYLAND_SOCKET") || x11_compositing_manager()
 }
 
-/// Only Linux asks ([`ROUND_WINDOW`]).
+/// Only Linux asks ([`ROUND_WINDOW`], [`TRANSLUCENT_WINDOW`]).
 #[cfg(not(target_os = "linux"))]
 fn desktop_composites() -> bool {
     false

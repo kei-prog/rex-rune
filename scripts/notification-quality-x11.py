@@ -4,7 +4,8 @@
 Requires built REX_BIN, Rex API 13, Xvfb/openbox/xdotool/ImageMagick/Tesseract,
 Pillow, and /usr/bin/python3 with dbus-python and GLib. Does not use a personal
 bus/display/server or show any real notification. Evidence and all temporary
-files stay under ~/.cache/agent-ws/rex-m34-notify/. Stops children by PID.
+files stay under TMPDIR. Stops children by PID. Pass --multi to check delivery,
+suppression and sender-only dismissal across two windows instead of Settings.
 """
 import importlib.util
 import json
@@ -36,7 +37,7 @@ def fake_service(work):
             super().__init__(name, "/org/freedesktop/Notifications")
             self.next_id = 1
             self.reject = False
-            self.live = set()
+            self.live = {}
 
         @dbus.service.method(interface, in_signature="", out_signature="ssss")
         def GetServerInformation(self):
@@ -70,16 +71,21 @@ def fake_service(work):
                 raise dbus.exceptions.DBusException("Deliberate failure", name="org.freedesktop.DBus.Error.Failed")
             ident = int(replaces) if replaces in self.live else self.next_id
             self.next_id = max(self.next_id, ident + 1)
-            self.live.add(ident)
+            self.live[ident] = sender
+            client = bus.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                       "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", (sender,))
             record(method="Notify", id=ident, replaces=int(replaces), summary=str(summary), body=str(body),
                    urgency=int(hints["urgency"]), actions=list(actions), live=sorted(self.live),
-                   pid=os.getpid(), sender=str(sender), expire=int(expire))
+                   pid=os.getpid(), sender=str(sender), client=int(client), expire=int(expire))
             return dbus.UInt32(ident)
 
-        @dbus.service.method(interface, in_signature="u", out_signature="")
-        def CloseNotification(self, ident):
-            self.live.discard(int(ident))
-            record(method="CloseNotification", id=int(ident), live=sorted(self.live), pid=os.getpid())
+        @dbus.service.method(interface, in_signature="u", out_signature="", sender_keyword="sender")
+        def CloseNotification(self, ident, sender):
+            if self.live.get(int(ident)) != sender:
+                record(method="WrongSender", id=int(ident), sender=str(sender))
+                raise dbus.exceptions.DBusException("Not the sender", name="org.freedesktop.DBus.Error.AccessDenied")
+            del self.live[int(ident)]
+            record(method="CloseNotification", id=int(ident), live=sorted(self.live), pid=os.getpid(), sender=str(sender))
             self.NotificationClosed(ident, 3)
 
         @dbus.service.signal(interface, signature="uu")
@@ -110,9 +116,7 @@ if len(sys.argv) == 3 and sys.argv[1] == "--service":
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = os.environ.get("REX_BIN", str(ROOT / "target/release/rex-rune"))
-BASE = Path.home() / ".cache/agent-ws/rex-m34-notify"
-BASE.mkdir(parents=True, exist_ok=True)
-work = Path(tempfile.mkdtemp(prefix="native-", dir=BASE))
+work = Path(tempfile.mkdtemp(prefix="notify-"))
 for tool in ("rex", "dbus-daemon", "gdbus", "Xvfb", "openbox", "xdotool", "import", "magick", "tesseract"):
     assert shutil.which(tool), f"{tool} required"
 for name in ("home", "config", "state", "runtime", "cache", "captures", "tmp"):
@@ -194,6 +198,41 @@ def settings():
     time.sleep(.5)
 
 
+def multi_window(first, first_window):
+    start_service()
+    second, second_window = desk.launch(sid, config, size="1024x700", log=(work / "peer.log").open("w"))
+    clients = {first.pid: first_window, second.pid: second_window}
+    title = desk.x("getwindowname", first_window)
+    front = next(i for i, tab in enumerate(windows) if title.startswith(tab["label"]))
+    back = 1 - front
+    assert desk.x("getwindowname", second_window).startswith(windows[front]["label"])
+
+    def emit(index, text):
+        (work / f"output-{index}").write_text(text)
+        time.sleep(.65)
+
+    emit(back, "\x1b]7501;state=blocked:app=private-test\x07")
+    wait(lambda: calls("Notify"), "missing background notification")
+    note, = calls("Notify")
+    assert note["client"] in clients and note["urgency"] == 2
+    peer = next(window for pid, window in clients.items() if pid != note["client"])
+    desk.x("windowactivate", "--sync", peer)
+    desk.key("ctrl+Tab")
+    wait(lambda: desk.x("getwindowname", peer).startswith(windows[back]["label"]), "peer did not switch")
+    wait(lambda: calls("CloseNotification"), "sender did not withdraw the notification")
+    closed, = calls("CloseNotification")
+    assert (closed["id"], closed["sender"]) == (note["id"], note["sender"])
+    assert not calls("WrongSender")
+    assert desk.x("getwindowname", clients[note["client"]]).startswith(windows[front]["label"])
+    emit(back, "\x1b]7501;state=error:app=private-test\x07")
+    assert len(calls("Notify")) == 1, "focused peer did not suppress activity"
+    emit(front, "\x1b]777;notify;Repeated;Hello\x07" * 2)
+    wait(lambda: len(calls("Notify")) >= 3, "missing repeated messages")
+    assert [n["summary"] for n in calls("Notify")[1:]] == ["Repeated", "Repeated"]
+    print("PASS two clients: one background alert, sender-only close on peer focus, "
+          "zero focused alerts, two identical program messages", flush=True)
+
+
 try:
     print("Artifacts:", work, flush=True)
     # No activation directories: an absent fake service cannot launch a real daemon.
@@ -225,6 +264,9 @@ try:
     config.write_text(json.dumps({"font_family": "IBM Plex Mono", "hosts": [{"label": "Private", "endpoint": endpoint}], "sessions": {endpoint: sid}}))
     desk = accept.Desktop()
     app, window = desk.launch(sid, config, size="1024x700", log=(work / "client.log").open("w"))
+    if "--multi" in sys.argv:
+        multi_window(app, window)
+        raise SystemExit
     settings()
     assert "Not found" in capture("absent"), "absent service not reported"
     service = start_service()

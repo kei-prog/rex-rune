@@ -594,12 +594,20 @@ impl Frame {
 pub fn cell_hash(cell: &Cell, h: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     cell.text.hash(h);
-    (cell.fg, cell.bg, cell.underline_color, cell.spacer_tail).hash(h);
+    (
+        cell.fg,
+        cell.bg,
+        cell.explicit_bg,
+        cell.underline_color,
+        cell.spacer_tail,
+    )
+        .hash(h);
     let s = &cell.style;
     (
         s.bold,
         s.italic,
         s.faint,
+        s.inverse,
         s.strikethrough,
         s.underline,
         s.overline,

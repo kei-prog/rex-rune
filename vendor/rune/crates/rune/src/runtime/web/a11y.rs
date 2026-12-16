@@ -4,15 +4,19 @@
 //! document coordinates and the mirror carries the page's scroll, selection and anchors.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::Value;
 
 use super::*;
 use crate::a11y::roles;
 
 mod actions;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod focus;
 pub(crate) mod patch;
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) mod schedule;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod sync;
 mod text;
 mod tree;
@@ -23,6 +27,7 @@ pub(crate) use text::clean_slice;
 
 /// Per-frame scroll/commit snapshot used to detect whether scroll or virtual-window movement
 /// happened on the current frame rather than comparing against the last flushed mirror.
+#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FrameStamp {
     commits: u64,
@@ -30,6 +35,7 @@ struct FrameStamp {
     scroll_digest: u64,
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct A11yMirror {
     commits: u64,
@@ -295,6 +301,7 @@ impl A11yItem {
             live: None, range: None, value_text: String::new(), disabled: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None, test_id: None, secure: false }
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     fn to_json(&self) -> Value {
         Value::Object(patch::item_json_fields(self, self.parent))
     }
@@ -431,6 +438,7 @@ fn finite_range(n: &Node) -> Option<[f64; 3]> {
 
 pub(crate) fn round1(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl RuntimeCore {
     /// Collect semantic DOM items for the current laid-out scene.
     pub fn a11y_json(&self) -> String {

@@ -348,6 +348,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
     let pins = s.shown_pins();
     let count = item_count(s);
     let p = palette();
+    let translucent = s.background_opacity() < 1.;
     let fill = s.settings.interface.tabs_fill_available_space;
     let mut floors = -2.;
     let mut names = row()
@@ -382,6 +383,10 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             .on_secondary_press(move |s: &mut Workspace, p, _| {
                 s.pin_menu(menu.clone(), (p.x, p.y));
             })
+            .children(
+                (active && translucent)
+                    .then(|| super::theme::see_through(p.surface_active_tab, 8., 1.)),
+            )
             .child(host_glyph(
                 s,
                 format!("pinned-host:{index}"),
@@ -403,8 +408,10 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             );
         if active {
             item = tab_rail::follow_selected(item, None, format!("pinned-tab:{index}"))
-                .fill(rgb(p.surface_active_tab))
                 .border(1., border_strong());
+            if !translucent {
+                item = item.fill(rgb(p.surface_active_tab));
+            }
         } else {
             item = item.hover(tint(0.09));
         }
@@ -455,7 +462,9 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
         .center_y()
         .min_w(0.)
         .shrink();
-    if count > 1 {
+    if count > 1 && translucent {
+        track = track.child(super::theme::see_through(p.surface_track, 8., 0.));
+    } else if count > 1 {
         track = track.fill(rgb(p.surface_track));
     }
     if fill {

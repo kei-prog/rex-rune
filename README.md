@@ -26,6 +26,9 @@ client, launcher and icons, never the `rex` server.
   or `sudo zypper install rex-rune`.
   Other glibc 2.39+ systems use the signed installer:
   `curl --proto '=https' --tlsv1.2 -fsSL https://github.com/shuv1337/rex-rune/releases/latest/download/install.sh | sh`.
+  Releases after 0.21.0 add x86_64 and aarch64 [AppImages](docs/install.md#appimage)
+  for immutable desktops such as Bazzite and Fedora Kinoite (no root or `rpm-ostree`
+  layering; Gear Lever adds them to the menu); the installer needs no root there either.
   `.deb`, tarball, Nix, signatures and uninstall are in
   [Installing Rex Rune](docs/install.md).
 - **macOS: source build only.** Build with the Xcode command-line tools and Zig;
@@ -116,7 +119,9 @@ client, launcher and icons, never the `rex` server.
   words. See [Activity](docs/configuration.md#activity).
 - **Notifications and sounds.** Desktop notifications on Linux/BSD and macOS,
   including program-sent OSC 9 and OSC 777. Optional default-off activity
-  sounds, per-kind switches, tab mute, service check and test.
+  sounds, per-kind switches, tab mute, service check and test. Windows sharing
+  a runtime directory coordinate alerts and keep tabs in the focused window
+  quiet, including tabs shown side by side in a workspace.
 - **Shortcuts.** Layered keymaps from defaults, `init.lua`, `shortcuts.json` and
   recording, with host-defined modes, the innermost active one named in a chip,
   and multi-key sequences. The shortcuts, modes and [custom
@@ -256,8 +261,7 @@ patches are in [Building and development](docs/building.md). The code layout,
 conventions and platform boundary rules are in [AGENTS.md](AGENTS.md). Release
 signing and verification are in [Publishing a binary release](docs/releases.md).
 
-The Rune toolkit is pinned to `ac6d27555f25efcffcc41497b37015dd3c9a1e0d`
-except for its [macOS AccessKit adapter](vendor/rune/README.md#macos-accesskit-adapter).
+The Rune toolkit is pinned to `b6370e54e9d383dc86559bfcff6ac5f9dedf7acf`.
 The [vendoring notes](vendor/rune/README.md) cover the presentation override,
 system appearance, GSettings bus handling, native titlebar drag threshold and
 the IME purpose read-back used by tests.

@@ -128,6 +128,64 @@ only to verified local GitHub downloads. Get updates with
 the repository, remove `/etc/yum.repos.d/rex-rune.repo` on dnf systems or
 run `sudo zypper rr rex-rune` on openSUSE.
 
+## AppImage
+
+Releases after 0.21.0 include an AppImage for each architecture:
+`rex-rune-X.Y.Z-x86_64.AppImage` for Intel/AMD and
+`rex-rune-X.Y.Z-aarch64.AppImage` for ARM64. It is one file that runs without
+root, without installing a package and without changing the system, which suits
+immutable or atomic desktops such as **Bazzite**, **Fedora Kinoite**, Fedora
+Silverblue and other `rpm-ostree` or image-based systems where layering packages
+is discouraged.
+
+The AppImage holds the same release binary as the other formats, its launcher and
+icons, and nothing else. Like them it requires **glibc 2.39 or newer** and uses
+the system's own graphics drivers (OpenGL/EGL or Vulkan), fontconfig, xkbcommon
+and Wayland or X11 libraries, which every desktop already has; none is bundled,
+so it always uses your GPU's driver. Its static runtime mounts the image with
+FUSE 3 (or FUSE 2) through the system's `fusermount3` (or `fusermount`) and
+needs no libfuse package; without FUSE, use `--appimage-extract-and-run` below.
+
+[Verify the download](#verify-a-download) first, then:
+
+```sh
+chmod +x rex-rune-X.Y.Z-x86_64.AppImage
+./rex-rune-X.Y.Z-x86_64.AppImage
+```
+
+**Bazzite, Fedora Kinoite and other Flatpak-first desktops.** To add Rex Rune to
+the application menu, open the AppImage with
+[Gear Lever](https://flathub.org/apps/details/it.mijorus.gearlever) (install it
+from Flathub if it is not there:
+`flatpak install flathub it.mijorus.gearlever`). Gear Lever moves the file to its
+AppImage folder, installs the launcher and icon, and can replace it with a newer
+release; removing it there removes the launcher too. Other AppImage managers work
+the same way.
+
+**Without FUSE**, in a container or a locked-down session, run it extracted to a
+temporary folder:
+
+```sh
+./rex-rune-X.Y.Z-x86_64.AppImage --appimage-extract-and-run
+```
+
+`--appimage-extract` unpacks it into `squashfs-root/` instead.
+
+**Updates.** Official AppImages check the signed release manifest like every
+other install. An AppImage cannot replace itself while it runs, so Settings →
+Updates has no **Update now** for it: it names the new AppImage to download from
+[Releases](https://github.com/shuv1337/rex-rune/releases), or update it in Gear
+Lever. Settings stay in `~/.config/rex-rune` and carry over to the new file. To
+uninstall, delete the file (or remove it in Gear Lever); preferences are kept.
+
+**The zero-root installer works on immutable distributions too.** The
+[one-command user install](#one-command-user-install-or-upgrade) writes only to
+your home folder (`~/.local/bin`, `~/.local/share`), so it needs no
+`rpm-ostree` layering either, and it adds in-app **Update now**. Check that
+`desktop-file-install` and either `minisign` or OpenSSL 3 are present first (see
+its requirements below). Use one method or the other, not both: an install.sh
+binary earlier on `PATH` is the one your terminal starts.
+
 ## One-command user install or upgrade
 
 ```sh
@@ -207,7 +265,7 @@ also available for each RPM. On openSUSE, use Zypper with `--allow-unsigned-rpm`
 for the verified local file.
 
 Prebuilt packages are built on Ubuntu 24.04 and require **glibc 2.39+**. They are
-dynamically linked, not self-contained AppImages. Install your distribution's
+dynamically linked, the [AppImage](#appimage) included. Install your distribution's
 graphics drivers, fontconfig (including `fc-match`), xkbcommon, Wayland/X11,
 EGL/OpenGL/Vulkan libraries, CA certificates and `xdg-utils`. The `.deb` and `.rpm`
 declare the runtime library dependencies. Rust and Zig are **not** needed to run a
@@ -257,11 +315,19 @@ signed manifest is at
 with its `.minisig` beside it. Verify its exact bytes before parsing it; it has
 no expiry.
 
-Release builds also produce GitHub provenance attestations for both package
-formats:
+Release builds also produce GitHub provenance attestations for every package
+format, the AppImages included:
 
 ```sh
 gh attestation verify <downloaded-package> --repo shuv1337/rex-rune
+```
+
+For an AppImage, with the three files from the same release in one folder:
+
+```sh
+minisign -Vm SHA256SUMS -p /path/to/trusted/release.pub &&
+  sha256sum --ignore-missing -c SHA256SUMS &&
+  gh attestation verify rex-rune-X.Y.Z-x86_64.AppImage --repo shuv1337/rex-rune
 ```
 
 Attestations identify the build workflow; they do not replace minisign
@@ -297,7 +363,8 @@ hours; source builds never check automatically. A verified newer release offers
 **What's new**, **Updates…** and **Dismiss for this version**, with guidance for
 the detected channel: pacman (including **Update now** where the package carries
 the helper), user-writable install.sh/tarball installs (**Update now** with
-**Copy command**), `.deb`, `.rpm` and Nix. Turn checks off in Settings → Updates
+**Copy command**), `.deb`, `.rpm`, AppImage (download the next AppImage or
+update it in Gear Lever) and Nix. Turn checks off in Settings → Updates
 (`updates.check`) or with `REX_RUNE_NO_UPDATE_CHECK=1`, or check on demand with
 **Check now** or `rex-rune --check-update`; background failures are silent.
 Installer updates verify the signed tarball, replace files with rollback and
@@ -311,14 +378,15 @@ Uninstalling does not remove preferences or change any Rex server:
 - `sudo apt remove rex-rune` removes the `.deb`.
 - `sudo dnf remove rex-rune` (Fedora) or `sudo zypper remove rex-rune` (openSUSE) removes the RPM.
 - `sudo pacman -R rex-rune-bin` removes the package.
+- Deleting the AppImage (or removing it in Gear Lever) removes it.
 
 ## Releases, package builds and signatures
 
-[docs/releases.md](releases.md) documents the release workflow, its ten
+[docs/releases.md](releases.md) documents the release workflow, its twelve
 packages, attestations, signing keys, manual/offline signing and recovery.
 The [install-script review](install-script-review.md) records the independent
 supply-chain review and the findings applied to the installer.
 
-Packaging includes the Nix flake, Linux tarballs, Debian/Ubuntu packages and the
-pacman package. RPM packages are provided for Fedora, Enterprise Linux 10 and
-openSUSE. Flatpak and AUR packages are not provided.
+Packaging includes the Nix flake, Linux tarballs, Debian/Ubuntu packages, the
+pacman package and AppImages. RPM packages are provided for Fedora, Enterprise
+Linux 10 and openSUSE. Flatpak and AUR packages are not provided.

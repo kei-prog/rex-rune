@@ -147,6 +147,9 @@ pub struct Options {
     /// Override the saved terminal size (8–48 pt).
     #[arg(long, value_parser = parse_font_size)]
     pub font_size: Option<f32>,
+    /// Override the saved background opacity for this launch (0.0–1.0; Linux).
+    #[arg(long, value_parser = parse_background_opacity, allow_negative_numbers = true)]
+    pub background_opacity: Option<f32>,
     /// Use a separate workspace preferences file.
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -368,6 +371,16 @@ fn parse_font_size(value: &str) -> std::result::Result<f32, String> {
         return Err("Font size must be finite.".into());
     }
     Ok(size.clamp(8., 48.))
+}
+
+fn parse_background_opacity(value: &str) -> std::result::Result<f32, String> {
+    let opacity: f32 = value
+        .parse()
+        .map_err(|_| "Enter a background opacity between 0.0 and 1.0.".to_owned())?;
+    if !opacity.is_finite() {
+        return Err("Background opacity must be finite.".into());
+    }
+    Ok(opacity.clamp(0.0, 1.0))
 }
 
 pub mod actions;

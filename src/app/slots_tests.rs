@@ -23,7 +23,10 @@ fn fixture_at(
     (runtime_at(ws, size), receivers)
 }
 
-fn two_hosts(multi: bool, size: (f32, f32)) -> (Workspace, [flume::Receiver<HostCommand>; 2]) {
+pub(super) fn two_hosts(
+    multi: bool,
+    size: (f32, f32),
+) -> (Workspace, [flume::Receiver<HostCommand>; 2]) {
     let mut ws = workspace_hosts(2);
     ws.settings.experimental.multi_server_workspaces = multi;
     let receivers = [capture_host(&mut ws, 0), capture_host(&mut ws, 1)];

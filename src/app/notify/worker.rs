@@ -92,16 +92,34 @@ pub(crate) trait Session: Backend {
 
 #[derive(Default)]
 pub struct Ledger {
+    pub(super) coord: rex_rune::notify_coord::Coordinator,
     owner: Option<String>,
     pub health: Health,
     /// Oldest first.
     live: Vec<(u32, Note)>,
     /// Notifications whose click was already followed.
     clicked: Vec<u32>,
+    pub(super) retry_at: Option<tokio::time::Instant>,
+    retries: u8,
 }
 
 impl Ledger {
+    pub(super) fn new(coord: rex_rune::notify_coord::Coordinator) -> Self {
+        Self {
+            coord,
+            ..Default::default()
+        }
+    }
+
     pub fn closed(&mut self, id: u32) {
+        if let Some(generation) = self
+            .live
+            .iter()
+            .find(|(live, _)| *live == id)
+            .and_then(|(_, n)| n.note_gen)
+        {
+            let _ = self.coord.reconcile(&[], &[generation]);
+        }
         self.live.retain(|(live, _)| *live != id);
         self.clicked.retain(|clicked| *clicked != id);
     }
@@ -149,7 +167,21 @@ impl Ledger {
             return;
         }
         let test = matches!(command, Command::Test);
+        let mut previous = match &command {
+            Command::Check | Command::Test => None,
+            Command::Send(_) | Command::Seen(_) => Some(self.generations()),
+        };
+        if let Command::Send(note) = &command
+            && let Some(ids) = &mut previous
+        {
+            ids.extend(note.note_gen);
+        }
         let result = self.apply(command, bus).await;
+        if let Some(ids) = previous {
+            // Includes a send that just completed, even if the wake came before
+            // its id was known. Failed sends and replaced ids are retired here too.
+            self.dismiss(bus, &ids).await;
+        }
         if let Err(error) = &result {
             self.health.service = error.clone();
         }
@@ -161,7 +193,49 @@ impl Ledger {
         }
     }
 
-    async fn apply(&mut self, command: Command, bus: &mut impl Backend) -> Result<(), Service> {
+    pub(super) fn coordinated(&self) -> bool {
+        self.live.iter().any(|(_, n)| n.note_gen.is_some())
+    }
+
+    fn generations(&self) -> Vec<u64> {
+        self.live.iter().filter_map(|(_, n)| n.note_gen).collect()
+    }
+
+    pub(super) async fn dismiss(&mut self, bus: &mut impl Backend, previous: &[u64]) {
+        self.retry_at = None;
+        let Some(close) = self.coord.reconcile(&self.generations(), previous) else {
+            // The datagram has already been consumed. Retry only the shared
+            // read, never a desktop close or an unsuccessful send.
+            if self.coordinated() && self.retries < 3 {
+                self.retries += 1;
+                self.retry_at =
+                    Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
+            } else {
+                self.retries = 0;
+            }
+            return;
+        };
+        self.retries = 0;
+        if close.is_empty() {
+            return;
+        }
+        // Match exact generations: a queued wake must never close a replacement,
+        // even if it has the very same desktop id.
+        if let Err(e) = self.ready(bus).await {
+            self.health.service = e;
+            return;
+        }
+        let ids = self
+            .live
+            .iter()
+            .filter_map(|(id, n)| n.note_gen.filter(|g| close.contains(g)).map(|_| *id))
+            .collect();
+        if let Err(e) = self.close(ids, bus).await {
+            self.health.service = e;
+        }
+    }
+
+    async fn ready(&mut self, bus: &mut impl Backend) -> Result<(), Service> {
         let owner = bus.ready().await?;
         if self.owner.as_ref() != Some(&owner) {
             self.live.clear();
@@ -169,6 +243,11 @@ impl Ledger {
             self.owner = Some(owner);
         }
         self.health.service = Service::Available;
+        Ok(())
+    }
+
+    async fn apply(&mut self, command: Command, bus: &mut impl Backend) -> Result<(), Service> {
+        self.ready(bus).await?;
         match command {
             Command::Send(note) => self.send(note, bus).await?,
             Command::Test => self.send(Note::test(), bus).await?,
@@ -179,19 +258,24 @@ impl Ledger {
                     .iter()
                     .filter_map(|(id, note)| (note.target.as_ref() == Some(&target)).then_some(*id))
                     .collect();
-                // Remove before calling: seeing the tab again never replays failed closes.
-                self.live.retain(|(id, _)| !ids.contains(id));
-                self.clicked.retain(|id| !ids.contains(id));
-                for id in ids {
-                    // A refusal means the daemon no longer has it, which is what was wanted.
-                    // Anything else ends the attempt: a daemon that does not answer is
-                    // not asked again for each remaining notification.
-                    if let Err(error) = bus.close(id).await
-                        && error != Service::Rejected
-                    {
-                        return Err(error);
-                    }
-                }
+                self.close(ids, bus).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self, ids: Vec<u32>, bus: &mut impl Backend) -> Result<(), Service> {
+        // Remove before calling: seeing the tab again never replays failed closes.
+        self.live.retain(|(id, _)| !ids.contains(id));
+        self.clicked.retain(|id| !ids.contains(id));
+        for id in ids {
+            // A refusal means the daemon no longer has it, which is what was wanted.
+            // Anything else ends the attempt: a daemon that does not answer is
+            // not asked again for each remaining notification.
+            if let Err(error) = bus.close(id).await
+                && error != Service::Rejected
+            {
+                return Err(error);
             }
         }
         Ok(())
@@ -221,6 +305,7 @@ impl Ledger {
 #[cfg(test)]
 #[derive(Default)]
 pub struct Outbox {
+    pub(super) during_send: Option<Box<dyn FnOnce() + Send>>,
     pub ledger: Ledger,
     pub commands: Vec<Command>,
     pub sent: Vec<(Note, u32, u32)>,
@@ -246,6 +331,9 @@ impl Backend for Outbox {
     }
     async fn send(&mut self, note: &Note, replaces: u32) -> Result<u32, Service> {
         self.attempts.push(note.clone());
+        if let Some(callback) = self.during_send.take() {
+            callback();
+        }
         if let Some(error) = self.send_failure.take() {
             return Err(error);
         }
@@ -266,6 +354,16 @@ impl Backend for Outbox {
 
 #[cfg(test)]
 impl Outbox {
+    pub fn wake(&mut self) {
+        use futures_util::FutureExt;
+        let mut ledger = std::mem::take(&mut self.ledger);
+        ledger
+            .dismiss(self, &[])
+            .now_or_never()
+            .expect("synchronous outbox");
+        self.ledger = ledger;
+    }
+
     pub fn execute(&mut self, command: Command) -> Health {
         self.commands.push(command.clone());
         let mut ledger = std::mem::take(&mut self.ledger);

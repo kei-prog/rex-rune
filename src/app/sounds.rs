@@ -2,6 +2,7 @@
 //! One coalescing slot, no playback queue; all discovery and player I/O is worker-only.
 use super::workspace::Workspace;
 use rex_rune::connection::activity::ProgramState;
+use rex_rune::notify_coord::Coordinator;
 use std::{
     sync::{Arc, Mutex},
     thread::JoinHandle,
@@ -135,9 +136,9 @@ impl Gate {
             _ => {}
         }
     }
-    fn take(&mut self, now: Duration) -> Option<Sound> {
+    fn take(&mut self, now: Duration) -> Option<Pending> {
         let pending = self.pending.as_ref()?;
-        let (due, sound) = (pending.due, pending.sound);
+        let due = pending.due;
         // A slow page check must not turn this slot into a stale playback queue.
         if now > due + INTERVAL {
             self.pending = None;
@@ -146,10 +147,14 @@ impl Gate {
         if now < due || self.busy || self.stopped {
             return None;
         }
-        self.pending = None;
         self.busy = true;
-        self.next = now + INTERVAL;
-        Some(sound)
+        self.pending.take()
+    }
+}
+
+impl Pending {
+    fn playback(self, coord: &Coordinator) -> Option<Sound> {
+        (self.preview || coord.claim_sound_playback(INTERVAL)).then_some(self.sound)
     }
 }
 
@@ -226,7 +231,12 @@ impl Sounds {
         self.shutdown.clone()
     }
 
-    fn request(&mut self, request: Request, handle: rune::AppHandle<Workspace>) -> bool {
+    fn request(
+        &mut self,
+        request: Request,
+        handle: rune::AppHandle<Workspace>,
+        coord: Coordinator,
+    ) -> bool {
         let shared = self.shutdown.0.clone();
         if !self.started {
             if matches!(request, Request::Cancel) {
@@ -236,7 +246,7 @@ impl Sounds {
             let worker_shared = shared.clone();
             let Ok(thread) = std::thread::Builder::new()
                 .name("rex-sounds".into())
-                .spawn(move || run(worker_shared, receiver, handle))
+                .spawn(move || run(worker_shared, receiver, handle, coord))
             else {
                 return false;
             };
@@ -255,21 +265,29 @@ fn now() -> Duration {
     START.get_or_init(Instant::now).elapsed()
 }
 
-fn run(shared: Arc<Shared>, wake: flume::Receiver<()>, handle: rune::AppHandle<Workspace>) {
+fn run(
+    shared: Arc<Shared>,
+    wake: flume::Receiver<()>,
+    handle: rune::AppHandle<Workspace>,
+    coord: Coordinator,
+) {
     let mut last = Health::Unchecked;
     loop {
-        let (sound, check) = {
+        let (pending, check) = {
             let mut gate = shared.gate.lock().unwrap();
             if gate.stopped {
                 return;
             }
             (gate.take(now()), std::mem::take(&mut gate.check))
         };
+        let sound = pending.and_then(|p| p.playback(&coord));
+        if sound.is_some() {
+            shared.gate.lock().unwrap().next = now() + INTERVAL;
+        }
         if sound.is_some() || check {
             let health = player::attempt(&mut player::System, sound, || {
                 shared.gate.lock().unwrap().stopped
             });
-            shared.gate.lock().unwrap().busy = false;
             // A page check must not erase the last playback failure.
             let health = if sound.is_none()
                 && health == Health::Available
@@ -285,7 +303,8 @@ fn run(shared: Arc<Shared>, wake: flume::Receiver<()>, handle: rune::AppHandle<W
             }
         }
         let delay = {
-            let gate = shared.gate.lock().unwrap();
+            let mut gate = shared.gate.lock().unwrap();
+            gate.busy = false;
             if gate.stopped {
                 return;
             }
@@ -308,11 +327,15 @@ impl Workspace {
     pub fn sound_request(&mut self, request: Request) {
         #[cfg(test)]
         {
+            self.sounds.fake.coord = self.notify_coord.clone();
             self.sound_health = self.sounds.fake.request(request);
             return;
         }
         #[allow(unreachable_code)]
-        if !self.sounds.request(request, self.handle.clone()) {
+        if !self
+            .sounds
+            .request(request, self.handle.clone(), self.notify_coord.clone())
+        {
             self.sound_health = Health::WorkerStopped;
         }
     }

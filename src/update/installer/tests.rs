@@ -960,6 +960,24 @@ fn stale_click_returns_the_disk_version_before_any_install_work() {
 }
 
 #[test]
+fn an_appimage_is_never_replaced_in_place() {
+    let (_tmp, root) = temp_dir();
+    let config = CheckConfig {
+        state_path: root.join("update.json"),
+        ..CheckConfig::default()
+    };
+    let error = install_checked(
+        InstallStatus::Channel(InstallChannel::AppImage),
+        &config,
+        "0.7.2",
+        |_| panic!("unexpected install work"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("install.sh"), "{error:#}");
+    assert!(!config.state_path.exists());
+}
+
+#[test]
 fn restart_requires_a_valid_version_and_the_exact_receipted_file() {
     let (_tmp, root) = temp_dir();
     let layout = layout(&root);

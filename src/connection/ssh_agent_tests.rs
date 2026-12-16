@@ -330,7 +330,7 @@ for last in "$@"; do
 done
 case "$last" in
     "rex server status --json --autostart=false") echo '{"endpoint":"unix:///run/rex/server.sock"}';;
-    cat) echo "exec request failed on channel 0" >&2; exit 255;;
+    "sh -c 'exec cat'") echo "exec request failed on channel 0" >&2; exit 255;;
     gateway)
         echo "$local_sock" > forward
         ln -s "$PWD/server.sock" "$local_sock"

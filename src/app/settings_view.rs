@@ -147,7 +147,7 @@ fn appearance(s: &Workspace, percent: i32) -> El {
                 .on_toggle_tx(|s: &mut Workspace, tx: &mut Tx| {
                     let rounded = &mut s.settings.interface.rounded_window_corners;
                     *rounded = !*rounded;
-                    tx.set_window_transparent(*rounded);
+                    tx.set_window_transparent(s.window_transparent());
                     s.check_compositing();
                     s.save();
                     tx.instant();
@@ -155,6 +155,59 @@ fn appearance(s: &Workspace, percent: i32) -> El {
                 .build(palette().kit())
                 .key("rounded-window-corners"),
         ));
+    }
+    if super::platform::chrome::TRANSLUCENT_WINDOW {
+        const OPACITY: &str = "Background opacity";
+        const CELLS: &str = "Background opacity for coloured cells";
+        let percent = s.background_opacity_percent();
+        let opaque = s.background_opacity_setting() >= 1.;
+        rows.push(setting(
+            OPACITY,
+            "The window and terminal background. Opaque on X11 without a compositor.",
+            row()
+                .gap(8.)
+                .center_y()
+                .child(stepper(
+                    "background-opacity",
+                    format!("{percent}%"),
+                    |s, tx| s.change_background_opacity(-1, tx),
+                    |s, tx| s.change_background_opacity(1, tx),
+                ))
+                .child(if opaque {
+                    unavailable("background-opacity-reset", "Reset", "Already at 100%")
+                } else {
+                    button(
+                        "background-opacity-reset",
+                        "Reset",
+                        Pill::Neutral,
+                        |s, tx| s.change_background_opacity(0, tx),
+                    )
+                }),
+        ));
+        const CELLS_HELP: &str = "Cells a program colours take it too; inverse video stays opaque.";
+        if !opaque {
+            rows.push(setting(
+                CELLS,
+                CELLS_HELP,
+                Switch::new(s.settings.interface.background_opacity_cells)
+                    .flat()
+                    .label(CELLS)
+                    .hide_label()
+                    .on_toggle_tx(|s: &mut Workspace, tx: &mut Tx| {
+                        let cells = &mut s.settings.interface.background_opacity_cells;
+                        *cells = !*cells;
+                        s.save();
+                        tx.instant();
+                    })
+                    .build(palette().kit())
+                    .key("background-opacity-cells"),
+            ));
+        } else {
+            super::settings_nav::index_row(
+                CELLS,
+                "Available when Background opacity is below 100%.",
+            );
+        }
     }
     let dirs = rex_rune::platform::dirs::themes_dir_for(&s.settings_path);
     let folder = super::downloads::tilde_in(&dirs, Some(&rex_rune::platform::dirs::home()));

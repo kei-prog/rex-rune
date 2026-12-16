@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local release tests. Requires minisign and dpkg-deb.
+"""Local release tests. Requires minisign, dpkg-deb, squashfs-tools and desktop-file-utils.
 
 Run: python3 scripts/test-release.py
 No GitHub access, production signing keys, or servers are used.
@@ -35,7 +35,7 @@ def fixtures(dist):
         cpu = target.split("-linux-")[0]
         for name in (f"rex-rune-{VERSION}-{target}.tar.gz", f"rex-linux-{VERSION}-{target}.tar.gz",
                      f"rex-rune_{VERSION}_{arch}.deb", f"rex-rune-bin-{VERSION}-1-{cpu}.pkg.tar.zst",
-                     f"rex-rune-{VERSION}-1.{cpu}.rpm"):
+                     f"rex-rune-{VERSION}-1.{cpu}.rpm", f"rex-rune-{VERSION}-{cpu}.AppImage"):
             packages[name] = (name + "\nfixture package\n").encode()
             (dist / name).write_bytes(packages[name])
     (dist / "SHA256SUMS").write_text("".join(
@@ -135,16 +135,22 @@ class InstallerKeyTests(unittest.TestCase):
             self.assertEqual(script.count(f"{constant}=\'{key}\'"), 1)
 
 
+def load_packager():
+    spec = importlib.util.spec_from_file_location("package_release", SCRIPTS / "package-release.py")
+    packager = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packager)
+    # Loaded from this checkout before the tests point the packager at a fixture root.
+    packager.appimage_tools()
+    return packager
+
+
 class PackagingTests(unittest.TestCase):
-    def test_building_both_formats_keeps_rpm_files_out_of_the_deb(self):
+    def package(self, root, packager, *formats, env=None):
+        """Run package-release.py in a fixture checkout under `root` with a stand-in binary."""
         previous_umask = os.umask(0o022)
         self.addCleanup(os.umask, previous_umask)
-        spec = importlib.util.spec_from_file_location("package_release", SCRIPTS / "package-release.py")
-        packager = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(packager)
         run_tool = packager.run
-        with tempfile.TemporaryDirectory(prefix="rex-package-test-") as temp:
-            root = Path(temp)
+        if not (root / "Cargo.toml").exists():
             for name in ("resources", "packaging", "scripts", "vendor", "LICENSE", "README.md", "CHANGELOG.md"):
                 (root / name).symlink_to(SCRIPTS.parent / name)
             (root / "Cargo.toml").write_text(f'[package]\nversion = "{VERSION}"\n')
@@ -152,36 +158,130 @@ class PackagingTests(unittest.TestCase):
             binary.parent.mkdir(parents=True)
             binary.write_text(f'#!/bin/sh\nprintf "%s {VERSION}\\n" "${{0##*/}}"\n')
             binary.chmod(0o755)
-            tool_output = {
-                "git": "1",
-                "cargo": '{"packages":[]}',
-                "rustc": "rustc fixture",
-                "zig": "fixture",
-                "readelf": "(NEEDED) Shared library: [libc.so.6]",
-                "dpkg-shlibdeps": "shlibs:Depends=libc6",
-            }
+        tool_output = {
+            "git": "1",
+            "cargo": '{"packages":[]}',
+            "rustc": "rustc fixture",
+            "zig": "fixture",
+            "readelf": "(NEEDED) Shared library: [libc.so.6]",
+            "dpkg-shlibdeps": "shlibs:Depends=libc6",
+        }
 
-            def run_fixture_tool(*args, **kwargs):
-                if args[0] == "nfpm":
-                    config = Path(args[args.index("--config") + 1])
-                    self.assertEqual(json.loads(config.read_text())["name"], "rex-rune")
-                    Path(args[-1]).write_text("fixture rpm\n")
-                    return ""
-                if args[0] in tool_output:
-                    return tool_output[args[0]]
-                return run_tool(*args, **kwargs)
+        def run_fixture_tool(*args, **kwargs):
+            if args[0] == "nfpm":
+                config = Path(args[args.index("--config") + 1])
+                self.assertEqual(json.loads(config.read_text())["name"], "rex-rune")
+                Path(args[-1]).write_text("fixture rpm\n")
+                return ""
+            if args[0] in tool_output:
+                return tool_output[args[0]]
+            return run_tool(*args, **kwargs)
 
-            with mock.patch.object(packager, "__file__", root / "fixture-scripts/package-release.py"), \
-                    mock.patch.object(packager, "run", side_effect=run_fixture_tool), \
-                    mock.patch.object(sys, "argv", ["package-release.py", "--deb", "--rpm"]):
-                packager.main()
+        with mock.patch.object(packager, "__file__", root / "fixture-scripts/package-release.py"), \
+                mock.patch.object(packager, "run", side_effect=run_fixture_tool), \
+                mock.patch.object(sys, "argv", ["package-release.py", *formats]), \
+                mock.patch.dict(os.environ, env or {}):
+            packager.main()
 
+    def test_building_both_formats_keeps_rpm_files_out_of_the_deb(self):
+        packager = load_packager()
+        with tempfile.TemporaryDirectory(prefix="rex-package-test-") as temp:
+            root = Path(temp)
+            self.package(root, packager, "--deb", "--rpm")
             self.assertEqual(len(list((root / "dist").glob("*.rpm"))), 1)
             [deb] = (root / "dist").glob("*.deb")
             extracted = root / "deb"
-            run_tool("dpkg-deb", "--extract", str(deb), str(extracted))
+            packager.run("dpkg-deb", "--extract", str(deb), str(extracted))
             self.assertEqual(sorted(path.name for path in extracted.iterdir()), ["usr"])
             self.assertTrue((extracted / "usr/bin/rex-rune").is_file())
+
+    def test_appimage_holds_the_client_its_launcher_and_no_libraries(self):
+        packager = load_packager()
+        arch = {"x86_64": "x86_64", "aarch64": "aarch64"}[os.uname().machine]
+        # A stand-in runtime: an ELF header with the type 2 magic, pinned for this test only.
+        runtime_bytes = b"\x7fELF\x02\x01\x01\x00AI\x02" + b"\x00" * 4085
+        with tempfile.TemporaryDirectory(prefix="rex-appimage-test-") as temp:
+            root = Path(temp)
+            runtime = root / "runtime"
+            runtime.write_bytes(runtime_bytes)
+            pinned = {arch: hashlib.sha256(runtime_bytes).hexdigest()}
+            with mock.patch.dict(packager.appimage_tools().RUNTIME_SHA256, pinned):
+                self.package(root, packager, "--appimage", "--appimage-runtime", str(runtime))
+                [appimage] = (root / "dist").glob("*.AppImage")
+                first = appimage.read_bytes()
+                # Packaging the same commit again gives the same bytes.
+                self.package(root, packager, "--appimage", env={"REX_APPIMAGE_RUNTIME": str(runtime)})
+                self.assertEqual(appimage.read_bytes(), first)
+                # Any other runtime is refused, whatever its name.
+                runtime.write_bytes(runtime_bytes + b"changed")
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    self.package(root, packager, "--appimage", "--appimage-runtime", str(runtime))
+            self.assertEqual(appimage.name, f"rex-rune-{VERSION}-{arch}.AppImage")
+            self.assertTrue(os.access(appimage, os.X_OK))
+            self.assertEqual(first[:len(runtime_bytes)], runtime_bytes)
+            extracted = root / "extracted"
+            subprocess.run(["unsquashfs", "-q", "-no-progress", "-o", str(len(runtime_bytes)),
+                            "-d", str(extracted), str(appimage)], check=True, capture_output=True)
+            self.assertEqual((extracted / "usr/share/rex-rune/channel").read_text(), "channel=appimage\n")
+            self.assertEqual(os.readlink(extracted / "usr/bin/rex-linux"), "rex-rune")
+            self.assertEqual(subprocess.run([extracted / "AppRun", "--version"], capture_output=True, text=True,
+                                            check=True, env={**os.environ, "APPDIR": "/nonexistent"}).stdout,
+                             f"rex-rune {VERSION}\n")
+            self.assertNotIn("LD_LIBRARY_PATH", (extracted / "AppRun").read_text())
+            # AppRun hands every argument over unchanged, empty ones and spaces included.
+            echo = extracted / "usr/bin/rex-rune"
+            echo.unlink()
+            echo.write_text('#!/bin/sh\nfor arg in "$@"; do printf "[%s]\\n" "$arg"; done\n')
+            echo.chmod(0o755)
+            argv = ["a b", "", "it's", "$HOME", "--title=x  y", "*"]
+            self.assertEqual(subprocess.run([extracted / "AppRun", *argv], capture_output=True, text=True, check=True).stdout,
+                             "".join(f"[{arg}]\n" for arg in argv))
+            launcher = (extracted / "dev.shuv.rex-rune.desktop").read_text()
+            self.assertEqual(launcher, (extracted / "usr/share/applications/dev.shuv.rex-rune.desktop").read_text())
+            self.assertIn("Exec=rex-rune\n", launcher)
+            self.assertIn(f"X-AppImage-Version={VERSION}\n", launcher)
+            self.assertNotIn("TryExec=", launcher)
+            subprocess.run(["desktop-file-validate", str(extracted / "dev.shuv.rex-rune.desktop")], check=True)
+            for size in (32, 128, 256):
+                self.assertTrue((extracted / f"usr/share/icons/hicolor/{size}x{size}/apps/dev.shuv.rex-rune.png").is_file())
+            self.assertEqual((extracted / "dev.shuv.rex-rune.png").read_bytes(),
+                             (SCRIPTS.parent / "resources/icons/256x256/apps/dev.shuv.rex-rune.png").read_bytes())
+            self.assertEqual(os.readlink(extracted / ".DirIcon"), "dev.shuv.rex-rune.png")
+            for name in ("LICENSE", "README.md", "CHANGELOG.md", "BUILD-INFO"):
+                self.assertTrue((extracted / "usr/share/doc/rex-rune" / name).is_file(), name)
+            self.assertEqual((extracted / "usr/share/doc/rex-rune/licenses/AppImage-type2-runtime-LICENSE").read_bytes(),
+                             (SCRIPTS.parent / "packaging/appimage/LICENSE-type2-runtime").read_bytes())
+            self.assertEqual([p for p in extracted.rglob("*.so*")], [])
+            # Nothing else: no host libraries, launchers for other formats or install scripts.
+            self.assertEqual(sorted(p.name for p in extracted.iterdir()),
+                             [".DirIcon", "AppRun", "dev.shuv.rex-rune.desktop", "dev.shuv.rex-rune.png", "usr"])
+            self.assertEqual(sorted(p.name for p in (extracted / "usr").iterdir()), ["bin", "share"])
+
+    @unittest.skipUnless(os.environ.get("REX_APPIMAGE_RUNTIME"), "set REX_APPIMAGE_RUNTIME to the fetched pinned runtime")
+    def test_appimage_starts_through_the_pinned_runtime_without_fuse(self):
+        packager = load_packager()
+        arch = os.uname().machine
+        runtime = Path(os.environ["REX_APPIMAGE_RUNTIME"])
+        with tempfile.TemporaryDirectory(prefix="rex-appimage-run-test-") as temp:
+            root = Path(temp)
+            self.package(root, packager, "--appimage", "--appimage-runtime", str(runtime))
+            appimage = root / "dist" / f"rex-rune-{VERSION}-{arch}.AppImage"
+            home = root / "home"
+            (home / "tmp").mkdir(parents=True)
+            # APPIMAGELAUNCHER_DISABLE: where AppImageLauncher has claimed AppImages through
+            # binfmt_misc, start this one directly instead of opening its integration dialog.
+            env = {**os.environ, "HOME": str(home), "TMPDIR": str(home / "tmp"), "XDG_CACHE_HOME": str(home / ".cache"),
+                   "APPIMAGELAUNCHER_DISABLE": "1"}
+            for args, expected in ((["--appimage-extract-and-run", "--version"], f"rex-rune {VERSION}\n"),
+                                   (["--appimage-version"], None)):
+                with self.subTest(args=args):
+                    result = subprocess.run([str(appimage), *args], env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if expected:
+                        self.assertEqual(result.stdout, expected)
+            subprocess.run([str(appimage), "--appimage-extract", "usr/share/rex-rune/channel"],
+                           cwd=home, env=env, check=True, capture_output=True, timeout=60)
+            self.assertEqual((home / "squashfs-root/usr/share/rex-rune/channel").read_text(), "channel=appimage\n")
 
 
 class ManifestTests(unittest.TestCase):
@@ -210,12 +310,13 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(set(value["targets"]), set(TARGETS))
         for target, arch in TARGETS.items():
             entry = value["targets"][target]
-            self.assertEqual(set(entry), {"min_glibc", "tarball", "archive", "deb", "pacman", "rpm"})
+            self.assertEqual(set(entry), {"min_glibc", "tarball", "archive", "deb", "pacman", "rpm", "appimage"})
             self.assertEqual(set(entry["tarball"]), {"url", "size", "sha256"})
             self.assertEqual(set(entry["archive"]), {"url", "size", "sha256"})
             self.assertEqual(set(entry["deb"]), {"name", "size", "sha256"})
             self.assertEqual(set(entry["pacman"]), {"name", "size", "sha256"})
             self.assertEqual(set(entry["rpm"]), {"name", "size", "sha256"})
+            self.assertEqual(set(entry["appimage"]), {"name", "size", "sha256"})
             self.assertEqual(entry["min_glibc"], "2.39")
             cpu = target.split("-linux-")[0]
             # `tarball` is what the 0.7.x updater downloads: the bridge under the old name.
@@ -223,7 +324,8 @@ class ManifestTests(unittest.TestCase):
                                ("archive", f"rex-rune-{VERSION}-{target}.tar.gz"),
                                ("deb", f"rex-rune_{VERSION}_{arch}.deb"),
                                ("pacman", f"rex-rune-bin-{VERSION}-1-{cpu}.pkg.tar.zst"),
-                               ("rpm", f"rex-rune-{VERSION}-1.{cpu}.rpm")):
+                               ("rpm", f"rex-rune-{VERSION}-1.{cpu}.rpm"),
+                               ("appimage", f"rex-rune-{VERSION}-{cpu}.AppImage")):
                 package = entry[kind]
                 self.assertEqual(package["size"], len(self.packages[name]))
                 self.assertEqual(package["sha256"], hashlib.sha256(self.packages[name]).hexdigest())

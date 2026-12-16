@@ -255,13 +255,20 @@ fn append_tabs(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32, f32) 
             e = e.max_w(room);
         }
         if active && !(local && single) {
+            let pill = el()
+                .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                .radius(radius)
+                .continuous_corners()
+                .border(1., border_strong());
+            // Under a translucent window the pill keeps the window's opacity inside its
+            // border, which stays opaque.
+            let pill = if s.background_opacity() < 1. {
+                pill.child(see_through(p.surface_active_tab, radius, 1.))
+            } else {
+                pill.fill(rgb(p.surface_active_tab))
+            };
             e = e.child(
-                el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
-                    .radius(radius)
-                    .continuous_corners()
-                    .fill(rgb(p.surface_active_tab))
-                    .border(1., border_strong())
-                    .matched(tab_key(slot, "tab-pill", session))
+                pill.matched(tab_key(slot, "tab-pill", session))
                     .transition(no_presence())
                     .motion(SNAPPY),
             );

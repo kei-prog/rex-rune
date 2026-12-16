@@ -32,6 +32,8 @@ case. Rex only writes updates to the configured location.
 - Only a release install whose schema-1 receipt matches the running binary and
   version can update itself. Source, pacman (`rex-rune-bin`), deb, RPM, Nix and other
   package channels keep their existing instructions. No sudo or root operations.
+- An AppImage is never updated in place (see [AppImages](#appimages)), even when an
+  install.sh receipt exists on the same machine.
 - The binary, launcher, three icons and receipt must be user-writable regular
   files in existing directories under `~/.local`, on one filesystem. Custom
   `XDG_BIN_HOME` / `XDG_DATA_HOME` paths are supported within that boundary.
@@ -248,6 +250,22 @@ percentage.
 Not verified: the polkit dialog on a real desktop, and an upgrade against the
 production package site (that needs a release newer than an installed `rex-rune-bin`
 that has the helper). The headless tests never start `pkexec`.
+
+## AppImages
+
+An AppImage is detected as the `appimage` channel (Settings → Updates says
+**AppImage**) when its `usr/share/rex-rune/channel` marker says `channel=appimage`,
+or when the AppImage runtime's `APPIMAGE` variable is set and this binary is inside
+its `APPDIR`. Both are checked before any install.sh receipt. `APPIMAGE` is ignored
+without `APPDIR` or for a binary outside it: programs started from an AppImage terminal
+inherit both variables. Update checks run as for any official build. A newer release
+gets guidance to download `rex-rune-<version>-<arch>.AppImage` from GitHub Releases,
+verify it against the signed `SHA256SUMS`, or update it in Gear Lever or another
+AppImage manager. There is no **Update now**, **Copy command** or **Install updates
+automatically**: the running image is a read-only mount, and the installer refuses
+any channel but a verified install.sh install. `latest.json` lists each target's
+AppImage (`appimage`: name, size and SHA-256) for reference; clients read it as
+optional, so manifests from before AppImages still parse.
 
 ## Automatic installation
 

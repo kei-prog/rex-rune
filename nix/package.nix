@@ -72,10 +72,8 @@ rustPlatform.buildRustPackage {
   cargoLock = {
     lockFile = ../Cargo.lock;
     outputHashes = {
-      # Rune and its registry patches, except the macOS adapter below.
-      "rune-kit-0.0.1" = "sha256-Ex1WyL2vPLZjBaa01fp7SpJJcNgb316SPCExD1J1BK0=";
-      # Remove when the main Rune pin includes #7138.
-      "rune-accesskit-macos-0.27.2" = "sha256-r/yS42xmk57io+4z0cHzeZx7P3JTV/pHU/kEuIkhtTI=";
+      # All Rune git packages, including the registry patches, share this checkout.
+      "rune-kit-0.0.1" = "sha256-mX6aTkna/m2u07D8IX+4+JLcBRLHb4rjdZ2zy7LnMew=";
     };
   };
   nativeBuildInputs = [

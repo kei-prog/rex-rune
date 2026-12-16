@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- **AppImages for immutable desktops.** Linux releases include `rex-rune-X.Y.Z-x86_64.AppImage` and `rex-rune-X.Y.Z-aarch64.AppImage`, for Bazzite, Fedora Kinoite and other atomic systems where layering packages with `rpm-ostree` is unwelcome. Run one directly, add it to the menu with Gear Lever, or use `--appimage-extract-and-run` where FUSE is missing. It bundles no libraries, so it uses the system's own graphics drivers, and needs glibc 2.39 or newer like the other formats. The AppImages are covered by the signed checksums, `latest.json` and build attestations, and Settings → Updates tells an AppImage install to download the next AppImage (or update it in Gear Lever) rather than replacing the running file. The no-root `install.sh` also works on these systems. Thanks to LstVkng for the request ([#416](https://github.com/shuv1337/rex-rune/issues/416)).
+- **Background opacity.** On Linux, Settings → Interface → Appearance has **Background opacity**, 100% by default, so the desktop shows through the window and terminal background while text, the cursor, selections and controls stay opaque. **Background opacity for coloured cells** makes cells a program colours translucent too. Both follow Ghostty's `background-opacity` and `background-opacity-cells`, and `--background-opacity` sets it for one launch. On X11 it needs a compositing manager; without one the window stays opaque. Thanks to Ian Weller ([@maladroitthief](https://github.com/maladroitthief)) for the implementation ([#392](https://github.com/shuv1337/rex-rune/issues/392)).
+
+### Changed
+
+- Rune advances 152 commits from `ac6d2755` to `b6370e54` ([#409](https://github.com/shuv1337/rex-rune/pull/409)). The macOS accessibility adapter no longer needs a pin of its own, since Rune now includes its fix ([#7138](https://github.com/anomalyco/rune/pull/7138)). On X11 a window's size limits stay right when it moves to a screen with another scale, and on Windows and macOS full-screen, maximized and DPI changes are handled more carefully ([#7349](https://github.com/anomalyco/rune/pull/7349)). On macOS and Windows, Rune's clipboard uses the system clipboard directly instead of through `arboard` ([#7263](https://github.com/anomalyco/rune/pull/7263)). Rex Rune's primary selection on Linux is unchanged.
+
+### Fixed
+
+- **One notification across windows ([#405](https://github.com/shuv1337/rex-rune/issues/405)).** Opening several Rex Rune windows no longer repeats the same desktop alert or activity sound. Looking at a tab in the focused window keeps it quiet and dismisses its alerts, including those sent by another window. Each window still tracks its own unread activity.
+- Rex Rune connects to SSH hosts whose login shell makes `cat` an alias or function, such as fish with `alias cat=bat`. The command that holds the forward open now runs the host's own `cat` through `sh`, so an alias or function cannot hold back its reply. Before, the forward never confirmed and the connection kept retrying. Thanks to [@daniel-brandenburg](https://github.com/daniel-brandenburg) for the report ([#402](https://github.com/shuv1337/rex-rune/issues/402), [#406](https://github.com/shuv1337/rex-rune/pull/406)).
+- The mock Rex servers in the app's tests stop and join their thread when the test drops them, so a test that fails before the host worker connects leaves no thread or open port behind. Test-only ([#404](https://github.com/shuv1337/rex-rune/issues/404), [#407](https://github.com/shuv1337/rex-rune/pull/407)).
+
 ## 0.21.0 - 2026-12-14
 
 Fedora, Enterprise Linux 10 and openSUSE users can now install and update Rex Rune from a signed RPM repository. Shortcuts, key modes and custom actions from this computer's Rex config work in sessions on other hosts. Terminal fonts gain weights and apply at once, and the cursor can blink. Rounded window corners and an Undo Close time limit are new settings, and Rex Rune negotiates Rex Server API 41.

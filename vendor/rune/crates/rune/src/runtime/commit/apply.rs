@@ -6,6 +6,9 @@ mod channels;
 mod exits;
 mod finalize;
 mod growth;
+pub(in crate::runtime) use growth::nested::{
+    compute_nested_growth_deficit, node_stacks_forward_vertically, node_stacks_vertically,
+};
 pub(in crate::runtime::commit) use growth::{resolve_margin_len, resolve_stack_margins};
 mod keep_epoch;
 pub(in crate::runtime) mod scan;
@@ -23,7 +26,7 @@ impl RuntimeCore {
     /// state (or latched a follow-up focus request), so `commit` can reflect it in the same frame.
     pub(in crate::runtime) fn apply(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> bool {
         let _apply_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, clock_generation_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, retained_rebuilt, retained_region_reads, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
+        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, clock_generation_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         let rebound_press = self.rebound_press_path(&nodes);
         let unfroze_ids = std::mem::take(&mut self.edit.selectable.unfroze_ids);
         self.commit.defaults = defaults;
@@ -196,10 +199,13 @@ impl RuntimeCore {
         let unseen = self.unseen_before_and_after(&nodes, &skip_spans, unseen_needed, &mut scratch.unseen, &mut scratch.old_finder);
         let mut unkeyed_snap = apply_scratch::take_cleared(&mut scratch.unkeyed_snap);
         if !first && !matches!(kind, relayout::CommitKind::Relayout) {
-            unkeyed::check_unkeyed_shifts_into(
+            let has_unkeyed_abs = cfg!(debug_assertions)
+                || self.commit.key_diagnostics.warnings.is_some()
+                || unkeyed::has_unkeyed_abs(&next_summary, &nodes, &taffy);
+            unkeyed::check_unkeyed_shifts_with_abs(
                 &self.tree.nodes[..old_present_len], &nodes, &memo_reused, &self.tree.node_index, &taffy,
                 &mut self.commit.key_diagnostics.warnings, &mut scratch.old_unkeyed, &mut scratch.new_unkeyed,
-                &mut scratch.unkeyed_touched, &mut unkeyed_snap,
+                &mut scratch.unkeyed_touched, &mut unkeyed_snap, has_unkeyed_abs,
             );
         }
         // `El::matched` elements of this tree: (id, index, newly mounted).
@@ -307,6 +313,7 @@ impl RuntimeCore {
             }).copied();
             let lands = instant || nodes[i].instant_changes() || hidden_snap;
             let layout_instant = lands || row_like || tx.relayout || is_virtual
+                || old.is_some_and(|o| self.tree.nodes[o].deferred_offscreen())
                 || (!self.tree.aspect_snap.is_empty() && self.tree.aspect_snap.contains(&id));
 
             let existing_slot = self.scene.slot_of(id);
@@ -694,10 +701,6 @@ impl RuntimeCore {
         (scratch.concealed, scratch.arrivals, scratch.mounted, scratch.unseen_ids, scratch.parent_slots) = (concealed, arrivals, mounted, unseen_ids, parent_slots);
         (scratch.slid, scratch.top_moved, scratch.rides_y, scratch.parent_dh) = (slid, top_moved, rides_y, parent_dh);
         (scratch.held, scratch.unkeyed_snap, scratch.has_revealed, scratch.unseen.unseen, scratch.live_by_id) = (held, unkeyed_snap, next_has_revealed, unseen, live_by_id);
-        #[cfg(not(feature = "baseline-taffy"))]
-        let mut taffy = taffy;
-        #[cfg(not(feature = "baseline-taffy"))]
-        taffy.clear_box_written();
         self.finalize_apply(
             app,
             tx,
@@ -710,8 +713,10 @@ impl RuntimeCore {
                 memo_reused,
                 above_fit_styles,
                 root_authored_height,
+                carried_non_reused,
                 retained_rebuilt,
                 retained_region_reads,
+                eager_scroll_culls,
                 #[cfg(debug_assertions)]
                 retained_snapshots,
                 rebound_press,

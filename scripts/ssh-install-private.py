@@ -72,7 +72,7 @@ def cases(work):
             assert (work / "hosts-added").exists() == (mode in ("", "linger"))
             if next_offer == "sock":
                 assert output("forward") == "forwarded"
-                assert (work / "accepted").exists() and "cat" in (work / "remote.log").read_text().splitlines()
+                assert (work / "accepted").exists() and "sh -c 'exec cat'" in (work / "remote.log").read_text().splitlines()
             print(f"PASS {mode or 'all yes'}: {count} questions, {next_offer}", flush=True)
 
         reset(work)

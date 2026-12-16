@@ -96,6 +96,7 @@ Built today. Steps 1 to 5 can run any time; step 6 starts the clock.
     | (after PR U2) | 14: plus two `.pkg.tar.zst` and their `.sig` files |
     | 0.8.0 | 16: plus two bridge tarballs for the 0.7.x updater |
     | After 0.20.1 | 18: plus two `.rpm`s |
+    | After 0.21.0 | 20: plus two `.AppImage`s |
 
 11. **[Agent] Verify the published release.**
 
@@ -109,7 +110,7 @@ Built today. Steps 1 to 5 can run any time; step 6 starts the clock.
     cd "$work"
     python3 scripts/sign-release.py --tag "$tag" --verify-only
     (cd dist && sha256sum -c SHA256SUMS)
-    for file in dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.pkg.tar.zst dist/install.sh; do
+    for file in dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.AppImage dist/*.pkg.tar.zst dist/install.sh; do
       gh attestation verify "$file" --repo "$repo"
     done
     curl -fsSL "https://github.com/$repo/releases/latest/download/latest.json" |

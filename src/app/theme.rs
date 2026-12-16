@@ -5,7 +5,7 @@ use rex_rune::settings::ChromeTheme;
 use rune::{Color, El, Icon, Shadow, Spring, SpringPair, TextStyle, Transition};
 use rune_kit::{Kit, PaletteFocus, PaletteSeed, SwitchLook};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{Arc, LazyLock, OnceLock},
 };
 
@@ -293,6 +293,26 @@ impl Palette {
 }
 thread_local! {
     static ACTIVE: RefCell<Arc<Palette>> = RefCell::new(MIDNIGHT.clone());
+    static SEE_THROUGH: Cell<bool> = const { Cell::new(false) };
+}
+/// Whether the window's background is drawn translucent (Background opacity), as the view
+/// last set it, for surfaces drawn with no `Workspace` at hand ([`chip`]).
+pub fn set_see_through(on: bool) {
+    SEE_THROUGH.set(on);
+}
+/// An opaque surface's `fill` under a translucent window: an inert child that replaces the
+/// colour beneath and keeps its opacity (`SrcAtop`), so the surface is exactly as see-through
+/// as the window, with no second fill stacked on the first. Add it before the element's other
+/// children, which then draw over it as usual. `inset` keeps it inside a border of that
+/// width, which stays opaque.
+pub fn see_through(fill: u32, radius: f32, inset: f32) -> El {
+    rune::el()
+        .pin(Some(inset), Some(inset), Some(inset), Some(inset))
+        .radius((radius - inset).max(0.))
+        .continuous_corners()
+        .fill(rgb(fill))
+        .blend_mode(rune::BlendMode::SrcAtop)
+        .inert()
 }
 pub fn palette() -> Arc<Palette> {
     ACTIVE.with_borrow(Arc::clone)
@@ -597,10 +617,12 @@ pub fn mono(size: f32) -> TextStyle {
     TextStyle::new(size, 450.).mono()
 }
 
-/// A glassy pill every control in the bar sits on.
+/// A glassy pill every control in the bar sits on. A theme's opaque raised colour gives way
+/// to the glass tint under a translucent window, so the chip is as see-through as its bar.
 pub fn chip(e: El) -> El {
     let p = palette();
-    e.fill(p.surface_raised.map_or_else(|| tint(0.055), rgb))
+    let raised = p.surface_raised.filter(|_| !SEE_THROUGH.get());
+    e.fill(raised.map_or_else(|| tint(0.055), rgb))
         .border(1., p.border_strong.map_or_else(|| tint(0.13), rgb))
         .radius(8.)
         .continuous_corners()

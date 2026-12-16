@@ -294,7 +294,6 @@ impl Host {
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", x11)))]
         let _ = w;
-
     }
 
     /// Whether this window is currently idle and eligible to defer a redraw for `Tx::hold_frame`.
@@ -463,7 +462,7 @@ impl Host {
         let (changed, quiet) = (changed || answered || offscreen_changed, quiet && !answered && !offscreen_changed);
         let untouched_before = self.win.as_ref().is_some_and(|w| w.loop_frame.is_untouched());
         if wake && !quiet && let Some(w) = &mut self.win { w.loop_frame.touched(); }
-        let urgent = requests.urgent || self.app.rt_mut().take_urgent_frame();
+        let urgent = requests.urgent || self.app.rt_mut().take_urgent_frame() || self.app.rt().patch_pending();
         let asked_hold = self.app.rt_mut().take_hold_frame();
         // A launcher's cached reveal draws nothing; a hidden one renders its changes hidden,
         // paced (`refresh_hidden`). A covered or minimised one runs them without asking for a
@@ -690,7 +689,9 @@ impl Host {
         { l.native.prime.stop(); }
         let was = self.life.cover(cover, on);
         l.backoff_step(BackoffEvent::Uncovered);
-        l.presented = None;
+        if was != self.life.covered() {
+            l.presented = None;
+        }
         let live = self.life.uncovered() && !l.minimized();
         if self.life.covered() {
             let _ = hold::step(&mut self.frame_hold, FrameHoldEvent::Reset);
@@ -730,6 +731,7 @@ impl Host {
     }
 
     pub(in crate::window) fn rest_step(&mut self, event: RestEvent) {
+        #[cfg(target_os = "macos")] if matches!(event, RestEvent::Unseen) { crate::platform::macos::launch::on_window_rest(self.slot as u64); }
         for effect in rest::step(&mut self.rest, event) {
             match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
@@ -742,14 +744,12 @@ impl Host {
     /// Runs a due non-blocking retry of what a give-back left in flight; once it retires on a
     /// rested window, the staging chunks it held are trimmed too.
     pub(in crate::window) fn retire_due(&mut self, now: crate::time::Instant) {
-        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested {
-            if let Some((_, renderer)) = &mut self.gpu {
-                renderer.trim_uploads();
-            }
+        if !self.retire.poll_due(now) { return; }
+        #[cfg(target_os = "macos")] self.on_macos_drawable_retire_due();
+        if self.rest == crate::window::Rest::Rested {
+            if let Some((_, renderer)) = &mut self.gpu { renderer.trim_uploads(); }
             #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-            if let Some((_, renderer)) = &mut self.parked_gpu {
-                renderer.trim_uploads();
-            }
+            if let Some((_, renderer)) = &mut self.parked_gpu { renderer.trim_uploads(); }
         }
     }
 
@@ -769,7 +769,9 @@ impl Host {
         crate::window::rest::maybe_trim_heap();
     }
 
-    fn give_back(&mut self, all: bool) { self.give_back_with_warning(all, false); }
+    fn give_back(&mut self, all: bool) {
+        self.give_back_with_warning(all, false); #[cfg(target_os = "macos")] { self.on_macos_drawable_rest(all); crate::platform::macos::launch::on_window_rest(self.slot as u64); }
+    }
 
     pub(in crate::window) fn give_back_with_warning(&mut self, all: bool, memory_warning: bool) {
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {

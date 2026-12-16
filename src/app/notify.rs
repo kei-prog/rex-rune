@@ -5,6 +5,7 @@
 //! focus) and shows its tab.
 use super::platform::notify::Desktop;
 use super::workspace::{HostId, Workspace};
+use rex_rune::notify_coord::{Coordinator, Doorbell};
 use rune::AppHandle;
 use std::collections::HashMap;
 
@@ -27,6 +28,8 @@ pub struct NoteTarget {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
+    /// Names the exact tab/block claim, independent of the desktop's reusable id.
+    pub note_gen: Option<u64>,
     pub summary: String,
     pub body: String,
     pub target: Option<NoteTarget>,
@@ -43,6 +46,7 @@ pub enum Kind {
 impl Note {
     fn test() -> Self {
         Self {
+            note_gen: None,
             summary: "Rex test notification".into(),
             body: "Desktop notifications can reach this desktop.".into(),
             target: None,
@@ -56,7 +60,7 @@ pub struct Notifier {
 }
 
 impl Notifier {
-    pub fn spawn(handle: AppHandle<Workspace>) -> Self {
+    pub fn spawn(handle: AppHandle<Workspace>, coord: Coordinator) -> Self {
         let (notes, receiver) = flume::unbounded();
         let _ = std::thread::Builder::new()
             .name("rex-notifications".into())
@@ -67,7 +71,7 @@ impl Notifier {
                 else {
                     return;
                 };
-                runtime.block_on(run(receiver, handle));
+                runtime.block_on(run(receiver, handle, coord));
             });
         Self { notes }
     }
@@ -82,6 +86,7 @@ impl Workspace {
         #[cfg(test)]
         {
             if cfg!(test) {
+                self.notification_outbox.ledger.coord = self.notify_coord.clone();
                 self.notification_health = self.notification_outbox.execute(command);
                 return;
             }
@@ -93,7 +98,7 @@ impl Workspace {
             let handle = self.handle.clone();
             if !self
                 .notifier
-                .get_or_insert_with(|| Notifier::spawn(handle))
+                .get_or_insert_with(|| Notifier::spawn(handle, self.notify_coord.clone()))
                 .send(command)
             {
                 self.notifier = None;
@@ -143,32 +148,43 @@ pub fn notify_restart_failure(message: &str) -> anyhow::Result<()> {
     super::platform::notify::restart_failure(message)
 }
 
+async fn wait_for_dismissal(bell: Option<&Doorbell>, retry: Option<tokio::time::Instant>) {
+    if let Some(deadline) = retry {
+        tokio::time::sleep_until(deadline).await;
+    } else if let Some(bell) = bell {
+        bell.recv().await;
+    } else {
+        // A long runtime path can exceed the Unix socket path limit.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
 /// The worker: run commands, and follow what the desktop does with the notes it was given.
 /// A lost service reports one health update and waits for a later command to reconnect.
-async fn run(notes: flume::Receiver<Command>, handle: AppHandle<Workspace>) {
+async fn run(notes: flume::Receiver<Command>, handle: AppHandle<Workspace>, coord: Coordinator) {
     let mut desktop = Desktop::new();
-    let mut ledger = Ledger::default();
+    let mut ledger = Ledger::new(coord);
+    let mut bell: Option<Doorbell> = None;
     // Activation tokens for live notifications, where the desktop sends them.
     let mut tokens = HashMap::new();
-    // Seeing a tab sends a command on every activity update; wake the UI only for news.
+    // Wake the UI only for news.
     let mut shown = ledger.health.clone();
     loop {
+        let identity = desktop.identity();
+        let retry = ledger.retry_at;
+        let mut test = false;
         tokio::select! {
             command = notes.recv_async() => {
                 let Ok(command) = command else { return };
                 // A test always answers: the UI is showing "Sending test…".
-                let test = matches!(command, Command::Test);
-                let identity = desktop.identity();
+                test = matches!(command, Command::Test);
+                if bell.is_none() && matches!(&command, Command::Send(n) if n.note_gen.is_some()) {
+                    bell = ledger.coord.listen();
+                }
                 ledger.execute(command, &mut desktop).await;
-                if desktop.identity() != identity {
-                    tokens.clear();
-                }
-                tokens.retain(|id, _| ledger.target(*id).is_some());
-                if ledger.health != shown || test {
-                    shown = ledger.health.clone();
-                    let health = shown.clone();
-                    handle.update(move |s, _| s.notification_health_posted(health, test));
-                }
+            }
+            _ = wait_for_dismissal(bell.as_ref(), retry), if ledger.coordinated() => {
+                ledger.dismiss(&mut desktop, &[]).await;
             }
             event = desktop.event() => match event {
                 Event::ActivationToken(id, token) => {
@@ -190,11 +206,17 @@ async fn run(notes: flume::Receiver<Command>, handle: AppHandle<Workspace>) {
                 Event::Lost(reason) => {
                     tokens.clear();
                     ledger.health.service = Service::Unreachable(reason);
-                    shown = ledger.health.clone();
-                    let health = shown.clone();
-                    handle.update(move |s, _| s.notification_health_posted(health, false));
                 }
             }
+        }
+        if desktop.identity() != identity {
+            tokens.clear();
+        }
+        tokens.retain(|id, _| ledger.target(*id).is_some());
+        if ledger.health != shown || test {
+            shown = ledger.health.clone();
+            let health = shown.clone();
+            handle.update(move |s, _| s.notification_health_posted(health, test));
         }
     }
 }

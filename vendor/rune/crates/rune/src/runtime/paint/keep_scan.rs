@@ -262,10 +262,12 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
         && !has_versioned_shape
         && rt.paint.row_dy.is_empty()
         && rt.paint.row_h.is_empty()
+        && rt.paint.row_phase_pt.is_empty()
         && !has_row_mask)
         .then(|| {
             let mut h = rune_motion::Fx::default();
             bits(&mut h, &[0.0, -1.0, -1.0]);
+            h.write_u64(0);
             h.write_u8(1 << 1);
             h.finish()
         });
@@ -295,9 +297,12 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
     }
 }
 
-/// Matches current nodes to previous paint indices via cursor advance, 1-step lookahead, and suffix-only `by_id`.
-pub(super) fn match_prev_ids(nodes: &[Node], prev: &[PaintRec], prev_max_id: u64, old: &mut Vec<u32>, by_id: &mut HashMap<NodeId, u32>) -> u64 {
+/// Matches current nodes to previous paint indices via cursor advance, 1-step lookahead, and
+/// suffix-only `by_id`, returning `(cur_max_id, same_topo)` where `same_topo` is true iff
+/// `prev.len() == nodes.len()` and every node `i` matched `o == i` with identical `up`.
+pub(super) fn match_prev_ids(nodes: &[Node], prev: &[PaintRec], prev_max_id: u64, old: &mut Vec<u32>, by_id: &mut HashMap<NodeId, u32>) -> (u64, bool) {
     old.clear(); reserve_twin_headroom(old, nodes.len(), 64); old.resize(nodes.len(), NONE); by_id.clear();
+    let mut same_topo = prev.len() == nodes.len();
     let (mut cursor, mut unvisited_lo, mut built, mut cur_max) = (0usize, 0usize, false, 0u64);
     for (i, node) in nodes.iter().enumerate() {
         let id = node.id;
@@ -311,9 +316,17 @@ pub(super) fn match_prev_ids(nodes: &[Node], prev: &[PaintRec], prev_max_id: u64
             if !built { by_id.extend(prev[unvisited_lo..].iter().enumerate().map(|(d, r)| (r.id, (unvisited_lo + d) as u32))); built = true; }
             by_id.get(&id).map(|&o| o as usize)
         };
-        if let Some(o) = o { old[i] = o as u32; cursor = o + 1; }
+        if let Some(o) = o {
+            old[i] = o as u32;
+            cursor = o + 1;
+            if same_topo && (o != i || prev[i].up != node.parent().map_or(0, |p| (i - p) as u32)) {
+                same_topo = false;
+            }
+        } else {
+            same_topo = false;
+        }
     }
-    cur_max
+    (cur_max, same_topo)
 }
 
 /// Fills `SCAN_FITS` (`static_ok` per node) in `k.scan_flags`, reusing cached bits across
@@ -350,6 +363,8 @@ fn own_key_with(
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
     bits(&mut h, &[rt.paint.row_dy_at(i), rt.paint.row_h_at(i), rt.paint.row_mask_at(i)]);
+    let row_phase_pt = rt.paint.row_phase_pt_at(i);
+    h.write_u64(if row_phase_pt == 0.0 { 0 } else { row_phase_pt.to_bits() });
     if rt.tree.nodes[i].virtual_list() {
         h.write_u64(rt.virtual_growth_origin(i).to_bits());
     }
