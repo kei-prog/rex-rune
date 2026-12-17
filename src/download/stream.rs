@@ -54,6 +54,8 @@ pub enum Outcome {
 
 /// One file to receive.
 pub struct Job<'a> {
+    /// How the host's connections are dialed.
+    pub dial: &'a transport::DialContext,
     /// The host's data endpoint: where uploads go too (the local end of an SSH forward).
     pub endpoint: &'a str,
     pub ticket: &'a str,
@@ -88,9 +90,11 @@ const RELEASE: Duration = Duration::from_secs(2);
 /// no notice of the client giving up; opening the stream and closing it at once frees both. Best
 /// effort and bounded: a failure here leaves what Rex's expiry would have done anyway. Not for a
 /// ticket whose control connection is gone, which Rex has already revoked.
-pub async fn release(endpoint: &str, ticket: &str) {
+pub async fn release(dial: &transport::DialContext, endpoint: &str, ticket: &str) {
     let _ = tokio::time::timeout(RELEASE, async {
-        let Ok(mut socket) = transport::socket(endpoint, "/api/data", super::PROTOCOL).await else {
+        let Ok(mut socket) =
+            transport::socket_via(dial, endpoint, "/api/data", super::PROTOCOL).await
+        else {
             return;
         };
         if wire::handshake(&mut socket, ticket).await.is_ok() {
@@ -132,7 +136,8 @@ pub async fn receive(
 
     // Open the stream promptly: an unopened ticket holds the file and a slot on the server.
     let connected = async {
-        let mut socket = transport::socket_with_config(
+        let mut socket = transport::socket_with_config_via(
+            job.dial,
             job.endpoint,
             "/api/data",
             super::PROTOCOL,
@@ -155,7 +160,7 @@ pub async fn receive(
         s = &mut stop => {
             // The ticket was never opened: free it on Rex now.
             if s == Stop::Cancel {
-                release(job.endpoint, job.ticket).await;
+                release(job.dial, job.endpoint, job.ticket).await;
             }
             return stopped(s);
         }

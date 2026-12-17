@@ -64,6 +64,7 @@ async fn managed_forwards_are_bounded_stop_on_session_close_and_ignore_switches(
         ssh_auth_sock: None,
         prompts_enabled: false,
         max_api_revision: transport::API_REVISION,
+        dial: transport::DialContext::direct(),
         ssh_program: Some(PathBuf::new()),
         tunnel_dir: None,
     };
@@ -362,6 +363,7 @@ fn spawn_with_fake_ssh(
             ssh_auth_sock,
             prompts_enabled: false,
             max_api_revision: transport::API_REVISION,
+            dial: transport::DialContext::direct(),
             ssh_program: Some(ssh_program),
             tunnel_dir: Some(tunnel_dir),
         },

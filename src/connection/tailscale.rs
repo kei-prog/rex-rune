@@ -1,5 +1,6 @@
 //! Built-in Tailscale changes a person asks for on Settings -> Server: turning it on or off,
-//! choosing whether tailnet members may connect, asking for a sign-in link and signing out.
+//! choosing whether tailnet members may connect, whether the server's machine may connect out
+//! through it (API 32 `outbound`), asking for a sign-in link and signing out.
 //!
 //! Each change is one detached request on the connection it was asked on. It is never sent on
 //! another connection epoch, never retried, and a host has at most one in flight. The reply's
@@ -17,6 +18,8 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+/// The first API revision whose `server.tailscale.enable` takes `outbound`.
+pub const OUTBOUND_API_REVISION: u32 = 32;
 /// `server.tailscale.login` and `server.tailscale.logout` wait up to 10 seconds for Tailscale.
 pub const TIMEOUT: Duration = Duration::from_secs(12);
 /// Longest server-supplied text shown, in characters.
@@ -36,6 +39,10 @@ pub enum TailscaleAction {
     /// worker sends it only if its latest report still says so, echoing that report's
     /// `outbound`.
     SetMemberAccess { allow_tailnet_members: bool },
+    /// While it is on, on API 32 or newer, choose whether programs on the server's machine may
+    /// connect out through it, keeping the reported member access. Tagged devices may change
+    /// it too.
+    SetOutbound { outbound: bool },
     /// Turn it off, keeping its sign-in.
     Disable,
     /// Ask Tailscale for a sign-in link.
@@ -47,7 +54,9 @@ pub enum TailscaleAction {
 impl TailscaleAction {
     pub fn method(&self) -> &'static str {
         match self {
-            Self::Enable { .. } | Self::SetMemberAccess { .. } => TailscaleEnable::NAME,
+            Self::Enable { .. } | Self::SetMemberAccess { .. } | Self::SetOutbound { .. } => {
+                TailscaleEnable::NAME
+            }
             Self::Disable => TailscaleDisable::NAME,
             Self::Login => TailscaleLogin::NAME,
             Self::Logout => TailscaleLogout::NAME,
@@ -70,6 +79,9 @@ impl TailscaleAction {
                 }
                 json!(enable)
             }
+            Self::SetOutbound { outbound } => {
+                json!(TailscaleEnable::new(latest.allow_tailnet_members).outbound(*outbound))
+            }
             Self::Disable => json!(TailscaleDisable::new()),
             Self::Login => json!(TailscaleLogin::new()),
             Self::Logout => json!(TailscaleLogout::new()),
@@ -77,9 +89,29 @@ impl TailscaleAction {
     }
 
     /// Why `latest` means this change is not sent now, if it does. `stale` says Rex reported
-    /// a change since `latest` and the status read for it has not answered.
-    fn skipped_by(&self, latest: &Tailscale, stale: bool) -> Option<Skip> {
+    /// a change since `latest` and the status read for it has not answered; `revision` is the
+    /// connection's API revision.
+    fn skipped_by(&self, latest: &Tailscale, stale: bool, revision: u32) -> Option<Skip> {
         match self {
+            Self::SetOutbound { .. } if revision < OUTBOUND_API_REVISION => Some(Skip::Refused(
+                "Not sent: this Rex server is older than API 32, so its Tailscale cannot connect out for its machine.",
+            )),
+            Self::SetOutbound { .. } if stale => Some(Skip::Refused(
+                "Not sent: Rex reported a built-in Tailscale change that has not been read yet. Try again once the new status shows.",
+            )),
+            Self::SetOutbound { .. } if !Phase::of(latest).is_on() => Some(Skip::Refused(
+                "Not sent: built-in Tailscale is off now, and connecting through it is only changed while it is on.",
+            )),
+            Self::SetOutbound { outbound: true } if latest.outbound == Some(true) => {
+                Some(Skip::Satisfied(
+                    "Connecting through this server's Tailscale is already on. Nothing was sent.",
+                ))
+            }
+            Self::SetOutbound { outbound: false } if latest.outbound != Some(true) => {
+                Some(Skip::Satisfied(
+                    "Connecting through this server's Tailscale is already off. Nothing was sent.",
+                ))
+            }
             Self::SetMemberAccess { .. } if stale => Some(Skip::Refused(
                 "Not sent: Rex reported a built-in Tailscale change that has not been read yet. Try again once the new status shows.",
             )),
@@ -101,6 +133,9 @@ impl TailscaleAction {
         match self {
             Self::Enable { .. } => "Could not turn on built-in Tailscale",
             Self::SetMemberAccess { .. } => "Could not change tailnet member access",
+            Self::SetOutbound { .. } => {
+                "Could not change connecting through this server's Tailscale"
+            }
             Self::Disable => "Could not turn off built-in Tailscale",
             Self::Login => "Could not get a Tailscale sign-in link",
             Self::Logout => "Could not sign out of Tailscale",
@@ -268,7 +303,11 @@ fn applied(tailscale: &Tailscale) -> String {
     } else {
         "Only the signed-in account may connect."
     };
-    format!("Done. Built-in Tailscale is {now}. {members}")
+    let outbound = match tailscale.outbound {
+        Some(true) => " Its machine may connect out through it.",
+        _ => "",
+    };
+    format!("Done. Built-in Tailscale is {now}. {members}{outbound}")
 }
 
 struct InFlight {
@@ -314,12 +353,13 @@ impl Writer {
         epoch: u64,
         action: TailscaleAction,
     ) -> rexrs::Result<()> {
-        let (live, latest, stale) = {
+        let (live, latest, stale, revision) = {
             let m = shared.model.lock().expect("host model");
             (
                 m.connection_epoch,
                 reported(&m.server_info).cloned(),
                 m.server_info.tailscale_stale,
+                m.protocol.api_revision.unwrap_or(0),
             )
         };
         let skip = if epoch != live {
@@ -335,7 +375,7 @@ impl Writer {
                 None => Some(Skip::Refused(
                     "Not sent: this server does not report built-in Tailscale.",
                 )),
-                Some(latest) => action.skipped_by(latest, stale),
+                Some(latest) => action.skipped_by(latest, stale, revision),
             }
         };
         let Some(latest) = latest.filter(|_| skip.is_none()) else {
@@ -497,9 +537,9 @@ mod tests {
             json!({"allow_tailnet_members": true}),
             "outbound is left to Rex's default"
         );
-        assert_eq!(enable.skipped_by(&tailscale("disabled"), false), None);
+        assert_eq!(enable.skipped_by(&tailscale("disabled"), false, 41), None);
         assert!(matches!(
-            enable.skipped_by(&running, false),
+            enable.skipped_by(&running, false, 41),
             Some(Skip::Satisfied(_))
         ));
         let members = TailscaleAction::SetMemberAccess {
@@ -514,8 +554,9 @@ mod tests {
             members.payload(&tailscale("running")),
             json!({"allow_tailnet_members": false})
         );
-        assert_eq!(members.skipped_by(&running, false), None);
-        let refused = |latest: &Tailscale, stale: bool| match members.skipped_by(latest, stale) {
+        assert_eq!(members.skipped_by(&running, false, 41), None);
+        let refused = |latest: &Tailscale, stale: bool| match members.skipped_by(latest, stale, 41)
+        {
             Some(Skip::Refused(line)) => line,
             other => panic!("{other:?}"),
         };
@@ -531,8 +572,59 @@ mod tests {
         ] {
             assert_eq!(action.method(), method);
             assert_eq!(action.payload(&running), json!({}));
-            assert_eq!(action.skipped_by(&running, true), None);
+            assert_eq!(action.skipped_by(&running, true, 41), None);
         }
+    }
+
+    #[test]
+    fn connecting_out_keeps_member_access_and_is_sent_only_while_on_from_api_32() {
+        let mut running = tailscale("running");
+        running.allow_tailnet_members = true;
+        let on = TailscaleAction::SetOutbound { outbound: true };
+        let off = TailscaleAction::SetOutbound { outbound: false };
+        assert_eq!(on.method(), "server.tailscale.enable");
+        assert_eq!(
+            on.payload(&running),
+            json!({"allow_tailnet_members": true, "outbound": true})
+        );
+        running.allow_tailnet_members = false;
+        assert_eq!(
+            off.payload(&running),
+            json!({"allow_tailnet_members": false, "outbound": false})
+        );
+        let skip = |action: &TailscaleAction, latest: &Tailscale, stale, revision| {
+            action.skipped_by(latest, stale, revision)
+        };
+        // Omitted `outbound` reads as off: turning it on is sent, turning it off is not.
+        assert_eq!(skip(&on, &running, false, 32), None);
+        assert!(matches!(
+            skip(&off, &running, false, 32),
+            Some(Skip::Satisfied(_))
+        ));
+        let mut out = running.clone();
+        out.outbound = Some(true);
+        assert!(matches!(
+            skip(&on, &out, false, 41),
+            Some(Skip::Satisfied(_))
+        ));
+        assert_eq!(skip(&off, &out, false, 41), None);
+        // A tagged device may change it too.
+        let mut tagged = running.clone();
+        tagged.tags = vec!["tag:rex".into()];
+        assert_eq!(skip(&on, &tagged, false, 34), None);
+        let refused = |latest: &Tailscale, stale, revision| match skip(&on, latest, stale, revision)
+        {
+            Some(Skip::Refused(line)) => line,
+            other => panic!("{other:?}"),
+        };
+        assert!(refused(&running, false, 31).contains("older than API 32"));
+        assert!(refused(&running, true, 41).contains("has not been read yet"));
+        assert!(refused(&tailscale("disabled"), false, 41).contains("only changed while it is on"));
+        assert_eq!(skip(&on, &tailscale("needs_login"), false, 41), None);
+        assert_eq!(
+            applied(&out),
+            "Done. Built-in Tailscale is running. Only the signed-in account may connect. Its machine may connect out through it."
+        );
     }
 
     #[test]

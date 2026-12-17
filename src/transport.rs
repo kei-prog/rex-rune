@@ -17,8 +17,117 @@ pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<Box<dyn Io>>>;
 
+pub mod tailnet;
+pub use tailnet::{TailnetRelay, TailnetTarget};
+
 pub fn local_endpoint() -> String {
     crate::platform::local::default_endpoint()
+}
+
+/// How a host's connections are dialed: directly, or, for a saved tailnet host while the Rex
+/// server on this computer offers it, through that server's Tailscale node first.
+#[derive(Clone)]
+pub struct DialContext {
+    relay: tokio::sync::watch::Receiver<Option<TailnetRelay>>,
+    /// The host was saved by the person (`workspace.json` or this computer's shared host
+    /// list), not named only for this launch with `--endpoint` or `REX_SERVER`.
+    saved: bool,
+    /// The TLS client the tunnel's handshake uses; tests trust their own root here.
+    #[cfg(test)]
+    pub(crate) tls: Option<tokio_tungstenite::Connector>,
+}
+
+impl Default for DialContext {
+    fn default() -> Self {
+        Self::direct()
+    }
+}
+
+impl std::fmt::Debug for DialContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialContext")
+            .field("relay", &*self.relay.borrow())
+            .field("saved", &self.saved)
+            .finish()
+    }
+}
+
+impl DialContext {
+    /// Every connection dialed directly: discovery, probes and hosts not saved.
+    pub fn direct() -> Self {
+        Self {
+            relay: tokio::sync::watch::channel(None).1,
+            saved: false,
+            #[cfg(test)]
+            tls: None,
+        }
+    }
+
+    /// The relay to use for `endpoint` now, and where it leads: only for a saved host on a
+    /// tailnet address while the local server publishes one.
+    pub fn route(&self, endpoint: &str) -> Option<(TailnetRelay, TailnetTarget)> {
+        if !self.saved || !crate::platform::local::TAILNET_RELAY {
+            return None;
+        }
+        let target = TailnetTarget::parse(endpoint)?;
+        let relay = self.relay.borrow().clone()?;
+        Some((relay, target))
+    }
+
+    /// Whether a relay appearing should end `endpoint`'s reconnect wait.
+    pub fn may_relay(&self, endpoint: &str) -> bool {
+        self.saved
+            && crate::platform::local::TAILNET_RELAY
+            && TailnetTarget::parse(endpoint).is_some()
+    }
+
+    /// A receiver for relay changes, with the current one already seen.
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<Option<TailnetRelay>> {
+        let mut relay = self.relay.clone();
+        relay.borrow_and_update();
+        relay
+    }
+}
+
+/// The one place the local server's relay is published, for every host's [`DialContext`].
+#[derive(Debug)]
+pub struct RelayBoard {
+    sender: tokio::sync::watch::Sender<Option<TailnetRelay>>,
+}
+
+impl Default for RelayBoard {
+    fn default() -> Self {
+        Self {
+            sender: tokio::sync::watch::channel(None).0,
+        }
+    }
+}
+
+impl RelayBoard {
+    /// Publish `relay`, or withdraw it with `None`. Returns whether it changed.
+    pub fn publish(&self, relay: Option<TailnetRelay>) -> bool {
+        self.sender.send_if_modified(|current| {
+            if *current == relay {
+                return false;
+            }
+            *current = relay;
+            true
+        })
+    }
+
+    pub fn current(&self) -> Option<TailnetRelay> {
+        self.sender.borrow().clone()
+    }
+
+    /// The dial context for a host. `saved` says the person saved it.
+    pub fn context(&self, saved: bool) -> DialContext {
+        DialContext {
+            relay: self.sender.subscribe(),
+            saved,
+            #[cfg(test)]
+            tls: None,
+        }
+    }
 }
 
 async fn io(endpoint: &str, url: &url::Url) -> Result<Box<dyn Io>> {
@@ -62,10 +171,51 @@ pub async fn socket_with_config(
     protocol: &str,
     config: Option<WebSocketConfig>,
 ) -> Result<Socket> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        open_socket(endpoint, path, protocol, config),
-    )
+    socket_with_config_via(&DialContext::direct(), endpoint, path, protocol, config).await
+}
+
+/// [`socket`] for a host's own connections: through the local server's Tailscale node when
+/// `dial` routes `endpoint` there, else directly.
+pub async fn socket_via(
+    dial: &DialContext,
+    endpoint: &str,
+    path: &str,
+    protocol: &str,
+) -> Result<Socket> {
+    socket_with_config_via(dial, endpoint, path, protocol, None).await
+}
+
+/// [`socket_with_config`] through `dial`. The relay and any direct attempt after it share one
+/// 10 second limit; only a refusal that [`tailnet::DialError::falls_back`] tries the machine's
+/// own network.
+pub async fn socket_with_config_via(
+    dial: &DialContext,
+    endpoint: &str,
+    path: &str,
+    protocol: &str,
+    config: Option<WebSocketConfig>,
+) -> Result<Socket> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        if let Some((relay, target)) = dial.route(endpoint) {
+            match tailnet::dial(&relay, &target).await {
+                Ok(stream) => {
+                    #[cfg(test)]
+                    let connector = dial.tls.clone();
+                    #[cfg(not(test))]
+                    let connector = None;
+                    let (request, _) = request_for(endpoint, path, protocol)?;
+                    return handshake(request, Box::new(stream), protocol, config, connector)
+                        .await
+                        .context("through this computer's Rex server");
+                }
+                Err(error) if error.falls_back() => {
+                    log::debug!("tailnet relay unavailable, connecting directly: {error}");
+                }
+                Err(error) => return Err(anyhow::Error::new(error)),
+            }
+        }
+        open_socket(endpoint, path, protocol, config).await
+    })
     .await
     .context("Rex WebSocket connection timed out")?
 }
@@ -76,7 +226,22 @@ async fn open_socket(
     protocol: &str,
     config: Option<WebSocketConfig>,
 ) -> Result<Socket> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (request, request_url) = request_for(endpoint, path, protocol)?;
+    let stream = io(endpoint, &request_url).await?;
+    handshake(request, stream, protocol, config, None).await
+}
+
+/// The WebSocket request for `path` on `endpoint`, and the URL it was made from. The URL keeps
+/// the endpoint's own host, so a tunnel carries the same `Host` header and TLS name as a
+/// direct connection.
+fn request_for(
+    endpoint: &str,
+    path: &str,
+    protocol: &str,
+) -> Result<(
+    tokio_tungstenite::tungstenite::handshake::client::Request,
+    url::Url,
+)> {
     let mut request_url = if endpoint.starts_with("unix://") {
         url::Url::parse("ws://localhost")?
     } else {
@@ -96,9 +261,19 @@ async fn open_socket(
     request
         .headers_mut()
         .insert("Sec-WebSocket-Protocol", protocol.parse()?);
-    let stream = io(endpoint, &request_url).await?;
+    Ok((request, request_url))
+}
+
+async fn handshake(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    stream: Box<dyn Io>,
+    protocol: &str,
+    config: Option<WebSocketConfig>,
+    connector: Option<tokio_tungstenite::Connector>,
+) -> Result<Socket> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let (socket, response) =
-        tokio_tungstenite::client_async_tls_with_config(request, stream, config, None).await?;
+        tokio_tungstenite::client_async_tls_with_config(request, stream, config, connector).await?;
     anyhow::ensure!(
         response
             .headers()
@@ -270,10 +445,28 @@ pub async fn control_with_max_revision(
     label: &str,
     max_api_revision: u32,
 ) -> Result<Client> {
+    control_via(
+        &DialContext::direct(),
+        endpoint,
+        reconnect,
+        label,
+        max_api_revision,
+    )
+    .await
+}
+
+/// [`control_with_max_revision`] for a host's own control connection, dialed through `dial`.
+pub async fn control_via(
+    dial: &DialContext,
+    endpoint: &str,
+    reconnect: Option<&str>,
+    label: &str,
+    max_api_revision: u32,
+) -> Result<Client> {
     // This is an attachment-only client. Server lifetime and listener configuration
     // belong to the existing upstream Rex server, including its Tailscale identity.
     let max_rev = max_api_revision.clamp(MIN_API_REVISION, API_REVISION);
-    let socket = socket(endpoint, "/api/control", "rex.control.v1").await?;
+    let socket = socket_via(dial, endpoint, "/api/control", "rex.control.v1").await?;
     connect(
         socket,
         reconnect,

@@ -18,6 +18,7 @@ mod downloads_view;
 mod drag;
 pub mod exit;
 mod find;
+mod first_run;
 mod floating;
 mod floating_drag;
 mod focus_history;
@@ -40,6 +41,7 @@ mod server_pairing;
 mod server_tailscale;
 mod session_link;
 mod sounds;
+mod tailnet_relay;
 pub use notify::notify_restart_failure;
 mod host_key;
 mod pair_device;
@@ -542,10 +544,19 @@ pub fn run(
 ) -> anyhow::Result<()> {
     // Before settings are read: they are resolved against this platform's defaults.
     platform::keys::init();
-    let (settings, path) = match &options.config {
+    let (mut settings, path) = match &options.config {
         Some(path) => (Settings::load(path)?, path.clone()),
         None => Settings::load_default()?,
     };
+    // A move from rex-linux or an update recovery that did not finish may have left this
+    // person's settings behind: this is no first launch, so its appearance default is not a
+    // new install's, and its notice never sits over the setup view (`end_first_run` below).
+    let recovery_failed = matches!(recovery_notice, Some(StartupNotice::Error(_)));
+    if recovery_failed && settings.fresh_install {
+        settings.fresh_install = false;
+        settings.match_system_appearance = false;
+        settings.rebase(&["match_system_appearance"])?;
+    }
     let size = options.startup_size(&settings);
     let transparent = workspace::transparent_window(&settings, options.background_opacity);
     let (family, fallbacks) = options.fonts(&settings);
@@ -571,6 +582,10 @@ pub fn run(
         ..AppSpec::new("Rex", size, placeholder, view)
     });
     let handle = app.handle();
+    // Before the button layout's watch starts Rune's portal worker, so its first answer about
+    // the desktop's light or dark preference reaches the window.
+    let appearance_handle = handle.clone();
+    platform::appearance::follow(move || appearance_handle.wake());
     // The window buttons Rex draws follow the desktop's layout, from the first answer on.
     let layout_handle = handle.clone();
     let _button_layout = platform::chrome::buttons::follow(move |layout| {
@@ -618,6 +633,9 @@ pub fn run(
             workspace.sync_presence();
             workspace.font_catalog();
             workspace.check_compositing();
+            if recovery_failed {
+                workspace.end_first_run();
+            }
             match recovery_notice {
                 Some(StartupNotice::Error(notice)) => workspace.notify(notice),
                 Some(StartupNotice::Info(notice)) => workspace.inform(notice),

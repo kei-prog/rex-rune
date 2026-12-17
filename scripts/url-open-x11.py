@@ -58,9 +58,13 @@ def exercise(root, rex, binary):
     release_openers = root / "release-openers"
     fake_opener = root / "xdg-open"
     fake_opener.write_text(
-        f"#!{sys.executable}\nimport json, sys, time\nfrom pathlib import Path\n"
+        f"#!{sys.executable}\nimport json, os, sys, time\nfrom pathlib import Path\n"
         f"with open({str(argv_log)!r}, 'a') as log:\n"
-        "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "    log.write(json.dumps({\n"
+        "        'argv': sys.argv[1:],\n"
+        "        'LD_LIBRARY_PATH': os.environ.get('LD_LIBRARY_PATH'),\n"
+        "        'PATH': os.environ.get('PATH'),\n"
+        "    }) + '\\n')\n"
         f"release = Path({str(release_openers)!r})\n"
         "deadline = time.monotonic() + 20\n"
         "while not release.exists() and time.monotonic() < deadline:\n"
@@ -107,8 +111,20 @@ def exercise(root, rex, binary):
     def check_open(label, url, refusal=None):
         check_result(cli("-C", label, "open", url), refusal)
 
-    def argv():
+    def records():
         return [json.loads(line) for line in argv_log.read_text().splitlines()]
+
+    def argv():
+        return [record["argv"] for record in records()]
+
+    def check_opener_env():
+        for record in records():
+            assert record["LD_LIBRARY_PATH"] is None, (
+                f"xdg-open inherited LD_LIBRARY_PATH={record['LD_LIBRARY_PATH']!r}"
+            )
+            assert record["PATH"] == desktop.env["PATH"], (
+                f"xdg-open PATH changed to {record['PATH']!r}"
+            )
 
     with ExitStack() as stack:
         log = stack.enter_context((root / "server.log").open("w"))
@@ -148,6 +164,7 @@ def exercise(root, rex, binary):
         assert argv() == [], "a refused request reached xdg-open"
         check_open("url-open-on", URL)
         wait(lambda: argv() == [[URL]], "xdg-open did not receive exactly the expected argv")
+        check_opener_env()
 
         def perform(url, refusal=None):
             # Supply the original string directly so any canonicalization is Rune's.
@@ -184,7 +201,9 @@ def exercise(root, rex, binary):
         wait(lambda: argv() == expected, "reopened URL did not reach the opener")
         perform("http://example.com/rate-limited", "five link open attempts in 30 seconds")
         assert argv() == expected, "the per-host limiter let a sixth URL through"
-        print("PASS schema, consent, URL refusals, canonical argv, busy cap, slot recovery and host rate")
+        check_opener_env()
+        print("PASS schema, consent, URL refusals, canonical argv, busy cap, slot recovery and host rate",
+              "and clean opener environment")
 
 
 def main():

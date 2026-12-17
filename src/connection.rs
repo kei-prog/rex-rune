@@ -1749,6 +1749,8 @@ impl Drop for HostConnection {
 struct Shared {
     model: Arc<Mutex<HostModel>>,
     wake: Arc<title_wake::HostWake>,
+    /// How this host's control, terminal, upload and download connections are dialed.
+    dial: transport::DialContext,
 }
 impl Shared {
     fn update(&self, change: impl FnOnce(&mut HostModel)) {
@@ -1800,6 +1802,7 @@ struct PaneShared {
     model: Arc<Mutex<Model>>,
     wake: flume::Sender<()>,
     host_wake: Arc<title_wake::HostWake>,
+    dial: transport::DialContext,
 }
 impl PaneShared {
     fn update(&self, change: impl FnOnce(&mut Model)) {
@@ -1975,6 +1978,7 @@ impl HostConnection {
             label,
             ssh_auth_sock,
             false,
+            transport::DialContext::direct(),
         )
     }
 
@@ -1989,6 +1993,8 @@ impl HostConnection {
         label: String,
         ssh_auth_sock: Option<PathBuf>,
         prompts_enabled: bool,
+        // How the host's connections are dialed; `DialContext::direct()` never uses a relay.
+        dial: transport::DialContext,
     ) -> Self {
         Self::spawn_internal(
             endpoint,
@@ -2001,6 +2007,7 @@ impl HostConnection {
                 ssh_auth_sock,
                 prompts_enabled,
                 max_api_revision: transport::API_REVISION,
+                dial,
                 #[cfg(test)]
                 ssh_program: None,
                 #[cfg(test)]
@@ -2033,6 +2040,7 @@ impl HostConnection {
                 ssh_auth_sock: None,
                 prompts_enabled: false,
                 max_api_revision,
+                dial: transport::DialContext::direct(),
                 #[cfg(test)]
                 ssh_program: None,
                 #[cfg(test)]
@@ -2053,6 +2061,7 @@ impl HostConnection {
         let shared = Shared {
             model: model.clone(),
             wake: title_wake::HostWake::new(wake),
+            dial: startup.dial.clone(),
         };
         let sender = commands.clone();
         let alive = HostThread(Arc::as_ptr(&model) as usize);
@@ -2534,6 +2543,7 @@ fn reconcile(
             model: state,
             wake,
             host_wake: shared.wake.clone(),
+            dial: shared.dial.clone(),
         };
         let (commands, data_commands) = flume::unbounded();
         let task = tokio::task::spawn_local(run_data(
@@ -3217,6 +3227,8 @@ struct Startup {
     ssh_auth_sock: Option<PathBuf>,
     prompts_enabled: bool,
     max_api_revision: u32,
+    /// How this host's connections are dialed.
+    dial: transport::DialContext,
     #[cfg(test)]
     ssh_program: Option<PathBuf>,
     #[cfg(test)]
@@ -3240,6 +3252,7 @@ async fn run_host(
         mut ssh_auth_sock,
         mut prompts_enabled,
         max_api_revision,
+        dial: _,
         #[cfg(test)]
         ssh_program,
         #[cfg(test)]
@@ -3259,7 +3272,17 @@ async fn run_host(
     // fresh one, and its end is a disconnect like any other.
     let ssh = crate::ssh::Target::parse(&configured)?;
     let mut tunnel: Option<crate::ssh::Tunnel> = None;
+    // A saved tailnet host waiting to reconnect tries again as soon as this computer's Rex
+    // server offers a route to it, even one offered while the failed attempt was under way.
+    let mut relay = shared
+        .dial
+        .may_relay(&configured)
+        .then(|| shared.dial.watch());
     loop {
+        // Each attempt has seen what is offered now; only a later offer ends its wait.
+        if let Some(relay) = &mut relay {
+            relay.borrow_and_update();
+        }
         let result: Result<bool> = async {
             let endpoint = match &ssh {
                 Some(target) => {
@@ -3303,7 +3326,8 @@ async fn run_host(
                 }
                 None => configured.clone(),
             };
-            let mut control = transport::control_with_max_revision(
+            let mut control = transport::control_via(
+                &shared.dial,
                 &endpoint,
                 token.as_deref(),
                 &label,
@@ -4476,6 +4500,19 @@ async fn run_host(
                         retry_now = true;
                         continue;
                     }
+                    changed = async { relay.as_mut()?.changed().await.ok() }, if relay.is_some() => {
+                        match changed {
+                            None => relay = None,
+                            Some(()) => {
+                                let offered = relay.as_mut().is_some_and(|r| r.borrow_and_update().is_some());
+                                if offered {
+                                    retry = 0;
+                                    retry_now = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     command = commands.recv_async() => {
                         let Ok(command) = command else { return Ok(()); };
                         (command, true)
@@ -4760,7 +4797,9 @@ async fn upload(
             .iter()
             .zip(&tickets)
             .zip(&sizes)
-            .map(|((file, ticket), size)| upload::send(&endpoint, ticket, file, *size));
+            .map(|((file, ticket), size)| {
+                upload::send(&shared.dial, &endpoint, ticket, file, *size)
+            });
         let failed = futures_util::future::join_all(sends)
             .await
             .into_iter()
@@ -5943,7 +5982,7 @@ async fn run_data(
         let result: Result<bool> = async {
             let mut socket = None;
             if let (Some(previous), Some(state)) = (&welcome, &stream) {
-                let mut next = transport::socket(&endpoint, "/api/data", wire::PROTOCOL).await?;
+                let mut next = transport::socket_via(&shared.dial, &endpoint, "/api/data", wire::PROTOCOL).await?;
                 if let Ok(resumed) = wire::resume(&mut next, &previous.token, state.received).await {
                     anyhow::ensure!(resumed.nonce == previous.nonce, "Rex changed nonce during resume");
                     welcome = Some(resumed); socket = Some(next);
@@ -5951,7 +5990,7 @@ async fn run_data(
                 }
             }
             if socket.is_none() {
-                let (next, fresh) = open_data(&endpoint, &session, &block, &host).await?;
+                let (next, fresh) = open_data(&shared.dial, &endpoint, &session, &block, &host).await?;
                 selection = Some(crate::terminal::selection::Controller::new()?);
                 let ended = copy_mode.reset();
                 pending_yank = None;
@@ -6315,6 +6354,7 @@ struct PendingCopySearch {
 }
 
 async fn open_data(
+    dial: &transport::DialContext,
     endpoint: &str,
     session: &str,
     block: &str,
@@ -6329,7 +6369,7 @@ async fn open_data(
         })
         .map_err(|_| anyhow::anyhow!("host worker stopped"))?;
         let ticket = ticket.await?.map_err(anyhow::Error::msg)?;
-        let mut next = transport::socket(endpoint, "/api/data", wire::PROTOCOL).await?;
+        let mut next = transport::socket_via(dial, endpoint, "/api/data", wire::PROTOCOL).await?;
         match wire::handshake(&mut next, &ticket.token).await {
             Ok(welcome) => return Ok((next, welcome)),
             // The pool removed this single-use token before handing it out. The

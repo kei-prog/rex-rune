@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install release test tools
-        run: sudo apt-get update && sudo apt-get install -y minisign dpkg squashfs-tools desktop-file-utils
+        run: sudo apt-get update && sudo apt-get install -y minisign dpkg squashfs-tools desktop-file-utils binutils
       - name: Manifest, package payload and throwaway-key signing tests
         run: python3 scripts/test-release.py
 
@@ -63,7 +63,7 @@ jobs:
       - name: Native build and runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config dpkg-dev desktop-file-utils libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers squashfs-tools
+          sudo apt-get install -y build-essential pkg-config dpkg-dev desktop-file-utils libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers
       # No Actions cache in a release build, the toolchains included.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
@@ -108,18 +108,10 @@ jobs:
           mkdir nfpm-bin
           tar -xzf "$archive" -C nfpm-bin nfpm
           echo "$RUNNER_TEMP/nfpm-bin" >> "$GITHUB_PATH"
-      # AppImage/type2-runtime's static runtime, pinned by tag and SHA-256 in
-      # scripts/appimage_runtime.py, which refuses any other file and is checked again
-      # by package-release.py before it is used.
-      - name: Fetch pinned AppImage runtime
-        env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          python3 scripts/appimage_runtime.py --arch "$ARCH" --output "$RUNNER_TEMP/appimage-runtime"
-          echo "REX_APPIMAGE_RUNTIME=$RUNNER_TEMP/appimage-runtime" >> "$GITHUB_ENV"
+      # The AppImages are built by the appimage job, on Ubuntu 22.04.
       - name: Package
         run: |
-          python3 scripts/package-release.py --deb --rpm --appimage
+          python3 scripts/package-release.py --deb --rpm
           desktop-file-validate resources/dev.shuv.rex-rune.desktop
           # The second tarball is for the updater inside 0.7.x clients, which knows the client
           # as rex-linux: check it against that updater's rules.
@@ -141,41 +133,6 @@ jobs:
           bash "$package/scripts/install-desktop.sh" --uninstall
           test ! -e "$XDG_BIN_HOME/rex-rune"
           test ! -e "$XDG_DATA_HOME/rex-rune/install.json"
-      - name: Test the AppImage without FUSE or root, in a temporary home
-        env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          appimage="$PWD/dist/rex-rune-$version-$ARCH.AppImage"
-          test -x "$appimage"
-          export HOME="$RUNNER_TEMP/appimage-test"
-          export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache"
-          export TMPDIR="$HOME/tmp"
-          mkdir -p "$HOME" "$TMPDIR"
-          test "$(id -u)" != 0
-          test "$("$appimage" --appimage-extract-and-run --version)" = "rex-rune $version"
-          cd "$HOME"
-          "$appimage" --appimage-extract > /dev/null
-          root="$HOME/squashfs-root"
-          test "$("$root/AppRun" --version)" = "rex-rune $version"
-          test "$(readlink "$root/usr/bin/rex-linux")" = rex-rune
-          test "$("$root/usr/bin/rex-linux" --version)" = "rex-linux $version"
-          test "$(cat "$root/usr/share/rex-rune/channel")" = channel=appimage
-          desktop-file-validate "$root/dev.shuv.rex-rune.desktop"
-          desktop-file-validate "$root/usr/share/applications/dev.shuv.rex-rune.desktop"
-          grep -qx "X-AppImage-Version=$version" "$root/dev.shuv.rex-rune.desktop"
-          for size in 32 128 256; do
-            test -s "$root/usr/share/icons/hicolor/${size}x${size}/apps/dev.shuv.rex-rune.png"
-          done
-          test -s "$root/dev.shuv.rex-rune.png" && test -s "$root/.DirIcon"
-          if grep -q LD_LIBRARY_PATH "$root/AppRun"; then echo 'AppRun must not set LD_LIBRARY_PATH'; exit 1; fi
-          # The host's graphics, windowing, font and C libraries are used: none is bundled.
-          test -z "$(find "$root" -name '*.so*' -print -quit)"
-          ldd "$root/usr/bin/rex-rune" | tee "$RUNNER_TEMP/appimage-ldd.txt"
-          if grep -v -E '^\s*(linux-vdso|/lib/ld-linux|/lib64/ld-linux|lib(c|m|gcc_s)\.so)' "$RUNNER_TEMP/appimage-ldd.txt" | grep -q .; then
-            echo 'rex-rune links more than the C runtime directly'; exit 1
-          fi
-          if grep "$root" "$RUNNER_TEMP/appimage-ldd.txt"; then echo 'a library resolved inside the AppImage'; exit 1; fi
       - name: Take over real rex-linux 0.7.5 installs (tarball and .deb), in a temporary home
         env:
           ARCH: ${{ matrix.arch }}
@@ -229,8 +186,177 @@ jobs:
             dist/*.tar.gz
             dist/*.deb
             dist/*.rpm
-            dist/*.AppImage
           if-no-files-found: error
+
+  # The AppImages are built in Ubuntu 22.04 (glibc 2.35), not on the runner's 24.04 like the
+  # other formats (glibc 2.39): AppImage catalogs such as AppImageHub refuse an image that
+  # references a glibc newer than the oldest supported Ubuntu LTS, and on aarch64 the 24.04
+  # linker made that reference a hard requirement. The container runs unprivileged on the
+  # free runners; the build tests ran in `build` on the same commit.
+  appimage:
+    env:
+      REX_RUNE_CHANNEL: official
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: 'ubuntu:22.04@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11'
+    steps:
+      # Before the checkout, so it has git and keeps the history package-release.py reads.
+      # libxkbcommon0, libxkbcommon-x11-0, libxcb-xkb1 and libxcursor1 are the AppImage's
+      # fallback libraries (package-release.py's APPIMAGE_LIBRARIES), copied from here.
+      - name: Build tools and the AppImage's fallback libraries
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git xz-utils build-essential pkg-config binutils desktop-file-utils squashfs-tools libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1 libxcursor1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Rust and Zig from mise.toml, and from mise.appimage.toml a Python with tomllib, which
+      # 22.04's own lacks. No Actions cache in a release build.
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          cache: false
+          mise_env: appimage
+      - name: Check the build system and release version
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          grep -qx 'VERSION_ID="22.04"' /etc/os-release
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35"
+          python3 -c 'import sys, tomllib; print(sys.version)'
+          rustc --version
+          zig version
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+      - name: Ghostty source and Zig packages
+        run: |
+          export ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/zig-global-cache"
+          python3 scripts/prefetch-ghostty.py --fresh-cache
+      - name: Build
+        run: cargo build --locked --release --bin rex-rune
+      - name: Fetch pinned AppImage runtime
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: python3 scripts/appimage_runtime.py --arch "$ARCH" --output "$RUNNER_TEMP/appimage-runtime"
+      # --max-glibc reads every version the binary and each bundled library need, weak ones
+      # included, and refuses anything above glibc 2.35 and any libstdc++.
+      - name: Package
+        run: python3 scripts/package-release.py --appimage-only --appimage-runtime "$RUNNER_TEMP/appimage-runtime" --max-glibc 2.35
+      - name: Check the packaged AppImage's glibc floor and libraries
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          appimage="$PWD/dist/rex-rune-$version-$ARCH.AppImage"
+          test "$(find dist -mindepth 1 | wc -l)" = 1
+          mkdir "$RUNNER_TEMP/appimage-check"
+          cd "$RUNNER_TEMP/appimage-check"
+          "$appimage" --appimage-extract > /dev/null
+          root="$PWD/squashfs-root"
+          test "$(cd "$root" && find . -name '*.so*' | LC_ALL=C sort | tr '\n' ' ')" = './usr/lib/libXcursor.so.1 ./usr/lib/libxcb-xkb.so.1 ./usr/lib/libxkbcommon-x11.so.0 ./usr/lib/libxkbcommon.so.0 '
+          python3 "$GITHUB_WORKSPACE/scripts/elf_floor.py" --max-glibc 2.35 "$root/usr/bin/rex-rune" "$root"/usr/lib/*.so*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appimage-${{ matrix.arch }}
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  # Each AppImage on the free runner it was built for: its contents without FUSE or root,
+  # then started on X11 in a minimal, unprivileged Ubuntu 22.04 container with no network and
+  # no xkbcommon, which is how AppImageHub's catalog test found 0.22.0 missing
+  # libxkbcommon-x11 (#427).
+  appimage-smoke:
+    name: appimage-smoke (${{ matrix.arch }})
+    needs: appimage
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: appimage-${{ matrix.arch }}
+          path: dist
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils binutils
+          # Artifacts lose the executable bit.
+          chmod 0755 dist/*.AppImage
+      - name: Test the AppImage without FUSE or root, in a temporary home
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          appimage="$PWD/dist/rex-rune-$version-$ARCH.AppImage"
+          test -x "$appimage"
+          export HOME="$RUNNER_TEMP/appimage-test"
+          export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache"
+          export TMPDIR="$HOME/tmp"
+          mkdir -p "$HOME" "$TMPDIR"
+          test "$(id -u)" != 0
+          test "$("$appimage" --appimage-extract-and-run --version)" = "rex-rune $version"
+          cd "$HOME"
+          "$appimage" --appimage-extract > /dev/null
+          root="$HOME/squashfs-root"
+          test "$("$root/AppRun" --version)" = "rex-rune $version"
+          test "$(readlink "$root/usr/bin/rex-linux")" = rex-rune
+          test "$("$root/usr/bin/rex-linux" --version)" = "rex-linux $version"
+          test "$(cat "$root/usr/share/rex-rune/channel")" = channel=appimage
+          desktop-file-validate "$root/dev.shuv.rex-rune.desktop"
+          desktop-file-validate "$root/usr/share/applications/dev.shuv.rex-rune.desktop"
+          grep -qx "X-AppImage-Version=$version" "$root/dev.shuv.rex-rune.desktop"
+          for size in 32 128 256; do
+            test -s "$root/usr/share/icons/hicolor/${size}x${size}/apps/dev.shuv.rex-rune.png"
+          done
+          test -s "$root/dev.shuv.rex-rune.png" && test -s "$root/.DirIcon"
+          # AppRun puts the fallback libraries after the host's LD_LIBRARY_PATH; they are the
+          # only libraries bundled, and the host's graphics, windowing, font and C libraries are used.
+          # shellcheck disable=SC2016 # the line itself, unexpanded
+          grep -qxF 'export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$here/usr/lib"' "$root/AppRun"
+          test "$(cd "$root" && find . -name '*.so*' | LC_ALL=C sort | tr '\n' ' ')" = './usr/lib/libXcursor.so.1 ./usr/lib/libxcb-xkb.so.1 ./usr/lib/libxkbcommon-x11.so.0 ./usr/lib/libxkbcommon.so.0 '
+          for name in libxkbcommon libxcb libXcursor; do
+            cmp "$GITHUB_WORKSPACE/packaging/appimage/LICENSE-$name" "$root/usr/share/doc/rex-rune/licenses/$name-copyright"
+          done
+          python3 "$GITHUB_WORKSPACE/scripts/elf_floor.py" --max-glibc 2.35 "$root/usr/bin/rex-rune" "$root"/usr/lib/*.so*
+          ldd "$root/usr/bin/rex-rune" | tee "$RUNNER_TEMP/appimage-ldd.txt"
+          if grep -v -E '^\s*(linux-vdso|/lib/ld-linux|/lib64/ld-linux|lib(c|m|gcc_s)\.so)' "$RUNNER_TEMP/appimage-ldd.txt" | grep -q .; then
+            echo 'rex-rune links more than the C runtime directly'; exit 1
+          fi
+          if grep "$root" "$RUNNER_TEMP/appimage-ldd.txt"; then echo 'a library resolved inside the AppImage'; exit 1; fi
+      - name: Start it on X11 in Ubuntu 22.04 without xkbcommon, unprivileged and offline
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          # Packages are installed while the image is built; the test itself has no network.
+          docker build --tag rex-appimage-smoke - <<'EOF'
+          FROM ubuntu:22.04@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11
+          RUN apt-get update \
+              && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth x11-utils libx11-6 libxcb1 libgl1 libegl1 libegl-mesa0 libgl1-mesa-dri libfontconfig1 fonts-dejavu-core \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker run --rm --network=none --user 1000:1000 --env REX_SMOKE_TIMEOUT=30 \
+            --volume "$PWD/dist:/dist:ro" --volume "$PWD/scripts/appimage-x11-smoke.sh:/smoke.sh:ro" \
+            rex-appimage-smoke sh /smoke.sh "/dist/rex-rune-$version-$ARCH.AppImage"
 
   rpm-tests:
     name: rpm-tests (${{ matrix.distro }})
@@ -307,7 +433,7 @@ jobs:
 
   attest:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [build, arch-package, rpm-tests]
+    needs: [build, appimage, appimage-smoke, arch-package, rpm-tests]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -320,6 +446,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linux-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: appimage-*
           path: dist
           merge-multiple: true
       - name: Stage reviewed installer
@@ -337,7 +468,7 @@ jobs:
 
   manual-signing-test:
     if: github.event_name == 'workflow_dispatch'
-    needs: [build, arch-package, arch-tests, rpm-tests, release-tools, install-script]
+    needs: [build, appimage, appimage-smoke, arch-package, arch-tests, rpm-tests, release-tools, install-script]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -346,6 +477,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linux-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: appimage-*
           path: dist
           merge-multiple: true
       - name: Install minisign
@@ -398,7 +534,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [build, arch-package, arch-tests, rpm-tests, release-tools, install-script, attest]
+    needs: [build, appimage, appimage-smoke, arch-package, arch-tests, rpm-tests, release-tools, install-script, attest]
     runs-on: ubuntu-24.04
     # Default for plan question 6 (key custody): one reviewed job holds the signing secrets. See docs/releases.md.
     environment: release
@@ -415,6 +551,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linux-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: appimage-*
           path: dist
           merge-multiple: true
       - name: Install signing and repository tools
@@ -485,7 +626,7 @@ jobs:
           - **Signed RPM repository:** [Set up dnf or zypper](https://github.com/shuv1337/rex-rune/blob/master/docs/install.md#signed-rpm-repository) for package-manager updates. The RPM downloads below are separate release assets.
           - **Fedora:** `sudo dnf install ./rex-rune-*.rpm` (choose your architecture and verify the signed checksums first).
           - **openSUSE:** `sudo zypper install --allow-unsigned-rpm ./rex-rune-*.rpm` (choose your architecture and verify the signed checksums first).
-          - **AppImage (Bazzite, Fedora Kinoite and other immutable or atomic systems, or any glibc 2.39+ distribution):** download the matching `rex-rune-*-x86_64.AppImage` or `rex-rune-*-aarch64.AppImage`, verify it against the signed checksums, then `chmod +x` it and run it, or add it with Gear Lever. No root or `rpm-ostree` layering. Without FUSE, run it with `--appimage-extract-and-run`. Settings → Updates points AppImage users at the next AppImage instead of replacing the file. See [AppImage](https://github.com/shuv1337/rex-rune/blob/master/docs/install.md#appimage).
+          - **AppImage (Bazzite, Fedora Kinoite and other immutable or atomic systems, or any glibc 2.35+ distribution):** download the matching `rex-rune-*-x86_64.AppImage` or `rex-rune-*-aarch64.AppImage`, verify it against the signed checksums, then `chmod +x` it and run it, or add it with Gear Lever. No root or `rpm-ostree` layering. Without FUSE, run it with `--appimage-extract-and-run`. Settings → Updates points AppImage users at the next AppImage instead of replacing the file. See [AppImage](https://github.com/shuv1337/rex-rune/blob/master/docs/install.md#appimage).
           - **User install/upgrade:** `curl --proto '=https' --tlsv1.2 -fsSL https://github.com/shuv1337/rex-rune/releases/latest/download/install.sh | sh`. Verifies the release before installing; needs `desktop-file-utils` and minisign or OpenSSL 3+.
           - **Manual tarball:** extract the matching `rex-rune-*.tar.gz` and run `bash install.sh` inside it. No root needed; requires `desktop-file-utils`.
           - **`rex-linux-*.tar.gz` is not for installing by hand.** Rex Rune was Rex Linux through 0.7.x; these two archives are this release in the layout the updater inside those clients expects, so **Update now** in 0.7.x still works.
@@ -493,7 +634,7 @@ jobs:
           - Verify `SHA256SUMS.minisig` with a trusted release public key first, then run `sha256sum --ignore-missing -c SHA256SUMS`. See the README's **Verify a download** section.
           - `latest.json` and `latest.json.minisig` describe this release for future update clients; metadata has no expiry.
 
-          Built natively on Ubuntu 24.04; every format, the AppImage included, requires glibc 2.39 or newer and uses the system's graphics drivers (OpenGL/EGL or Vulkan), fontconfig, xkbcommon, and Wayland or X11 libraries. The AppImage bundles none of these and uses the host's own drivers; its static runtime mounts the image with FUSE 3 (or FUSE 2) without a libfuse package, and `--appimage-extract-and-run` needs no FUSE at all. See the bundled README for dependencies and installation.
+          The tarballs, `.deb`, `.rpm` and pacman packages are built natively on Ubuntu 24.04 and require glibc 2.39 or newer; the AppImages are built on Ubuntu 22.04 and require glibc 2.35 or newer. Every format uses the system's graphics drivers (OpenGL/EGL or Vulkan), fontconfig, and Wayland or X11 libraries. The AppImage bundles none of these; it carries only a fallback copy of libxkbcommon, libxkbcommon-x11, libxcb-xkb and libXcursor for minimal X11 systems that lack them. Its static runtime mounts the image with FUSE 3 (or FUSE 2) without a libfuse package, and `--appimage-extract-and-run` needs no FUSE at all. See the bundled README for dependencies and installation.
 
           Requires an existing Rex server with API revisions 0 through 41. Installing the client does not start, stop, or modify a Rex server.
           EOF

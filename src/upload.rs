@@ -83,8 +83,14 @@ pub fn new_uuid() -> Result<String> {
 /// Streams one reserved file on its ticket: exactly `size` bytes, then an empty message, which
 /// ends the upload. Rex closes with 1000 once the batch's paths are typed; any other close
 /// means nothing was typed and nothing is left on the server.
-pub async fn send(endpoint: &str, ticket: &str, file: &File, size: u64) -> Result<()> {
-    let mut socket = transport::socket(endpoint, "/api/data", PROTOCOL).await?;
+pub async fn send(
+    dial: &transport::DialContext,
+    endpoint: &str,
+    ticket: &str,
+    file: &File,
+    size: u64,
+) -> Result<()> {
+    let mut socket = transport::socket_via(dial, endpoint, "/api/data", PROTOCOL).await?;
     wire::handshake(&mut socket, ticket).await?;
     match &file.source {
         Source::Bytes(bytes) => {

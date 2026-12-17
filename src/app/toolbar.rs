@@ -268,7 +268,7 @@ pub(super) fn identity(s: &Workspace, budget: &Budget) -> El {
             || floor < IDENTITY_MIN);
     // On a crowded bar keep the session's name. The full identity is still
     // in the tooltip and accessible name, and connection trouble takes priority.
-    let detail = if workspace.is_some() {
+    let detail = if workspace.is_some() || s.first_run() {
         None
     } else if !model.connected {
         Some(("Reconnecting", p.warning_on_chip))

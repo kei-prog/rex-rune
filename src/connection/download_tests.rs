@@ -1412,6 +1412,7 @@ async fn a_failed_data_reference_fails_only_that_transfer() {
     let mut client = client.unwrap();
     let (wake, _woken) = flume::bounded(1);
     let shared = Shared {
+        dial: Default::default(),
         model: Arc::new(Mutex::new(HostModel::default())),
         wake: title_wake::HostWake::new(wake),
     };

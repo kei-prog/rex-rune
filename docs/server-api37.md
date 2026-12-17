@@ -43,9 +43,9 @@ binary.
 
 | API | Server change | Rex Rune |
 | --- | --- | --- |
-| 32 | `server.tailscale.enable` takes optional `outbound`, and the Tailscale status in `server.status` and `session.bootstrap.server_status` reports it. A local-only HTTP route, `GET /api/tailnet/dial`, connects a client on the server's machine to one of its saved hosts through the built-in node. | Decodes status with or without `outbound`. Settings → Server sends `outbound` only when it echoes a reported value during a tailnet member access change; turning built-in Tailscale on leaves it out, so Rex uses its default ([record](parity-2026-11/M3.3-server-tailscale.md)). Rex Rune does not use the route. |
+| 32 | `server.tailscale.enable` takes optional `outbound`, and the Tailscale status in `server.status` and `session.bootstrap.server_status` reports it. A local-only HTTP route, `GET /api/tailnet/dial`, connects a client on the server's machine to one of its saved hosts through the built-in node. | Decodes status with or without `outbound`, and reads a report without it as off. Settings → Server's **Connect through this server's Tailscale** switch (#432) sends `outbound` with the reported `allow_tailnet_members` while built-in Tailscale is on, on 32 or newer, tagged or not, and a member access change echoes the reported value; turning built-in Tailscale on still leaves it out, so Rex uses its default ([record](parity-2026-11/M3.3-server-tailscale.md)). While the server on this computer's own socket reports it on and running, saved `https://` tailnet hosts dial through the route first ([below](#tailnet-dial-432)). The route asks to upgrade to `rex.tailnet.tcp.v1` on 32 and 33. |
 | 33 | `block.close`, `session.close_window` and `session.destroy` take `undoable_for_secs` (a whole number of seconds, held for at most 600) in place of `undoable`. **A server at this revision ignores `undoable`**, so a client that negotiates 33 and still sends it can no longer undo a close. The server translates for older clients: `undoable: true` from a client below 33 becomes 60 seconds. | Sends `undoable_for_secs` with the Undo Close time limit (Settings → Interface → Closing: 30, 60 by default (`DEFAULT_UNDO_CLOSE_SECS`, the hold every earlier revision gave), 120 or 300) on a person's close when it negotiated 33 or later, neither member when the limit is Off, or `undoable_for_secs: 600` (`MAX_UNDO_CLOSE_SECS`) whatever the limit for a close that skipped its question under Ask before closing's If a program is running ([#223](https://github.com/shuv1337/rex-rune/issues/223)); `undoable: true` on 20 through 32 unless the limit is Off; neither below 20, and never both. Automated `HostCommand::Request` closes send neither. |
-| 34 | A local-only HTTP route, `GET /api/pairing/dial`, connects a client to a server its user paired with, over one shared tunnel. `/api/tailnet/dial` now upgrades to `rex.bytes.v1`. There is no control API change. | Not used. Paired-server dialing is out of scope for this change. |
+| 34 | A local-only HTTP route, `GET /api/pairing/dial`, connects a client to a server its user paired with, over one shared tunnel. `/api/tailnet/dial` now upgrades to `rex.bytes.v1`. There is no control API change. | `/api/tailnet/dial` asks for `rex.bytes.v1` from 34 on. `/api/pairing/dial` is not used; paired-server dialing is out of scope. |
 | 35 | Terminal blocks have `com.superlogical.terminal.input`, whose `parts` (each exactly one of `text`, `paste` or `key`) are encoded and queued as a single write; the reply is `bytes_written`. Below 35 the call fails with `revision_too_low`. | Generated as `terminal::Input`; the app keeps its existing input paths. The keymap reply lists the new block action; it needs arguments, so Commands does not offer it. |
 | 36 | `block_created` and `block_closed` carry `creator_name`, `flavor` and `label`; `block_closed` adds `reason` (`request`, `exit` or `session`, with unknown values to be read as `request`). Blocks from `session.list_blocks` and `session.describe_block`, and block candidates from `target.resolve` and `target.complete`, carry `layer_id`. Peers below 36 see none of these. | The event handlers read only `block_id`, so both shapes clean up the same way. `layer_id` is decoded and unused. |
 | 37 | `com.superlogical.terminal.format` takes optional `area` with `from` and `to` (each `"cursor"` or `{tag, x, y}` with tag `active`, `screen` or `history`) and `rectangle`. Older servers ignore `area` and return the whole terminal. | Generated as `terminal::Area`; the app does not call it. |
@@ -113,3 +113,61 @@ REX_BIN="$client" python3 scripts/url-open-x11.py --rex "$rex"
 REX_SERVER_BIN="$rex" REX_PROMPT_PROBE=target/debug/examples/prompt_probe \
   python3 scripts/prompt-contract.py --revision "$revision"
 ```
+
+## Tailnet dial (#432)
+
+`src/transport/tailnet.rs` is the client side of `GET /api/tailnet/dial`, and
+`src/app/tailnet_relay.rs` decides when it is offered.
+
+- **Who offers it.** Only the saved host whose endpoint is exactly this user's
+  own socket (`platform::local::default_socket_endpoint()`, the same host
+  `home.rs` calls home: never `REX_SERVER`, a shared-list row, an `ssh://`
+  forward or another Unix socket), while it is connected on API 32 or newer
+  with a fresh status (`tailscale_stale` false) that says `running` with
+  `outbound: true`. Anything else withdraws it at once, as does that host
+  leaving or being replaced, or a shared row linking to it. That socket named
+  for one launch by `--endpoint` or `REX_SERVER` and not saved (including a
+  first run without a settings file) never offers it. Unix only
+  (`platform::local::TAILNET_RELAY`).
+- **Who uses it.** Only hosts the person saved, on an `https://` or `wss://`
+  endpoint whose host is a MagicDNS name (`<machine>.<tailnet>.ts.net`, whole
+  labels) or a Tailscale address (`100.64.0.0/10` without `100.100.100.100`,
+  `fd7a:115c:a1e0::/48` without `fd7a:115c:a1e0::53`), with no user, query,
+  fragment or path (checked on the text as written, so `https://@host` or
+  `/foo/..` is refused before URL parsing tidies it). A host added for one
+  launch by `--endpoint` or
+  `REX_SERVER` never does. Control, terminal data (resume included), uploads,
+  downloads and ticket releases all dial through `transport::socket_via`.
+- **The request.** `GET /api/tailnet/dial?host=<host>&port=<port>` with
+  `Host: localhost`, `Connection: Upgrade` and `Upgrade: rex.bytes.v1` (34+)
+  or `rex.tailnet.tcp.v1` (32 and 33), nothing else: no cookie, token or
+  ticket, and never `tls=1`. The answer head is read within 8 KiB and must be
+  plain HTTP/1: no control character or bare line feed in the status line or
+  a header, and at most one all-digit `Content-Length`, or the attempt ends
+  without going direct. A `101` must be `HTTP/1.1`, name the asked protocol
+  and `upgrade` in `Connection`, and bytes read
+  past the head go to the TLS handshake first. Rex Rune then runs TLS and the
+  WebSocket handshake over the stream as it would directly, so the `Host`
+  header, SNI and certificate check are the saved name's.
+- **When it goes direct.** Only after 409 (Tailscale or `outbound` off), 404
+  (an older server), 400 `not_supported`, or a local socket that does not
+  answer, within the same 10 second limit. A 403 `refused` (the host is not in
+  the server's host list) is shown with what to do; 502, 400 `bad_request`, a
+  redirect, a malformed answer, a timeout and a TLS failure end the attempt.
+  Messages never repeat the server's words.
+- **Reconnects.** A saved tailnet host waiting to reconnect tries again as soon
+  as the relay is offered, even when it was offered while the failed attempt
+  was under way. A connection already made through the relay is
+  left to end on its own when the server closes it.
+
+Checked against a private `1.0.2-snapshot.3281` (API 46, negotiating 41) with
+`scripts/tailnet-dial-private.py`, which never turns built-in Tailscale on:
+`server.status` reports `{"state":"disabled","allow_tailnet_members":false}`
+without `outbound`; the route answers 400 without a code for a request missing
+`host`/`port` or the upgrade, 400 `bad_request` for `example.com`, 403
+`refused` for a tailnet name outside the host list (whether or not Tailscale
+is on) and, once `hosts.put` saved it, 409 `conflict` ("turn on Tailscale
+before connecting to a tailnet device"); `rex.tailnet.tcp.v1` is refused with
+400 by that API 34+ server. Error bodies are `{"error": "<message>", "code":
+"<code>"}`. Rex Rune classified each as above, and a saved host's dial fell
+back to the machine's own network after the 409.

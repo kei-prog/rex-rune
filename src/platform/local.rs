@@ -61,6 +61,11 @@ pub async fn connect(path: &std::path::Path) -> anyhow::Result<Box<dyn crate::tr
     }
 }
 
+/// Whether this client may reach saved tailnet hosts through the local Rex server's
+/// `/api/tailnet/dial` route. It needs the server's own Unix socket, so it is off where there
+/// is none yet.
+pub const TAILNET_RELAY: bool = cfg!(unix);
+
 /// Operating system family for platform-specific path tables (such as SSH agent discovery).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostOs {

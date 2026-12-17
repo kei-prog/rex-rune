@@ -199,6 +199,7 @@ fn recognizes_every_named_icon_and_defaults_unknown_to_generic() {
 fn prompt_event_queue_is_bounded_and_keeps_order_and_epoch() {
     let (wake, _) = flume::bounded(1);
     let shared = Shared {
+        dial: Default::default(),
         model: Arc::default(),
         wake: crate::connection::title_wake::HostWake::new(wake),
     };
@@ -221,6 +222,7 @@ fn prompt_event_queue_is_bounded_and_keeps_order_and_epoch() {
 async fn in_flight_reply_survives_the_offer_deadline() {
     let (wake, _) = flume::bounded(1);
     let shared = Shared {
+        dial: Default::default(),
         model: Arc::default(),
         wake: crate::connection::title_wake::HostWake::new(wake),
     };

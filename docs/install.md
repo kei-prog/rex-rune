@@ -5,7 +5,7 @@ only the `rex-rune` client binary, its `.desktop` launcher and icons. It never
 installs, replaces or shadows the `rex` server.
 
 Stable binary releases are Linux-only, for **x86_64** (amd64) and **aarch64**
-(arm64). The current release is **0.22.0**. macOS and Windows are source builds:
+(arm64). The current release is **0.22.2**. macOS and Windows are source builds:
 see [Building and development](building.md#macos) and
 [Building and development](building.md#windows).
 
@@ -138,13 +138,21 @@ immutable or atomic desktops such as **Bazzite**, **Fedora Kinoite**, Fedora
 Silverblue and other `rpm-ostree` or image-based systems where layering packages
 is discouraged.
 
-The AppImage holds the same release binary as the other formats, its launcher and
-icons, and nothing else. Like them it requires **glibc 2.39 or newer** and uses
-the system's own graphics drivers (OpenGL/EGL or Vulkan), fontconfig, xkbcommon
-and Wayland or X11 libraries, which every desktop already has; none is bundled,
-so it always uses your GPU's driver. Its static runtime mounts the image with
-FUSE 3 (or FUSE 2) through the system's `fusermount3` (or `fusermount`) and
-needs no libfuse package; without FUSE, use `--appimage-extract-and-run` below.
+The AppImage holds the client built from the same commit as the other formats,
+but on Ubuntu 22.04, so it requires **glibc 2.35 or newer** (the other formats
+need 2.39), with its launcher and icons. It uses the system's own C library,
+graphics drivers (OpenGL/EGL or Vulkan), fontconfig and Wayland or X11
+libraries, which every desktop already has; none of those is bundled, so it
+always uses your GPU's driver. The only libraries inside are a fallback copy of
+libxkbcommon, libxkbcommon-x11, libxcb-xkb and libXcursor from Ubuntu 22.04,
+which minimal X11 systems may lack. The AppImage adds their folder to the end of
+`LD_LIBRARY_PATH`, so a directory you already list there comes first. The
+system's dynamic linker reads `LD_LIBRARY_PATH` before its library cache
+(`ld.so.cache`), so Rex Rune uses these four bundled copies even when your
+system has its own, and programs Rex Rune starts (a browser for a link, for
+example) inherit the setting too. Its static runtime mounts the image with FUSE 3 (or FUSE 2)
+through the system's `fusermount3` (or `fusermount`) and needs no libfuse
+package; without FUSE, use `--appimage-extract-and-run` below.
 
 [Verify the download](#verify-a-download) first, then:
 
@@ -264,8 +272,9 @@ signature. Verify the signed `SHA256SUMS` first; GitHub build provenance is
 also available for each RPM. On openSUSE, use Zypper with `--allow-unsigned-rpm`
 for the verified local file.
 
-Prebuilt packages are built on Ubuntu 24.04 and require **glibc 2.39+**. They are
-dynamically linked, the [AppImage](#appimage) included. Install your distribution's
+Prebuilt packages are built on Ubuntu 24.04 and require **glibc 2.39+**; the
+[AppImage](#appimage) is built on Ubuntu 22.04 and requires **glibc 2.35+**. All
+are dynamically linked. Install your distribution's
 graphics drivers, fontconfig (including `fc-match`), xkbcommon, Wayland/X11,
 EGL/OpenGL/Vulkan libraries, CA certificates and `xdg-utils`. The `.deb` and `.rpm`
 declare the runtime library dependencies. Rust and Zig are **not** needed to run a
