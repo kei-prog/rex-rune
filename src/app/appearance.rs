@@ -1,6 +1,7 @@
 //! Local chrome choice and Rune's native appearance signal.
 use super::{
     panel::PanelKind,
+    platform::appearance::Desktop,
     theme::{Palette, native_scheme, resolved_palette, set_palette},
     workspace::Workspace,
 };
@@ -43,6 +44,9 @@ pub struct ChromeState {
     pub palette: Arc<Palette>,
     system_dark: Option<bool>,
     next_theme_check: Option<std::time::Instant>,
+    /// What the desktop itself said. Where it states no preference Rune still answers dark;
+    /// following the system then draws light instead.
+    pub desktop: Desktop,
 }
 
 impl ChromeState {
@@ -56,14 +60,24 @@ impl ChromeState {
                 &settings.light_chrome_theme,
             ],
         );
-        let (id, theme) = library.resolve(active_slot(settings, true).chosen(settings));
+        let desktop = super::platform::appearance::current();
+        let system_dark = (desktop == Desktop::Neither).then_some(false);
+        let (id, theme) =
+            library.resolve(active_slot(settings, system_dark.unwrap_or(true)).chosen(settings));
         let palette = resolved_palette(id, theme);
         Self {
             library,
             palette,
-            system_dark: None,
+            system_dark,
             next_theme_check: None,
+            desktop,
         }
+    }
+
+    /// Whether native popups and menus follow the system: only while following it and the
+    /// desktop states a preference. Otherwise they take the drawn palette's.
+    pub fn native_follows(&self, settings: &Settings) -> bool {
+        settings.match_system_appearance && self.desktop != Desktop::Neither
     }
 
     pub fn active_theme(&self, settings: &Settings) -> &ResolvedTheme {
@@ -118,19 +132,40 @@ impl Workspace {
 
     /// Called from Rune's existing frame callback. Rune wakes it on a native appearance
     /// change, including Linux portal updates. Rex schedules no wake or platform query.
+    /// A desktop that states no preference is drawn light (see `platform::appearance`).
     pub fn system_appearance(&mut self, tx: &mut Tx) -> bool {
-        let Some(dark) = tx.system_dark() else {
+        let desktop = super::platform::appearance::current();
+        let desktop_changed = desktop != Desktop::Unread && desktop != self.chrome.desktop;
+        if desktop_changed {
+            self.chrome.desktop = desktop;
+        }
+        let dark = if self.chrome.desktop == Desktop::Neither {
+            Some(false)
+        } else {
+            tx.system_dark()
+        };
+        let Some(dark) = dark else {
             return false;
         };
-        if self.chrome.system_dark == Some(dark) {
+        if self.chrome.system_dark == Some(dark) && !desktop_changed {
             return false;
         }
         self.chrome.system_dark = Some(dark);
-        self.settings.match_system_appearance && self.sync_chrome(tx)
+        let follow = self.settings.match_system_appearance;
+        let changed = follow && self.sync_chrome(tx);
+        if desktop_changed && follow {
+            self.handle.set_color_scheme(native_scheme(
+                self.chrome.native_follows(&self.settings),
+                &self.chrome.palette,
+            ));
+        }
+        changed
     }
 
     pub fn toggle_system_appearance(&mut self, tx: &mut Tx) {
-        if let Some(dark) = tx.system_dark() {
+        if self.chrome.desktop == Desktop::Neither {
+            self.chrome.system_dark = Some(false);
+        } else if let Some(dark) = tx.system_dark() {
             self.chrome.system_dark = Some(dark);
         }
         let follow = !self.settings.match_system_appearance;
@@ -146,8 +181,10 @@ impl Workspace {
         self.settings.appearance_slots_seeded = true;
         self.settings.match_system_appearance = follow;
         self.sync_chrome(tx);
-        self.handle
-            .set_color_scheme(native_scheme(follow, &self.chrome.palette));
+        self.handle.set_color_scheme(native_scheme(
+            self.chrome.native_follows(&self.settings),
+            &self.chrome.palette,
+        ));
         self.save();
     }
 
@@ -165,7 +202,9 @@ impl Workspace {
             tx.instant();
         }
         if let Some(palette) = next_palette {
-            if !self.settings.match_system_appearance && self.chrome.palette.dark != palette.dark {
+            if !self.chrome.native_follows(&self.settings)
+                && self.chrome.palette.dark != palette.dark
+            {
                 self.handle.set_color_scheme(native_scheme(false, &palette));
             }
             set_palette(palette.clone());

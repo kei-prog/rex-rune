@@ -92,6 +92,7 @@ impl Mock {
             ws: server.await.unwrap(),
             control,
             shared: Shared {
+                dial: Default::default(),
                 model: Arc::new(Mutex::new(model)),
                 wake: title_wake::HostWake::new(wake_tx),
             },

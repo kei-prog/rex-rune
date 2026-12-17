@@ -46,6 +46,7 @@ async fn title_events_store_immediately_and_only_wake_when_due() {
     // Count every attempted wake, even when the consumer hasn't taken the previous one.
     let (sender, wakes) = flume::unbounded();
     let shared = Shared {
+        dial: Default::default(),
         wake: title_wake::HostWake::new(sender),
         model: Arc::new(Mutex::new(HostModel {
             selected: Some(SESSION.into()),

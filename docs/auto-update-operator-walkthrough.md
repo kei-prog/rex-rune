@@ -60,7 +60,7 @@ Built today. Steps 1 to 5 can run any time; step 6 starts the clock.
 4. **[Agent] Check that run's output.** Download the packages and the throwaway-signed metadata into one `dist/` and verify with the throwaway public keys that the artifact carries:
 
    ```sh
-   for name in linux-x86_64 linux-aarch64 test-release-metadata; do
+   for name in linux-x86_64 linux-aarch64 appimage-x86_64 appimage-aarch64 test-release-metadata; do
      gh run download "$run" --repo shuv1337/rex-rune --name "$name" --dir dist
    done
    python3 scripts/sign-release.py --tag vX.Y.Z --verify-only --dist dist --keys-dir dist

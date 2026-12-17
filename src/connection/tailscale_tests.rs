@@ -919,3 +919,118 @@ async fn a_change_announced_before_the_reads_start_is_read_once_they_do() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn connecting_out_is_sent_from_api_32_keeping_member_access_even_when_tagged() {
+    for revision in [31u32, 32, 33, 34, 37, 41] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, revision).await;
+            let request = next(&mut ws).await;
+            assert_eq!(request["method"], "session.bootstrap");
+            let mut boot = serde_json::to_value(boot()).unwrap();
+            // As API 32+ reports it while on and never asked: no `outbound`. Tagged, with
+            // members allowed, as a tagged device must be.
+            boot["server_status"]["tailscale"] =
+                json!({"state":"running","allow_tailnet_members":true,"tags":["tag:rex"]});
+            reply(&mut ws, &request, 1, boot).await;
+            if revision >= 32 {
+                let on = next(&mut ws).await;
+                assert_eq!(on["method"], "server.tailscale.enable");
+                assert_eq!(
+                    on["payload"],
+                    json!({"allow_tailnet_members": true, "outbound": true}),
+                    "API {revision}"
+                );
+                answer(
+                    &mut ws,
+                    &on,
+                    json!({"state":"running","allow_tailnet_members":true,"tags":["tag:rex"],"outbound":true}),
+                )
+                .await;
+                let off = next(&mut ws).await;
+                assert_eq!(
+                    off["payload"],
+                    json!({"allow_tailnet_members": true, "outbound": false})
+                );
+                answer(
+                    &mut ws,
+                    &off,
+                    json!({"state":"running","allow_tailnet_members":true,"tags":["tag:rex"],"outbound":false}),
+                )
+                .await;
+            }
+            barrier(&mut ws).await;
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+        connected(&host).await;
+        let epoch = host.model.lock().unwrap().connection_epoch;
+        change(
+            &host,
+            epoch,
+            TailscaleAction::SetOutbound { outbound: true },
+        );
+        let m = settled(&host).await;
+        let reported = tailscale::reported(&m.server_info).unwrap();
+        if revision < 32 {
+            assert!(
+                m.notice.as_deref().unwrap().contains("older than API 32"),
+                "{:?}",
+                m.notice
+            );
+            assert_eq!(reported.outbound, None);
+            host.model.lock().unwrap().notice = None;
+        } else {
+            assert_eq!(reported.outbound, Some(true), "API {revision}");
+            assert!(reported.allow_tailnet_members);
+            // Already on: nothing is sent, and it is not a problem.
+            host.model.lock().unwrap().notice = None;
+            change(
+                &host,
+                epoch,
+                TailscaleAction::SetOutbound { outbound: true },
+            );
+            let m = settled(&host).await;
+            assert!(
+                m.tailscale_result
+                    .as_deref()
+                    .unwrap()
+                    .contains("already on")
+            );
+            assert_eq!(m.notice, None, "satisfied, not refused");
+            // A change from another connection epoch is never sent.
+            change(
+                &host,
+                epoch + 1,
+                TailscaleAction::SetOutbound { outbound: false },
+            );
+            until(&host, |m| {
+                m.notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("connection changed"))
+            })
+            .await;
+            host.model.lock().unwrap().notice = None;
+            change(
+                &host,
+                epoch,
+                TailscaleAction::SetOutbound { outbound: false },
+            );
+            let m = settled(&host).await;
+            assert_eq!(
+                tailscale::reported(&m.server_info).unwrap().outbound,
+                Some(false)
+            );
+        }
+        send_barrier(&host);
+        until(&host, |m| m.connected && m.notice.is_none()).await;
+        drop(host);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

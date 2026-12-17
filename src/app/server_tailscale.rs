@@ -1,6 +1,7 @@
 //! Settings -> Server's built-in Tailscale card: what the server reports, and, over the
 //! server's own Unix socket (on its machine or over SSH), turning built-in Tailscale on or
-//! off, tailnet member access, signing in and signing out.
+//! off, tailnet member access, connecting out through it (API 32 `outbound`), signing in and
+//! signing out.
 //!
 //! Every change is one a person makes here, for the host and connection on screen. Turning
 //! it off and signing out are confirmed first, and checked again before anything is sent. A
@@ -142,6 +143,27 @@ impl Workspace {
         }
         let action = TailscaleAction::SetMemberAccess {
             allow_tailnet_members: !reported.allow_tailnet_members,
+        };
+        self.send_tailscale(action);
+    }
+
+    /// While built-in Tailscale is on, on API 32 or newer, choose whether programs on the
+    /// server's machine may connect out through it. Sent at once, keeping member access; a
+    /// report without `outbound` counts as off. Tagged devices may change it too. The host
+    /// worker checks its latest report again before sending.
+    pub fn toggle_tailscale_outbound(&mut self) {
+        let Ok(reported) = self.tailscale_here() else {
+            return;
+        };
+        let model = &self.hosts[self.active].model;
+        if !outbound_supported(model)
+            || !Phase::of(reported).is_on()
+            || model.server_info.tailscale_stale
+        {
+            return;
+        }
+        let action = TailscaleAction::SetOutbound {
+            outbound: reported.outbound != Some(true),
         };
         self.send_tailscale(action);
     }
@@ -298,6 +320,71 @@ fn members_row(reported: &Tailscale, manageable: bool, busy: bool, host: &str) -
     )
 }
 
+/// Whether the connection is new enough for `outbound`.
+fn outbound_supported(model: &HostModel) -> bool {
+    model
+        .protocol
+        .api_revision
+        .is_some_and(|r| r >= tailscale::OUTBOUND_API_REVISION)
+}
+
+/// What connecting out through this server's Tailscale means, for the host on screen.
+fn outbound_meaning(s: &Workspace, endpoint: &str) -> &'static str {
+    if endpoint.starts_with("ssh://") {
+        "Programs on that server's machine can reach its saved tailnet hosts with this device's Tailscale identity, without the Tailscale app. It applies on that machine and does not carry this client's connections."
+    } else if s.relay_home() == Some(s.active) {
+        "Programs on this computer, Rex Rune included, can reach saved tailnet hosts with this device's Tailscale identity, without the Tailscale app. Rex Rune then connects to its saved tailnet hosts through it, so each must also be in this server's host list."
+    } else {
+        "Programs on this server's machine can reach its saved tailnet hosts with this device's Tailscale identity, without the Tailscale app."
+    }
+}
+
+fn outbound_row(
+    s: &Workspace,
+    model: &HostModel,
+    reported: &Tailscale,
+    manageable: bool,
+    busy: bool,
+    host: &str,
+    endpoint: &str,
+) -> El {
+    let on = reported.outbound == Some(true);
+    let (detail, interactive) = if !manageable {
+        (
+            "Whether programs on this server's machine connect out through it, as last reported.",
+            false,
+        )
+    } else if !outbound_supported(model) {
+        ("Needs Rex API 32 or newer on this server.", false)
+    } else if !Phase::of(reported).is_on() {
+        (
+            "Applies while built-in Tailscale is on. Turning it on leaves this to Rex's default.",
+            false,
+        )
+    } else if model.server_info.tailscale_stale {
+        (
+            "Waiting for Rex to report the latest built-in Tailscale change.",
+            false,
+        )
+    } else {
+        (outbound_meaning(s, endpoint), true)
+    };
+    kit::setting(
+        "Connect through this server's Tailscale",
+        detail,
+        Switch::new(on)
+            .flat()
+            .label(format!(
+                "Connect through this server's Tailscale for {host}"
+            ))
+            .hide_label()
+            .disabled(!interactive || busy)
+            .on_toggle(|s: &mut Workspace| s.toggle_tailscale_outbound())
+            .build(palette().kit())
+            .key("server-tailscale-outbound-switch"),
+    )
+}
+
 fn sign_in_row(s: &Workspace, manageable: bool, busy: bool) -> El {
     const LABEL: &str = "Sign in to Tailscale";
     if s.tailscale_sign_in_link().is_some() {
@@ -425,6 +512,15 @@ pub fn section(
     if let Some(reported) = reported {
         let phase = Phase::of(reported);
         rows.push(members_row(reported, manage.is_ok(), busy, host));
+        rows.push(outbound_row(
+            s,
+            model,
+            reported,
+            manage.is_ok(),
+            busy,
+            host,
+            endpoint,
+        ));
         if phase == Phase::NeedsLogin && model.connected {
             rows.push(sign_in_row(s, manage.is_ok(), busy));
         }

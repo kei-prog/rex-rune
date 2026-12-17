@@ -150,6 +150,7 @@ async fn reconciliation_keeps_one_worker_per_visible_terminal() {
                 ]),
             );
             let shared = Shared {
+                dial: Default::default(),
                 model: Arc::new(Mutex::new(m)),
                 wake: title_wake::HostWake::new(flume::bounded(1).0),
             };
@@ -509,6 +510,7 @@ fn a_selection_restored_after_a_reconnect_while_split_attaches_once_visible() {
 #[test]
 fn leaving_a_split_with_an_attached_selection_does_not_reattach_after_detach() {
     let shared = Shared {
+        dial: Default::default(),
         model: Arc::new(Mutex::new(HostModel {
             sessions: ["s0", "s1"]
                 .map(|id| serde_json::from_value(json!({"session_id":id,"label":id})).unwrap())

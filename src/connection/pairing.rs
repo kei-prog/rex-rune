@@ -419,6 +419,7 @@ mod tests {
     fn old_epoch_refusal_does_not_replace_live_result() {
         let (wake, _) = flume::bounded(1);
         let shared = Shared {
+            dial: Default::default(),
             model: Arc::default(),
             wake: crate::connection::title_wake::HostWake::new(wake),
         };

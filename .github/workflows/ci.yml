@@ -112,7 +112,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Release test tools
-        run: sudo apt-get update && sudo apt-get install -y minisign dpkg squashfs-tools desktop-file-utils
+        run: sudo apt-get update && sudo apt-get install -y minisign dpkg squashfs-tools desktop-file-utils binutils
       - name: Fetch pinned AppImage runtime
         run: python3 scripts/appimage_runtime.py --arch "$(uname -m)" --output "$RUNNER_TEMP/appimage-runtime"
       - name: Packaging, manifest and signing tests

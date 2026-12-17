@@ -1296,6 +1296,9 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
                 })
             }));
     }
+    if s.first_run() {
+        return s.first_run_view();
+    }
     let model = s.model();
     let unavailable = format!("{} unavailable", s.settings.hosts[s.active].label);
     let (title, detail, label, intent) = if !model.connected {

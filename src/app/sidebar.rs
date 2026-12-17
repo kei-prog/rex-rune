@@ -38,6 +38,8 @@ pub(super) fn host_header(s: &Workspace, index: usize, terminals: Option<usize>)
     let config = &s.settings.hosts[index];
     let model = &s.hosts[index].model;
     let connected = model.connected;
+    // A first launch's host is not yet expected to connect: no failure words on it.
+    let first_run = index == s.active && s.first_run();
     let collapsed = terminals.is_none() && config.collapsed;
     let tone = rgb(if index == s.active && connected {
         ink()
@@ -46,7 +48,9 @@ pub(super) fn host_header(s: &Workspace, index: usize, terminals: Option<usize>)
     });
     // Keep exactly one creation path in an empty group. A collapsed group and
     // a machine in By state have no inline New session row.
-    let action = if !connected {
+    let action = if first_run {
+        None
+    } else if !connected {
         Some(
             row()
                 .key(format!("retry-host:{index}"))
@@ -83,7 +87,9 @@ pub(super) fn host_header(s: &Workspace, index: usize, terminals: Option<usize>)
     } else {
         None
     };
-    let summary = if !connected {
+    let summary = if first_run {
+        None
+    } else if !connected {
         Some(
             text("Offline")
                 .key(format!("host-offline:{index}"))
@@ -929,11 +935,11 @@ fn sessions(s: &Workspace, mut list: El) -> (El, usize) {
                 }
             }
             if host.model.sessions.is_empty() {
-                group = group.child(if host.model.connected {
-                    new_session(s, index)
-                } else {
-                    note("Waiting for connection…", muted_on_rail())
-                });
+                if host.model.connected {
+                    group = group.child(new_session(s, index));
+                } else if !(index == s.active && s.first_run()) {
+                    group = group.child(note("Waiting for connection…", muted_on_rail()));
+                }
             }
         }
         list = list.child(group.pb(GROUP_GAP));

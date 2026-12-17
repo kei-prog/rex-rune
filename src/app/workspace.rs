@@ -138,6 +138,9 @@ pub struct Workspace {
     pub keymap_generation: u64,
     /// This computer's Rex config layered over other hosts' sessions; see `home.rs`.
     pub home: super::home::Home,
+    /// The relay this computer's Rex server offers to saved tailnet hosts, while it may
+    /// connect out through its Tailscale node; see `tailnet_relay.rs`.
+    pub tailnet_relay: super::tailnet_relay::Relay,
     /// Shortcut hints derived from one effective keymap, rebuilt when its identity changes.
     shortcut_cache: std::cell::RefCell<Option<super::keycaps::Cache>>,
     pub navigation: super::navigation::History,
@@ -296,6 +299,8 @@ pub struct Workspace {
     pub prompts: super::prompts::PromptStore,
     /// `rex://session` links this window opens; see `session_link.rs`.
     pub links: super::session_link::Links,
+    /// The setup view a first launch shows instead of a connection failure; see `first_run.rs`.
+    pub first_run: super::first_run::FirstRun,
 }
 
 /// Each horizontal strip owns its measurements and scroll position. Compare
@@ -361,6 +366,7 @@ impl Workspace {
         let launch_background_opacity = options.background_opacity;
         // A link names a saved host or none: neither REX_SERVER nor the link adds one.
         let link = options.session_link.clone();
+        let raw_env_endpoint = env_endpoint;
         let env_endpoint = env_endpoint.filter(|_| link.is_none());
         let link_host = link.as_ref().map(|link| {
             super::session_link::resolve(link, settings.hosts.iter().map(|h| h.endpoint.as_str()))
@@ -369,6 +375,7 @@ impl Workspace {
         let explicit_endpoint = options.endpoint.as_deref().or(env_endpoint);
         let explicit_launch = explicit_endpoint.is_some()
             || options.session.is_some()
+            || options.block.is_some()
             || options.creates_session()
             || link_index.is_some();
         let local = default_socket_endpoint();
@@ -377,6 +384,15 @@ impl Workspace {
             _ if settings.hosts.is_empty() => Some(local.clone()),
             _ => None,
         };
+        // A host named only for this launch is not one the person saved: it never dials through
+        // this computer's Tailscale or offers it. Without `hosts` in the settings file, the
+        // default host list is `REX_SERVER`'s, so neither it nor the named host is saved.
+        let launch_only: Vec<String> = explicit_endpoint
+            .filter(|_| added_endpoint.is_some() || !settings.hosts_read)
+            .into_iter()
+            .chain(raw_env_endpoint.filter(|_| !settings.hosts_read))
+            .map(str::to_owned)
+            .collect();
         if let Some(endpoint) = added_endpoint {
             settings.hosts.push(Host {
                 label: if endpoint == local || env_endpoint == Some(endpoint.as_str()) {
@@ -392,6 +408,13 @@ impl Workspace {
                 shared: None,
             });
         }
+        // Nothing named at launch and nothing chosen yet: the setup view may show.
+        let first_run = super::first_run::FirstRun::new(
+            (settings.fresh_install || settings.only_builtin_local_host())
+                && !explicit_launch
+                && env_endpoint.is_none()
+                && options.session_link.is_none(),
+        );
         let wanted = explicit_endpoint.or(settings.last_host.as_deref());
         let active = link_index
             .or_else(|| wanted.and_then(|e| settings.hosts.iter().position(|h| h.endpoint == e)))
@@ -424,7 +447,7 @@ impl Workspace {
         let chrome = ChromeState::new(&settings, &path, &theme_dirs);
         set_palette(chrome.palette.clone());
         handle.set_color_scheme(native_scheme(
-            settings.match_system_appearance,
+            chrome.native_follows(&settings),
             &chrome.palette,
         ));
         let (term_theme, theme_error) = if chrome.waiting_for_system(&settings)
@@ -473,6 +496,7 @@ impl Workspace {
             local_keymap,
             keymap_generation: 0,
             home: Default::default(),
+            tailnet_relay: super::tailnet_relay::Relay::new(launch_only),
             shortcut_cache: Default::default(),
             navigation: Default::default(),
             pending_pin: None,
@@ -573,6 +597,7 @@ impl Workspace {
             downloads: Default::default(),
             prompts: Default::default(),
             links: Default::default(),
+            first_run,
         };
         // A window that opens with its default buttons has no change of theirs to reveal a
         // tab for.
@@ -673,6 +698,7 @@ impl Workspace {
             self.settings.client_label(),
             self.ssh_agent_socket(),
             host.prompts,
+            self.tailnet_relay.dial_for(&host.endpoint),
         );
         let _ = connection
             .commands
@@ -713,6 +739,7 @@ impl Workspace {
     /// Forget a host's terminals and claims; dropping its `HostState` shuts its worker down.
     pub(super) fn forget_host(&mut self, state: HostState) {
         let id = state.id;
+        self.tailnet_relay.forget(id);
         if self.downloads.dragging.is_some_and(|(host, _)| host == id) {
             self.downloads.dragging = None;
         }
@@ -1034,7 +1061,12 @@ impl Workspace {
             self.forwarded.clear();
             self.bindings.sequence.clear();
         }
+        if model.connected {
+            // Once connected, a later drop is a failure to show.
+            self.end_first_run();
+        }
         self.hosts[index].model = model;
+        self.publish_tailnet_relay();
         // Any host's keymap can change the map in effect on screen: this computer's is
         // layered over the others'.
         self.sync_merged();
@@ -1191,6 +1223,8 @@ impl Workspace {
             return;
         };
         self.sync_shared_hosts(index, tx);
+        // A shared row linked to or unlinked from this computer's socket changes who offers it.
+        self.publish_tailnet_relay();
         let Some(index) = self.host_index(id) else {
             return;
         };
@@ -1844,6 +1878,10 @@ impl Workspace {
             .map(|h| h.endpoint.clone());
         self.settings.sidebar_width = self.sidebar.width();
         self.settings.sidebar_open = self.sidebar.is_open();
+        if !self.settings.only_builtin_local_host() {
+            // A host was added, edited or removed, or something was chosen for it.
+            self.end_first_run();
+        }
         if let Err(error) = self.settings.save_merged(&self.settings_path) {
             self.notify(format!("Preferences not saved: {error:#}"));
         }
@@ -1944,6 +1982,10 @@ impl Workspace {
     }
 
     pub fn send(&mut self, index: usize, command: HostCommand) {
+        if matches!(command, HostCommand::Reconnect) {
+            // Asked to connect: from now on a failure says so.
+            self.end_first_run();
+        }
         if self.hosts[index].connection.commands.send(command).is_err() {
             self.notify("Host worker stopped. Restart Rex to reconnect.");
         }

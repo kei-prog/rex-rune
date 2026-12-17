@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local release tests. Requires minisign, dpkg-deb, squashfs-tools and desktop-file-utils.
+"""Local release tests. Requires minisign, dpkg-deb, squashfs-tools, desktop-file-utils and readelf.
 
 Run: python3 scripts/test-release.py
 No GitHub access, production signing keys, or servers are used.
@@ -135,6 +135,80 @@ class InstallerKeyTests(unittest.TestCase):
             self.assertEqual(script.count(f"{constant}=\'{key}\'"), 1)
 
 
+def load_elf_floor():
+    spec = importlib.util.spec_from_file_location("elf_floor", SCRIPTS / "elf_floor.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# readelf -W -V's version needs, as the 0.22.0 binaries built on Ubuntu 24.04 have them: on
+# x86_64 the linker marks Rust's pidfd references weak, on aarch64 it does not.
+VERSION_NEEDS = """Version symbols section '.gnu.version' contains 230 entries:
+ Addr: 0x0000000000001234  Offset: 0x00001234  Link: 6 (.dynsym)
+  000:   0 (*local*)       2 (GLIBC_2.2.5)   3 (GLIBC_2.39)
+Version needs section '.gnu.version_r' contains 3 entries:
+ Addr: 0x0000000000001500  Offset: 0x00001500  Link: 7 (.dynstr)
+  000000: Version: 1  File: libgcc_s.so.1  Cnt: 1
+  0x0010:   Name: GCC_4.2.0  Flags: none  Version: 4
+  0x0020: Version: 1  File: libm.so.6  Cnt: 1
+  0x0030:   Name: GLIBC_2.35  Flags: none  Version: 5
+  0x0040: Version: 1  File: libc.so.6  Cnt: 3
+  0x0050:   Name: GLIBC_2.34  Flags: none  Version: 6
+  0x0060:   Name: GLIBC_2.39  Flags: {flags}  Version: 7
+  0x0070:   Name: GLIBC_2.3.4  Flags: none  Version: 8
+"""
+
+
+class ElfFloorTests(unittest.TestCase):
+    def test_every_version_need_counts_weak_or_not(self):
+        floor = load_elf_floor()
+        for flags in ("WEAK", "none"):
+            with self.subTest(flags=flags):
+                versions = floor.version_needs(VERSION_NEEDS.format(flags=flags))
+                self.assertEqual(versions, [("libgcc_s.so.1", "GCC_4.2.0", "none"), ("libm.so.6", "GLIBC_2.35", "none"),
+                                            ("libc.so.6", "GLIBC_2.34", "none"), ("libc.so.6", "GLIBC_2.39", flags),
+                                            ("libc.so.6", "GLIBC_2.3.4", "none")])
+                [problem] = floor.problems("rex-rune", versions, ["libc.so.6"], "2.35")
+                self.assertIn("GLIBC_2.39 from libc.so.6", problem)
+                self.assertEqual(floor.problems("rex-rune", versions, ["libc.so.6"], "2.39"), [])
+
+    def test_the_floor_is_numeric_and_cxx_is_refused(self):
+        floor = load_elf_floor()
+        ok = [("libc.so.6", "GLIBC_2.35", "none"), ("libc.so.6", "GLIBC_2.9", "none")]
+        self.assertEqual(floor.problems("lib", ok, ["libc.so.6"], "2.35"), [])
+        self.assertEqual(len(floor.problems("lib", [("libc.so.6", "GLIBC_2.36", "none")], [], "2.35")), 1)
+        self.assertEqual(len(floor.problems("lib", [("libc.so.6", "GLIBC_PRIVATE", "none")], [], "2.35")), 1)
+        relr = [("libc.so.6", "GLIBC_ABI_DT_RELR", "none")]
+        self.assertEqual(len(floor.problems("lib", relr, [], "2.35")), 1)
+        self.assertEqual(floor.problems("lib", relr, [], "2.36"), [])
+        self.assertEqual(len(floor.problems("lib", [("libstdc++.so.6", "GLIBCXX_3.4", "none")], [], "2.35")), 1)
+        self.assertEqual(len(floor.problems("lib", [("libstdc++.so.6", "CXXABI_1.3", "none")], [], "2.35")), 1)
+        self.assertEqual(len(floor.problems("lib", [], ["libstdc++.so.6"], "2.35")), 1)
+        for value in ("2", "2.35.1", "two", ""):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                floor.floor(value)
+
+    def test_real_readelf_output_parses(self):
+        floor = load_elf_floor()
+        shell = Path(subprocess.run(["sh", "-c", "command -v sh"], capture_output=True, text=True, check=True).stdout.strip()).resolve()
+        versions = floor.version_needs(floor.readelf("-W", "-V", str(shell)))
+        self.assertTrue(any(version.startswith("GLIBC_") for _, version, _ in versions), versions)
+        self.assertEqual(floor.check([shell], "99.0"), [])
+        self.assertNotEqual(floor.check([shell], "2.0"), [])
+
+
+def fixture_libraries(directory, packager):
+    """Stand-ins for the AppImage's libraries, each a soname linked to a versioned file."""
+    directory.mkdir(exist_ok=True)
+    for name in packager.APPIMAGE_LIBRARIES:
+        (directory / f"{name}.0.0").write_text(f"fixture {name}\n")
+        (directory / f"{name}.0.0").chmod(0o755)
+        if not (directory / name).is_symlink():
+            (directory / name).symlink_to(f"{name}.0.0")
+    return directory
+
+
 def load_packager():
     spec = importlib.util.spec_from_file_location("package_release", SCRIPTS / "package-release.py")
     packager = importlib.util.module_from_spec(spec)
@@ -177,10 +251,11 @@ class PackagingTests(unittest.TestCase):
                 return tool_output[args[0]]
             return run_tool(*args, **kwargs)
 
+        libraries = fixture_libraries(root / "fixture-libs", packager)
         with mock.patch.object(packager, "__file__", root / "fixture-scripts/package-release.py"), \
                 mock.patch.object(packager, "run", side_effect=run_fixture_tool), \
                 mock.patch.object(sys, "argv", ["package-release.py", *formats]), \
-                mock.patch.dict(os.environ, env or {}):
+                mock.patch.dict(os.environ, {"REX_APPIMAGE_LIB_DIR": str(libraries), **(env or {})}):
             packager.main()
 
     def test_building_both_formats_keeps_rpm_files_out_of_the_deb(self):
@@ -195,7 +270,66 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in extracted.iterdir()), ["usr"])
             self.assertTrue((extracted / "usr/bin/rex-rune").is_file())
 
-    def test_appimage_holds_the_client_its_launcher_and_no_libraries(self):
+    def test_appimage_only_makes_the_appimage(self):
+        packager = load_packager()
+        arch = {"x86_64": "x86_64", "aarch64": "aarch64"}[os.uname().machine]
+        runtime_bytes = b"\x7fELF\x02\x01\x01\x00AI\x02" + b"\x00" * 4085
+        with tempfile.TemporaryDirectory(prefix="rex-appimage-only-test-") as temp:
+            root = Path(temp)
+            runtime = root / "runtime"
+            runtime.write_bytes(runtime_bytes)
+            pinned = {arch: hashlib.sha256(runtime_bytes).hexdigest()}
+            with mock.patch.dict(packager.appimage_tools().RUNTIME_SHA256, pinned):
+                checked = []
+
+                def check(paths, max_glibc):
+                    checked.append(([Path(path).relative_to(Path(path).parents[2]).as_posix() for path in paths], max_glibc))
+                    return []
+
+                with mock.patch.object(packager.elf_floor(), "check", side_effect=check):
+                    self.package(root, packager, "--appimage-only", "--appimage-runtime", str(runtime), "--max-glibc", "2.35")
+                self.assertEqual(sorted(path.name for path in (root / "dist").iterdir()), [f"rex-rune-{VERSION}-{arch}.AppImage"])
+                self.assertEqual(checked, [(["usr/bin/rex-rune", *(f"usr/lib/{name}" for name in sorted(packager.APPIMAGE_LIBRARIES))], "2.35")])
+                # A binary or library above the floor stops the build.
+                with mock.patch.object(packager.elf_floor(), "check", return_value=["usr/bin/rex-rune: needs GLIBC_2.39"]), \
+                        self.assertRaisesRegex(SystemExit, "GLIBC_2.39"):
+                    self.package(root, packager, "--appimage-only", "--appimage-runtime", str(runtime), "--max-glibc", "2.35")
+                # A missing fallback library stops it too.
+                partial = fixture_libraries(root / "partial-libs", packager)
+                (partial / "libXcursor.so.1").unlink()
+                with self.assertRaisesRegex(SystemExit, "libXcursor.so.1 is not in"):
+                    self.package(root, packager, "--appimage-only", "--appimage-runtime", str(runtime),
+                                 env={"REX_APPIMAGE_LIB_DIR": str(partial)})
+            for args in (["--appimage-only", "--deb"], ["--appimage-only", "--rpm"], ["--max-glibc", "2.35"]):
+                with self.subTest(args=args), self.assertRaises(SystemExit), \
+                        mock.patch("sys.stderr"):
+                    self.package(root, packager, *args, "--appimage-runtime", str(runtime))
+
+    def test_only_the_allowed_libraries_as_files_in_usr_lib(self):
+        packager = load_packager()
+        with tempfile.TemporaryDirectory(prefix="rex-appimage-libs-test-") as temp:
+            appdir = Path(temp)
+            (appdir / "usr/lib").mkdir(parents=True)
+            for name in packager.APPIMAGE_LIBRARIES:
+                (appdir / "usr/lib" / name).write_text(name)
+            packager.check_appimage_libraries(appdir)
+            for extra in ("usr/lib/libGL.so.1", "usr/lib/libc.so.6", "usr/bin/libxkbcommon.so.0", "lib/libxcb.so.1"):
+                with self.subTest(extra=extra):
+                    path = appdir / extra
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("extra")
+                    with self.assertRaisesRegex(SystemExit, "exactly"):
+                        packager.check_appimage_libraries(appdir)
+                    path.unlink()
+            missing = appdir / "usr/lib/libxcb-xkb.so.1"
+            missing.unlink()
+            with self.assertRaisesRegex(SystemExit, "exactly"):
+                packager.check_appimage_libraries(appdir)
+            missing.symlink_to("libxkbcommon.so.0")
+            with self.assertRaisesRegex(SystemExit, "not links"):
+                packager.check_appimage_libraries(appdir)
+
+    def test_appimage_holds_the_client_its_launcher_and_its_fallback_libraries(self):
         packager = load_packager()
         arch = {"x86_64": "x86_64", "aarch64": "aarch64"}[os.uname().machine]
         # A stand-in runtime: an ELF header with the type 2 magic, pinned for this test only.
@@ -227,15 +361,27 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(subprocess.run([extracted / "AppRun", "--version"], capture_output=True, text=True,
                                             check=True, env={**os.environ, "APPDIR": "/nonexistent"}).stdout,
                              f"rex-rune {VERSION}\n")
-            self.assertNotIn("LD_LIBRARY_PATH", (extracted / "AppRun").read_text())
-            # AppRun hands every argument over unchanged, empty ones and spaces included.
+            # AppRun hands every argument over unchanged, empty ones and spaces included, and
+            # puts its own usr/lib after any directory LD_LIBRARY_PATH already names.
             echo = extracted / "usr/bin/rex-rune"
             echo.unlink()
-            echo.write_text('#!/bin/sh\nfor arg in "$@"; do printf "[%s]\\n" "$arg"; done\n')
+            echo.write_text('#!/bin/sh\nprintf "<%s>\\n" "$LD_LIBRARY_PATH"\nfor arg in "$@"; do printf "[%s]\\n" "$arg"; done\n')
             echo.chmod(0o755)
             argv = ["a b", "", "it's", "$HOME", "--title=x  y", "*"]
-            self.assertEqual(subprocess.run([extracted / "AppRun", *argv], capture_output=True, text=True, check=True).stdout,
-                             "".join(f"[{arg}]\n" for arg in argv))
+            own = str(extracted.resolve() / "usr/lib")
+            unset = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+            for env, path in ((unset, own), ({**unset, "LD_LIBRARY_PATH": ""}, own),
+                              ({**unset, "LD_LIBRARY_PATH": "/host/lib"}, f"/host/lib:{own}"),
+                              ({**unset, "LD_LIBRARY_PATH": "/a:/b c"}, f"/a:/b c:{own}"),
+                              ({**unset, "APPDIR": "/nonexistent"}, own)):
+                with self.subTest(env=env.get("LD_LIBRARY_PATH")):
+                    self.assertEqual(subprocess.run([extracted / "AppRun", *argv], capture_output=True, text=True,
+                                                    check=True, env=env).stdout,
+                                     f"<{path}>\n" + "".join(f"[{arg}]\n" for arg in argv))
+            # Started through a link, as an AppImage manager's launcher may, it still finds itself.
+            link = root / "link-to-AppRun"
+            link.symlink_to(extracted / "AppRun")
+            self.assertEqual(subprocess.run([link], capture_output=True, text=True, check=True, env=unset).stdout, f"<{own}>\n")
             launcher = (extracted / "dev.shuv.rex-rune.desktop").read_text()
             self.assertEqual(launcher, (extracted / "usr/share/applications/dev.shuv.rex-rune.desktop").read_text())
             self.assertIn("Exec=rex-rune %u\n", launcher)
@@ -252,11 +398,21 @@ class PackagingTests(unittest.TestCase):
                 self.assertTrue((extracted / "usr/share/doc/rex-rune" / name).is_file(), name)
             self.assertEqual((extracted / "usr/share/doc/rex-rune/licenses/AppImage-type2-runtime-LICENSE").read_bytes(),
                              (SCRIPTS.parent / "packaging/appimage/LICENSE-type2-runtime").read_bytes())
-            self.assertEqual([p for p in extracted.rglob("*.so*")], [])
+            # Only the fallback libraries, as plain files under their sonames, with their copyrights.
+            self.assertEqual(sorted(p.relative_to(extracted).as_posix() for p in extracted.rglob("*.so*")),
+                             sorted(f"usr/lib/{name}" for name in packager.APPIMAGE_LIBRARIES))
+            for name in packager.APPIMAGE_LIBRARIES:
+                library = extracted / "usr/lib" / name
+                self.assertFalse(library.is_symlink(), name)
+                self.assertEqual(library.read_text(), f"fixture {name}\n")
+                self.assertEqual(library.stat().st_mode & 0o777, 0o644, name)
+            for name in ("libxkbcommon", "libxcb", "libXcursor"):
+                self.assertEqual((extracted / f"usr/share/doc/rex-rune/licenses/{name}-copyright").read_bytes(),
+                                 (SCRIPTS.parent / f"packaging/appimage/LICENSE-{name}").read_bytes())
             # Nothing else: no host libraries, launchers for other formats or install scripts.
             self.assertEqual(sorted(p.name for p in extracted.iterdir()),
                              [".DirIcon", "AppRun", "dev.shuv.rex-rune.desktop", "dev.shuv.rex-rune.png", "usr"])
-            self.assertEqual(sorted(p.name for p in (extracted / "usr").iterdir()), ["bin", "share"])
+            self.assertEqual(sorted(p.name for p in (extracted / "usr").iterdir()), ["bin", "lib", "share"])
 
     @unittest.skipUnless(os.environ.get("REX_APPIMAGE_RUNTIME"), "set REX_APPIMAGE_RUNTIME to the fetched pinned runtime")
     def test_appimage_starts_through_the_pinned_runtime_without_fuse(self):

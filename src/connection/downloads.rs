@@ -266,7 +266,7 @@ impl Task {
             // No answer could make it fit: don't ask, and free Rex's reservation.
             Admission::Refuse(failure) => {
                 update(&shared, id, Event::Failed(failure));
-                stream::release(&endpoint, &ticket).await;
+                stream::release(&shared.dial, &endpoint, &ticket).await;
                 return;
             }
         };
@@ -289,7 +289,7 @@ impl Task {
                     Ok(Signal::Confirm) => {}
                     Ok(Signal::Cancel) => {
                         update(&shared, id, Event::Cancelled);
-                        stream::release(&endpoint, &ticket).await;
+                        stream::release(&shared.dial, &endpoint, &ticket).await;
                         return;
                     }
                     // Rex has revoked the ticket with the connection that issued it.
@@ -297,7 +297,7 @@ impl Task {
                 },
                 _ = tokio::time::sleep_until(deadline) => {
                     update(&shared, id, Event::Failed(Failure::ConfirmationExpired));
-                    stream::release(&endpoint, &ticket).await;
+                    stream::release(&shared.dial, &endpoint, &ticket).await;
                     return;
                 }
             }
@@ -309,7 +309,7 @@ impl Task {
                         .recheck(question.reason, hint, space.free().ok())
             {
                 update(&shared, id, Event::Failed(failure));
-                stream::release(&endpoint, &ticket).await;
+                stream::release(&shared.dial, &endpoint, &ticket).await;
                 return;
             }
             update(&shared, id, Event::Confirmed);
@@ -330,6 +330,7 @@ impl Task {
             }
         };
         let job = Job {
+            dial: &shared.dial,
             endpoint: &endpoint,
             ticket: &ticket,
             hint,

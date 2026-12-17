@@ -702,6 +702,7 @@ async fn prompt_offer_during_initial_bootstrap_is_accepted_when_spawned_enabled(
         "test-client".into(),
         None,
         true,
+        transport::DialContext::direct(),
     );
     let server = tokio::spawn(async move {
         let (mut ws, boot) = boot_req(&listener, 21).await;

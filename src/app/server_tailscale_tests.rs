@@ -553,6 +553,7 @@ fn every_control_fits_the_minimum_window_and_search_finds_them() {
     let mut keys = vec![
         "server-tailscale-switch",
         "server-tailscale-members",
+        "server-tailscale-outbound-switch",
         "server-tailscale-copy-sign-in",
         "server-tailscale-sign-out",
     ];
@@ -571,6 +572,7 @@ fn every_control_fits_the_minimum_window_and_search_finds_them() {
     for (query, label) in [
         ("tailscale", "Built-in Tailscale"),
         ("tailnet members", "Allow tailnet members"),
+        ("connect through", "Connect through this server's Tailscale"),
         ("sign in", "Sign in to Tailscale"),
         ("sign out", "Sign out of Tailscale…"),
     ] {
@@ -625,4 +627,449 @@ fn server_tailscale_draw() {
     assert!(dialog[1] >= 0. && dialog[1] + dialog[3] <= size.1);
     assert!(off[1] + off[3] <= dialog[1] + dialog[3]);
     camera.snap(&mut rt, "server-tailscale-off-confirm");
+}
+
+/// The SSH fixture at `revision`, running with `outbound` as reported.
+fn outbound_state(revision: u32, outbound: Option<bool>) -> Workspace {
+    let mut ws = with_state("running", false);
+    ws.hosts[0].model.protocol.api_revision = Some(revision);
+    reported(&mut ws).outbound = outbound;
+    ws
+}
+
+#[test]
+fn connecting_through_this_servers_tailscale_is_one_switch_from_api_32() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    const KEY: &str = "server-tailscale-outbound-switch";
+    // Before API 32 it is shown, explained and inert.
+    let mut ws = outbound_state(31, None);
+    let sent = capture_host(&mut ws, 0);
+    let mut rt = open(ws, (1024., 700.));
+    assert!(shows(&rt, "Connect through this server's Tailscale"));
+    assert!(shows(&rt, "Needs Rex API 32 or newer on this server."));
+    tap(&mut rt, KEY);
+    rt.update(|s, _| s.toggle_tailscale_outbound());
+    assert!(changes(&sent).is_empty());
+    // API 32 and newer: a report without `outbound` reads as off and turns on at once,
+    // keeping member access, tagged device or not; on turns off.
+    for (revision, outbound, tagged, expected) in [
+        (32, None, false, true),
+        (34, Some(false), false, true),
+        (37, Some(true), false, false),
+        (41, None, true, true),
+        (46, Some(true), true, false),
+    ] {
+        let mut ws = outbound_state(revision, outbound);
+        if tagged {
+            reported(&mut ws).tags = vec!["tag:rex".into()];
+            reported(&mut ws).allow_tailnet_members = true;
+        }
+        let sent = capture_host(&mut ws, 0);
+        let mut rt = open(ws, (1024., 700.));
+        assert!(
+            page_text(&rt).contains("does not carry this client's connections"),
+            "an SSH host's machine, not this client"
+        );
+        tap(&mut rt, KEY);
+        assert_eq!(
+            changes(&sent),
+            [(4, TailscaleAction::SetOutbound { outbound: expected })],
+            "API {revision} {outbound:?} tagged {tagged}"
+        );
+        assert!(on_settings(&rt.state), "no confirmation");
+    }
+}
+
+#[test]
+fn connecting_through_waits_for_a_fresh_report_an_idle_writer_and_tailscale_on() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    for (case, words) in [
+        ("disabled", "Applies while built-in Tailscale is on."),
+        (
+            "stale",
+            "Waiting for Rex to report the latest built-in Tailscale change.",
+        ),
+        (
+            "busy",
+            "Waiting for Rex to finish the last built-in Tailscale change.",
+        ),
+        ("disconnected", "Available while this host is connected"),
+        (
+            "https",
+            "Rex accepts built-in Tailscale changes only over its own Unix socket",
+        ),
+    ] {
+        let mut ws = outbound_state(41, None);
+        match case {
+            "disabled" => reported(&mut ws).state = "disabled".into(),
+            "stale" => ws.hosts[0].model.server_info.tailscale_stale = true,
+            "busy" => ws.hosts[0].model.tailscale_in_flight = true,
+            "disconnected" => {
+                // A lost connection forgets its revision, not what Rex last reported.
+                ws.hosts[0].model.connected = false;
+                ws.hosts[0].model.protocol.api_revision = None;
+            }
+            _ => ws.settings.hosts[0].endpoint = "https://box.tail1234.ts.net".into(),
+        }
+        let sent = capture_host(&mut ws, 0);
+        let mut rt = open(ws, (1024., 700.));
+        assert!(page_text(&rt).contains(words), "{case}: {}", page_text(&rt));
+        if matches!(case, "disconnected" | "https") {
+            assert!(
+                shows(
+                    &rt,
+                    "Whether programs on this server's machine connect out through it, as last reported."
+                ),
+                "{case}: {}",
+                page_text(&rt)
+            );
+            assert!(!page_text(&rt).contains("Needs Rex API 32"), "{case}");
+        }
+        tap(&mut rt, "server-tailscale-outbound-switch");
+        if case != "busy" {
+            rt.update(|s, _| s.toggle_tailscale_outbound());
+        }
+        assert!(changes(&sent).is_empty(), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn this_computers_server_says_rex_rune_connects_through_it() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    let mut ws = outbound_state(41, Some(true));
+    ws.settings.hosts[0].endpoint = ws.home.endpoint.clone();
+    let rt = open(ws, (640., 480.));
+    assert!(
+        page_text(&rt).contains("Rex Rune included"),
+        "{}",
+        page_text(&rt)
+    );
+    assert!(page_text(&rt).contains("each must also be in this server's host list"));
+    let mut ws = outbound_state(41, Some(true));
+    ws.settings.hosts[0].endpoint = "unix:///private/other.sock".into();
+    let rt = open(ws, (640., 480.));
+    assert!(
+        page_text(&rt).contains("Programs on this server's machine")
+            && !page_text(&rt).contains("Rex Rune included"),
+        "another socket is not this computer's server"
+    );
+}
+
+/// Where the relay is not available (Windows), this computer's server never offers it and
+/// says what it says for any other server.
+#[cfg(not(unix))]
+#[test]
+fn without_unix_sockets_nothing_is_offered_through_this_computers_server() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    let mut ws = home_relay(41, Some(true));
+    ws.publish_tailnet_relay();
+    assert_eq!(ws.tailnet_relay.current(), None);
+    assert_eq!(ws.tailnet_relay.owner(), None);
+    assert_eq!(ws.relay_home(), None);
+    let tailnet = "https://studio.tail1234.ts.net";
+    assert!(ws.tailnet_relay.dial_for(tailnet).route(tailnet).is_none());
+    let rt = open(home_relay(41, Some(true)), (640., 480.));
+    assert!(!page_text(&rt).contains("Rex Rune included"));
+}
+
+/// The host on this user's own socket, connected on `revision` with built-in Tailscale
+/// running and `outbound` as given.
+fn home_relay(revision: u32, outbound: Option<bool>) -> Workspace {
+    let mut ws = outbound_state(revision, outbound);
+    ws.settings.hosts[0].endpoint = ws.home.endpoint.clone();
+    ws.hosts[0].model.connection_epoch = 7;
+    ws
+}
+
+#[cfg(unix)]
+#[test]
+fn only_this_computers_server_publishes_the_relay_and_only_while_it_may() {
+    let mut ws = home_relay(34, Some(true));
+    ws.publish_tailnet_relay();
+    let relay = ws.tailnet_relay.current().expect("offered");
+    assert_eq!(
+        relay.socket_path,
+        std::path::Path::new(ws.home.endpoint.strip_prefix("unix://").unwrap())
+    );
+    assert_eq!((relay.api_revision, relay.epoch), (34, 7));
+    assert_eq!(ws.tailnet_relay.owner(), Some(ws.hosts[0].id));
+    for (case, change) in [
+        (
+            "outbound off",
+            (|ws: &mut Workspace| reported(ws).outbound = Some(false)) as fn(&mut Workspace),
+        ),
+        ("outbound left out", |ws| reported(ws).outbound = None),
+        ("needs sign-in", |ws| {
+            reported(ws).state = "needs_login".into()
+        }),
+        ("disabled", |ws| reported(ws).state = "disabled".into()),
+        ("stale", |ws| {
+            ws.hosts[0].model.server_info.tailscale_stale = true
+        }),
+        ("disconnected", |ws| ws.hosts[0].model.connected = false),
+        ("API 31", |ws| {
+            ws.hosts[0].model.protocol.api_revision = Some(31)
+        }),
+        ("not reported", |ws| {
+            if let Answer::Reported(p) = &mut ws.hosts[0].model.server_info.process {
+                p.tailscale = None;
+            }
+        }),
+        ("another socket", |ws| {
+            ws.settings.hosts[0].endpoint = "unix:///private/rex.sock".into()
+        }),
+        ("an SSH forward", |ws| {
+            ws.settings.hosts[0].endpoint = "ssh://me@box/run/rex.sock".into()
+        }),
+        ("a shared row", |ws| {
+            ws.settings.hosts[0].shared = Some(rex_rune::settings::SharedLink {
+                id: "host:1".into(),
+                from: "unix:///elsewhere".into(),
+            })
+        }),
+    ] {
+        let mut ws = home_relay(34, Some(true));
+        ws.publish_tailnet_relay();
+        assert!(ws.tailnet_relay.current().is_some());
+        change(&mut ws);
+        ws.publish_tailnet_relay();
+        assert_eq!(ws.tailnet_relay.current(), None, "{case}");
+        assert_eq!(ws.tailnet_relay.owner(), None, "{case}");
+    }
+    // A new connection publishes it again with its own epoch.
+    ws.hosts[0].model.connection_epoch = 8;
+    ws.publish_tailnet_relay();
+    assert_eq!(ws.tailnet_relay.current().unwrap().epoch, 8);
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_or_replacing_this_computers_host_withdraws_the_relay_at_once() {
+    let mut ws = home_relay(41, Some(true));
+    ws.publish_tailnet_relay();
+    assert!(ws.tailnet_relay.current().is_some());
+    let other = crate::app::workspace::HostId(ws.hosts[0].id.0 + 100);
+    ws.tailnet_relay.forget(other);
+    assert!(
+        ws.tailnet_relay.current().is_some(),
+        "another host leaving changes nothing"
+    );
+    let state = ws.hosts.remove(0);
+    ws.forget_host(state);
+    assert_eq!(ws.tailnet_relay.current(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_saved_tailnet_hosts_dial_through_the_relay() {
+    let mut ws = home_relay(41, Some(true));
+    ws.publish_tailnet_relay();
+    let saved = ws.tailnet_relay.dial_for("https://studio.tail1234.ts.net");
+    assert!(saved.route("https://studio.tail1234.ts.net").is_some());
+    assert!(saved.route("https://example.com").is_none());
+    assert!(
+        saved
+            .route("ssh://me@studio.tail1234.ts.net/run/rex.sock")
+            .is_none()
+    );
+    // A host named only for this launch never has one, while saved hosts do.
+    ws.tailnet_relay =
+        crate::app::tailnet_relay::Relay::new(vec!["https://studio.tail1234.ts.net".into()]);
+    ws.publish_tailnet_relay();
+    assert!(ws.tailnet_relay.current().is_some());
+    assert!(
+        ws.tailnet_relay
+            .dial_for("https://studio.tail1234.ts.net")
+            .route("https://studio.tail1234.ts.net")
+            .is_none()
+    );
+    assert!(
+        ws.tailnet_relay
+            .dial_for("https://other.tail1234.ts.net")
+            .route("https://other.tail1234.ts.net")
+            .is_some()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_named_only_at_launch_never_dials_through_the_relay() {
+    let tailnet = "https://studio.tail1234.ts.net";
+    for (args, env) in [
+        (&["rex-rune", "--endpoint", tailnet][..], None),
+        (&["rex-rune"][..], Some(tailnet)),
+    ] {
+        let scratch = crate::app::scratch::Folder::new("tailnet-launch");
+        let path = scratch.join("workspace.json");
+        let settings = Settings {
+            hosts: vec![Host {
+                label: "This computer".into(),
+                endpoint: rex_rune::platform::local::default_socket_endpoint(),
+                remote_control: false,
+                prompts: true,
+                collapsed: false,
+                shell: None,
+                shared: None,
+            }],
+            ..Settings::default()
+        };
+        let (mut ws, _) = offline_launch(args, settings, path, env);
+        assert!(ws.settings.hosts.iter().any(|h| h.endpoint == tailnet));
+        let home = ws.home_index().unwrap();
+        ws.hosts[home].model = home_relay(41, Some(true)).hosts[0].model.clone();
+        ws.publish_tailnet_relay();
+        assert!(ws.tailnet_relay.current().is_some(), "{args:?} {env:?}");
+        assert!(
+            ws.tailnet_relay.dial_for(tailnet).route(tailnet).is_none(),
+            "{args:?} {env:?}"
+        );
+        // The same name saved by the person on a later launch does.
+        let saved = "https://other.tail1234.ts.net";
+        assert!(ws.tailnet_relay.dial_for(saved).route(saved).is_some());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn this_computers_socket_named_only_at_launch_never_offers_the_relay() {
+    let local = rex_rune::platform::local::default_socket_endpoint();
+    let host = |endpoint: &str| Host {
+        label: "A host".into(),
+        endpoint: endpoint.into(),
+        remote_control: false,
+        prompts: true,
+        collapsed: false,
+        shell: None,
+        shared: None,
+    };
+    let other = || vec![host("unix:///private/other.sock")];
+    // (arguments, REX_SERVER, a settings file exists, its hosts, offers the relay)
+    for (args, env, file, hosts, offers) in [
+        (
+            &["rex-rune", "--endpoint", &local][..],
+            None,
+            true,
+            other(),
+            false,
+        ),
+        (
+            &["rex-rune"][..],
+            Some(local.as_str()),
+            true,
+            other(),
+            false,
+        ),
+        // First run: without a file the default host list is REX_SERVER's, not a saved one.
+        (
+            &["rex-rune"][..],
+            Some(local.as_str()),
+            false,
+            vec![host(&local)],
+            false,
+        ),
+        (
+            &["rex-rune", "--endpoint", &local][..],
+            None,
+            false,
+            vec![host(&local)],
+            false,
+        ),
+        // Saved in the file, it offers it whichever way it was named.
+        (
+            &["rex-rune"][..],
+            Some(local.as_str()),
+            true,
+            vec![host(&local)],
+            true,
+        ),
+        (
+            &["rex-rune", "--endpoint", &local][..],
+            None,
+            true,
+            vec![host(&local)],
+            true,
+        ),
+        // A first run that names nothing keeps its default host, as it always has.
+        (&["rex-rune"][..], None, false, vec![host(&local)], true),
+    ] {
+        let scratch = crate::app::scratch::Folder::new("tailnet-home-launch");
+        let path = scratch.join("workspace.json");
+        if file {
+            std::fs::write(&path, "{}").unwrap();
+        }
+        let settings = Settings {
+            hosts,
+            hosts_read: file,
+            ..Settings::default()
+        };
+        let (mut ws, _) = offline_launch(args, settings, path, env);
+        let home = ws.home_index().expect("this computer's socket is listed");
+        ws.hosts[home].model = home_relay(41, Some(true)).hosts[0].model.clone();
+        ws.active = home;
+        ws.publish_tailnet_relay();
+        let case = format!("{args:?} REX_SERVER={env:?} file={file}");
+        assert_eq!(ws.tailnet_relay.current().is_some(), offers, "{case}");
+        assert_eq!(ws.relay_home().is_some(), offers, "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_settings_file_without_hosts_leaves_rex_server_unsaved() {
+    let local = rex_rune::platform::local::default_socket_endpoint();
+    // Without `hosts` in the file the default list is this process's REX_SERVER's.
+    if rex_rune::transport::local_endpoint() != local {
+        return;
+    }
+    for args in [
+        &["rex-rune"][..],
+        &["rex-rune", "--endpoint", "unix:///private/o.sock"],
+    ] {
+        let scratch = crate::app::scratch::Folder::new("tailnet-no-hosts");
+        let path = scratch.join("workspace.json");
+        std::fs::write(&path, "{}").unwrap();
+        let settings = Settings::load(&path).unwrap();
+        assert!(!settings.hosts_read);
+        let (mut ws, _) = offline_launch(args, settings, path, Some(&local));
+        let home = ws
+            .home_index()
+            .expect("the default list has this computer's socket");
+        ws.hosts[home].model = home_relay(41, Some(true)).hosts[0].model.clone();
+        ws.publish_tailnet_relay();
+        assert_eq!(ws.tailnet_relay.current(), None, "{args:?}");
+        assert_eq!(ws.relay_home(), None, "{args:?}");
+    }
+    let scratch = crate::app::scratch::Folder::new("tailnet-hosts");
+    let path = scratch.join("workspace.json");
+    std::fs::write(
+        &path,
+        format!(r#"{{"hosts":[{{"label":"Here","endpoint":"{local}"}}]}}"#),
+    )
+    .unwrap();
+    assert!(
+        Settings::load(&path).unwrap().hosts_read,
+        "saved hosts are read"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn linking_this_computers_socket_to_a_shared_row_withdraws_the_relay_at_once() {
+    let mut ws = home_relay(41, Some(true));
+    ws.publish_tailnet_relay();
+    assert!(ws.tailnet_relay.current().is_some());
+    ws.settings.hosts[0].shared = Some(rex_rune::settings::SharedLink {
+        id: "host:1".into(),
+        from: "unix:///elsewhere".into(),
+    });
+    ws.settings.sync_shared_hosts = true;
+    let mut rt = runtime(ws);
+    // Turning the shared list off unlinks every row: this computer's socket offers it again.
+    rt.update(|s, tx| {
+        s.publish_tailnet_relay();
+        assert_eq!(s.tailnet_relay.current(), None);
+        s.set_sync_shared_hosts(false, tx);
+        assert!(s.tailnet_relay.current().is_some(), "republished on unlink");
+    });
 }

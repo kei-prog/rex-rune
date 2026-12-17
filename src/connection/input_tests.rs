@@ -47,6 +47,7 @@ async fn showing_a_hidden_terminal_publishes_once_without_a_tick() {
     let (wake, wakes) = flume::bounded(1);
     let model = Arc::new(Mutex::new(Model::default()));
     let pane = PaneShared {
+        dial: Default::default(),
         model: model.clone(),
         wake,
         host_wake: title_wake::HostWake::new(flume::bounded(1).0),
@@ -182,6 +183,7 @@ pub(super) async fn live_pane() -> (TcpListener, HostConnection, Ws) {
             "test".into(),
             None,
             true,
+            transport::DialContext::direct(),
         );
         let control = start_control(&listener).await;
         spawn_data_server(accept(&listener, wire::PROTOCOL).await);
@@ -285,6 +287,7 @@ async fn local_echo_enter_reply_and_post_ack_data_allow_typing_again() {
         "test".into(),
         None,
         true,
+        transport::DialContext::direct(),
     );
     host.model.lock().unwrap().rtt.enable(true);
     let mut control = start_control(&listener).await;

@@ -6,7 +6,6 @@
   zig,
   pkgs,
   pkg-config,
-  makeWrapper,
   fontconfig,
   libxkbcommon,
   wayland,
@@ -18,6 +17,7 @@
   libxrandr,
 }:
 let
+  version = "0.22.2";
   ghosttyArchive = fetchurl {
     url = "https://tip.files.ghostty.org/83fb95624b0439ee660c2679b43b38c8b63769cd/libghostty-vt-source.tar.gz";
     hash = "sha256-7Veum5VYHIjyYU6XbB0/FGwC1EOjwmE5IA653m5kXrQ=";
@@ -55,7 +55,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "rex-rune";
-  version = "0.22.0";
+  inherit version;
   src = lib.cleanSourceWith {
     src = lib.cleanSource ../.;
     # Keep local build trees out of `path:` builds.
@@ -78,7 +78,6 @@ rustPlatform.buildRustPackage {
   };
   nativeBuildInputs = [
     pkg-config
-    makeWrapper
   ];
   buildInputs = [
     fontconfig
@@ -99,7 +98,7 @@ rustPlatform.buildRustPackage {
   ];
 
   preCheck = ''
-    # Rune dlopens fontconfig; the installed launcher wrapper is not used by Cargo tests.
+    # Rune dlopens fontconfig; Cargo test binaries do not have the installed RUNPATH.
     export LD_LIBRARY_PATH="${lib.makeLibraryPath [ fontconfig ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     cargo fmt --all -- --check
     cargo clippy --offline --locked --release --all-targets --all-features -- -D warnings
@@ -130,11 +129,50 @@ rustPlatform.buildRustPackage {
       install -Dm644 "resources/icons/''${size}x''${size}/apps/dev.shuv.rex-rune.png" \
         "$out/share/icons/hicolor/''${size}x''${size}/apps/dev.shuv.rex-rune.png"
     done
-    wrapProgram "$out/bin/rex-rune" \
-      --prefix PATH : ${lib.makeBinPath [ fontconfig ]} \
-      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibraries}
     # The command's name before the rename, for scripts and key bindings that start it.
     ln -s rex-rune "$out/bin/rex-linux"
+  '';
+
+  # Set DT_RUNPATH after stdenv's patchelf --shrink-rpath so libraries loaded only
+  # through dlopen keep their path, without wrapping the process environment.
+  postFixup = ''
+    patchelf --add-rpath ${lib.makeLibraryPath runtimeLibraries} "$out/bin/rex-rune"
+  '';
+
+  doInstallCheck = true;
+
+  installCheckPhase = ''
+    runHook preInstallCheck
+    binary="$out/bin/rex-rune"
+    if [ "$(head -c 4 "$binary" | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then
+      echo "error: $binary is not an ELF executable" >&2
+      exit 1
+    fi
+    expected="${lib.makeLibraryPath runtimeLibraries}"
+    IFS=: read -r -a expected_entries <<< "$expected"
+    IFS=: read -r -a rpath_entries <<< "$(patchelf --print-rpath "$binary")"
+    for dir in "''${expected_entries[@]}"; do
+      found=0
+      for entry in "''${rpath_entries[@]}"; do
+        if [ "$entry" = "$dir" ]; then found=1; fi
+      done
+      if [ "$found" != 1 ]; then
+        echo "error: RUNPATH of $binary is missing $dir" >&2
+        exit 1
+      fi
+    done
+    readelf_output="$(readelf -d "$binary")"
+    if ! grep -q '(RUNPATH)' <<< "$readelf_output"; then
+      echo "error: $binary has no DT_RUNPATH" >&2
+      exit 1
+    fi
+    expected_version="rex-rune ${version}"
+    actual_version="$(env -i "$binary" --version)"
+    if [ "$actual_version" != "$expected_version" ]; then
+      echo "error: $binary --version printed '$actual_version', expected '$expected_version'" >&2
+      exit 1
+    fi
+    runHook postInstallCheck
   '';
   meta = {
     description = "Native Linux Rune client for existing Rex terminal servers";

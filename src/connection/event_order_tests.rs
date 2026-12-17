@@ -461,6 +461,7 @@ impl Host {
         };
         Self {
             shared: Shared {
+                dial: Default::default(),
                 wake: title_wake::HostWake::new(flume::unbounded().0),
                 model: Arc::new(Mutex::new(model)),
             },

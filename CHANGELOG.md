@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+## 0.22.2 - 2026-12-16
+
+Rex Rune 0.22.2 opens for the first time with a calm setup view, follows the system appearance on a fresh install with the light theme on unconfigured Linux desktops, and reaches saved tailnet hosts through a local Rex server's built-in Tailscale node on API 32 or newer. The Nix package now sets `DT_RUNPATH`, so host browser and link opening work on non-NixOS systems.
+
+If an older client was running when you upgraded, quit and reopen Rex Rune once to use 0.22.2. Your server sessions keep running.
+
+### Added
+
+- **Connect through this server's Tailscale ([#432](https://github.com/shuv1337/rex-rune/issues/432), [#434](https://github.com/shuv1337/rex-rune/pull/434)).** Settings → Server → Server built-in Tailscale has a **Connect through this server's Tailscale** switch for a Rex server on API 32 or newer while its built-in Tailscale is on. It sends Rex's `outbound` choice at once and keeps the reported tailnet member access, tagged devices included. While it is on for the Rex server on this computer's own socket, Rex Rune reaches its saved `https://` tailnet hosts (MagicDNS names and Tailscale addresses) through that server's local-only `/api/tailnet/dial` route, so no Tailscale app is needed on this computer. TLS stays end to end with the saved name's certificate checked by Rex Rune, and the control, terminal, upload and download connections all take the same path. A host must also be in that server's host list; when it is not, Rex Rune says so instead of quietly going around the server. Rex Rune uses the machine's own network only when the route is unavailable (Tailscale or the switch off, or an older server), and a host named only for one launch with `--endpoint` or `REX_SERVER` never goes through it. Thanks to LstVkng for the request.
+
+### Changed
+
+- **A calm first launch ([AppImageHub #13738](https://github.com/AppImage/appimage.github.io/pull/13738), [#435](https://github.com/shuv1337/rex-rune/pull/435)).** Opened for the first time on a computer with no Rex server yet, Rex Rune now shows **Connect to a Rex server** with **Add host…** and **Use this computer**, instead of a connection failure, Offline and Retry. It still connects on its own as soon as Rex starts on this computer. The usual connection messages return once you choose Use this computer or Retry, once the host has connected, or once you add or edit a host, and a launch with `--endpoint`, `REX_SERVER`, `--session`, `--block` or a session link shows them as before.
+- **A new install follows the system appearance ([#435](https://github.com/shuv1337/rex-rune/pull/435)).** With no settings file yet, **Match system appearance** starts on and is saved that way. Existing settings files keep their chosen theme. On Linux, while matching the system, a desktop that states no light or dark preference (no portal answer, GSettings, GTK or KDE setting) now gets the light theme instead of the dark one; desktops that ask for dark, such as GNOME's prefer-dark, KDE dark themes or Omarchy, still get dark.
+
+### Fixed
+
+- **The Nix package no longer leaks its library path to desktop applications ([#429](https://github.com/shuv1337/rex-rune/issues/429), [#433](https://github.com/shuv1337/rex-rune/pull/433)).** Ctrl+clicking a link and `rex open` from a Nix-installed Rex Rune now launch `xdg-open` and the browser with the user's own environment on non-NixOS systems such as Linux Mint and Ubuntu. The installed binary carries its runtime libraries in its `DT_RUNPATH` instead of a wrapper that prepends `LD_LIBRARY_PATH` and `PATH`. Thanks to [@RmStorm](https://github.com/RmStorm) for the report.
+
+## 0.22.1 - 2026-12-16
+
+The Linux AppImages now start on minimal X11 systems and older distributions. They are built on `ubuntu:22.04`, so they need glibc 2.35 (`GLIBC_2.35`) or newer instead of 2.39, and carry fallback copies of the four allowlisted X11 libraries: `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libxcb-xkb.so.1` and `libXcursor.so.1`. Every release now checks each AppImage with offline `ubuntu:22.04` `xvfb-run` X11 smoke tests on both `x86_64` and `aarch64` before publishing. The other release formats are unchanged.
+
+If an older client was running when you upgraded, quit and reopen Rex Rune once to use 0.22.1. Your server sessions keep running.
+
+### Fixed
+
+- **The AppImages start on minimal X11 systems and older distributions ([#427](https://github.com/shuv1337/rex-rune/issues/427), [#428](https://github.com/shuv1337/rex-rune/pull/428)).** On a system without libxkbcommon-x11, such as AppImageHub's Ubuntu test, the 0.22.0 AppImage stopped before opening its window. The AppImages now carry a fallback copy of libxkbcommon, libxkbcommon-x11, libxcb-xkb and libXcursor, and are built on Ubuntu 22.04, so they need glibc 2.35 or newer instead of 2.39 (the aarch64 one refused to start on anything older). They still use the system's own graphics drivers, Wayland or X11 and fontconfig. Every release now starts each AppImage on X11 in a minimal Ubuntu 22.04 container before publishing. The other formats are unchanged.
+
 ## 0.22.0 - 2026-12-15
 
 Linux releases now include signed x86_64 and aarch64 AppImages for immutable desktops such as Bazzite and Fedora Kinoite. Rex Rune adds server-owner device pairing in Settings → Server, `rex://session` links to jump straight to a session or tab, managed loopback SSH port forwards in Listening ports, and Linux background opacity. Desktop notifications and activity sounds now coordinate across open windows, and SSH connections work on hosts where `cat` is aliased.

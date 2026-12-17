@@ -53,6 +53,9 @@ mod session_close_tests;
 mod ssh_agent_tests;
 #[path = "status_sweep_tests.rs"]
 mod status_sweep_tests;
+#[cfg(unix)]
+#[path = "tailnet_relay_tests.rs"]
+mod tailnet_relay_tests;
 #[path = "tailscale_tests.rs"]
 mod tailscale_tests;
 #[path = "title_wake_tests.rs"]
@@ -773,9 +776,15 @@ async fn rejected_bundle_gets_fresh_ticket_and_new_socket() {
             );
         }
     });
-    let (_, welcome) = open_data(&endpoint, SESSION, "block", &sender)
-        .await
-        .unwrap();
+    let (_, welcome) = open_data(
+        &transport::DialContext::direct(),
+        &endpoint,
+        SESSION,
+        "block",
+        &sender,
+    )
+    .await
+    .unwrap();
     assert_eq!(welcome.nonce, 1);
     host.await.unwrap();
     server.await.unwrap();
@@ -827,7 +836,14 @@ async fn uploads_stream_exact_bytes_end_empty_and_succeed_only_on_a_normal_close
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(upload_server(listener, code));
         let size = file.size().unwrap();
-        let result = send(&endpoint, "AAAAAAAAAAAAAAAAAAAAAA", &file, size).await;
+        let result = send(
+            &transport::DialContext::direct(),
+            &endpoint,
+            "AAAAAAAAAAAAAAAAAAAAAA",
+            &file,
+            size,
+        )
+        .await;
         assert_eq!(server.await.unwrap(), bytes);
         match code {
             1000 => result.unwrap(),
@@ -2422,6 +2438,7 @@ async fn copy_mode_worker_round_trip_yank_generation_guard_and_auto_exit() {
     let (cmd_tx, cmd_rx) = flume::unbounded::<DataCommand>();
 
     let pane = PaneShared {
+        dial: Default::default(),
         model: model.clone(),
         wake: wake_tx,
         host_wake: title_wake::HostWake::new(host_wake_tx),
@@ -2700,6 +2717,7 @@ async fn copy_mode_and_pointer_selection_coordinate_without_clobber_or_orphans()
     let (host_wake_tx, _host_wake_rx) = flume::bounded(1);
     let (cmd_tx, cmd_rx) = flume::unbounded::<DataCommand>();
     let pane = PaneShared {
+        dial: Default::default(),
         model: model.clone(),
         wake: wake_tx,
         host_wake: title_wake::HostWake::new(host_wake_tx),
@@ -2929,6 +2947,7 @@ async fn copy_mode_search_to_match_and_steps_settle_when_queued_without_pre_tick
     let (host_wake_tx, _host_wake_rx) = flume::bounded(1);
     let (cmd_tx, cmd_rx) = flume::unbounded::<DataCommand>();
     let pane = PaneShared {
+        dial: Default::default(),
         model: model.clone(),
         wake: wake_tx,
         host_wake: title_wake::HostWake::new(host_wake_tx),
@@ -3158,6 +3177,7 @@ async fn search_step_with_copy_mode_off_is_never_dropped_while_unsettled() {
     let (host_wake_tx, _host_wake_rx) = flume::bounded(1);
     let (cmd_tx, cmd_rx) = flume::unbounded::<DataCommand>();
     let pane = PaneShared {
+        dial: Default::default(),
         model: model.clone(),
         wake: wake_tx,
         host_wake: title_wake::HostWake::new(host_wake_tx),
@@ -4745,6 +4765,7 @@ fn idle_worker(session: &str, size: Option<(u16, u16, u16, u16)>) -> PaneWorker 
 
 fn test_shared(model: HostModel) -> Shared {
     Shared {
+        dial: Default::default(),
         wake: title_wake::HostWake::new(flume::unbounded().0),
         model: Arc::new(Mutex::new(model)),
     }
