@@ -79,6 +79,14 @@ impl HostWake {
 
 impl Shared {
     pub(super) fn block_event(&self, session: &str, block: String, change: BlockEvent) {
+        // A program keeps its progress alive by repeating it, some as often as every 100ms.
+        // A repeat changes nothing a view reads, so it must not cost every host a turn.
+        if let BlockEvent::Progress(progress) = &change {
+            let m = self.model.lock().expect("host model");
+            if m.progress.get(&block) == progress.as_ref() {
+                return;
+            }
+        }
         let BlockEvent::Title { text, owner } = change else {
             self.update(|m| m.apply_block_event(session, block, change));
             return;
