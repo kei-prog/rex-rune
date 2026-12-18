@@ -1,7 +1,7 @@
 //! The chrome palette's tokens, the kit pinned to them, shared surfaces (chips, glass,
 //! cards) and the app's icons.
 use rex_rune::chrome_theme::{BUILTINS, PaletteSpec, ResolvedTheme};
-use rex_rune::settings::ChromeTheme;
+use rex_rune::settings::{ChromeTheme, interface::AnimationStyle};
 use rune::{Color, El, Icon, Shadow, Spring, SpringPair, TextStyle, Transition};
 use rune_kit::{Kit, PaletteFocus, PaletteSeed, SwitchLook};
 use std::{
@@ -293,6 +293,7 @@ impl Palette {
 }
 thread_local! {
     static ACTIVE: RefCell<Arc<Palette>> = RefCell::new(MIDNIGHT.clone());
+    static ANIMATION: Cell<AnimationStyle> = const { Cell::new(AnimationStyle::Snappy) };
     static SEE_THROUGH: Cell<bool> = const { Cell::new(false) };
 }
 /// Whether the window's background is drawn translucent (Background opacity), as the view
@@ -475,28 +476,61 @@ pub const CARD_RADIUS: f32 = 12.;
 pub const CARD_HEADER: f32 = 28.;
 pub const TILE_HEADER: f32 = 26.;
 
-/// Springs for chrome: quick and calm.
-pub const SNAPPY: Spring = Spring {
-    duration: 0.22,
-    bounce: 0.0,
-};
-pub const POP: Spring = Spring {
-    duration: 0.26,
-    bounce: 0.08,
-};
+/// Set alongside the palette on each view build. Rune handles Off and desktop reduced
+/// motion for the entire window, including controls with their own springs.
+pub fn set_animation(style: AnimationStyle) {
+    ANIMATION.set(style);
+}
+
+pub fn chrome_motion() -> Spring {
+    match ANIMATION.get() {
+        AnimationStyle::Natural => Spring {
+            duration: 0.30,
+            bounce: 0.,
+        },
+        AnimationStyle::Snappy | AnimationStyle::Off => Spring {
+            duration: 0.22,
+            bounce: 0.,
+        },
+    }
+}
+
+pub fn chrome_pair() -> SpringPair {
+    let spring = chrome_motion();
+    SpringPair::new(spring, spring)
+}
+
+pub fn pop_motion() -> Spring {
+    match ANIMATION.get() {
+        AnimationStyle::Natural => Spring {
+            duration: 0.34,
+            bounce: 0.10,
+        },
+        AnimationStyle::Snappy | AnimationStyle::Off => Spring {
+            duration: 0.26,
+            bounce: 0.08,
+        },
+    }
+}
+
 /// For things that must not move (terminal content). Only `Spring::NONE` lands at once.
 pub const STILL: Spring = Spring::NONE;
 
 /// A sliding highlight's own entrance and exit: none, so one highlight shows even when its
 /// matched partner isn't mounted (Reduce Motion, a row scrolled in).
 pub fn no_presence() -> Transition {
-    Transition::identity().springs(SpringPair::new(STILL, STILL))
+    Transition::none()
+}
+
+/// Reveal controls in place. On dismissal the space is immediately reused by a pane.
+pub fn fade_in() -> Transition {
+    Transition::opacity().springs(SpringPair::new(chrome_motion(), STILL))
 }
 
 /// A popover's entrance from its anchor: a little scale and a fade on a gentle spring.
 pub fn pop_in() -> Transition {
     Transition::scale(0.97).springs(SpringPair::new(
-        POP,
+        pop_motion(),
         Spring {
             duration: 0.18,
             bounce: 0.,
@@ -888,7 +922,7 @@ icon!(
     r#"path d="M8 4v12""#
 );
 // The pane header's actions: a pane cut in two side by side, cut in two one over the other,
-// grown to its tab's corners, and brought back from them.
+// floated over another pane, grown to its tab's corners, and brought back from them.
 icon!(
     SPLIT_RIGHT,
     "rex-split-right",
@@ -902,20 +936,26 @@ icon!(
     r#"path d="M3 10h14""#
 );
 icon!(
+    FLOAT_PANE,
+    "rex-float-pane",
+    r#"path d="M6.5 12.5h-2a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v1.5""#,
+    r#"rect x="6.5" y="7.5" width="11" height="8.5" rx="2""#
+);
+icon!(
     ZOOM,
     "rex-zoom",
-    r#"path d="M11.5 4.5h4v4""#,
-    r#"path d="m15.5 4.5-4.25 4.25""#,
-    r#"path d="M8.5 15.5h-4v-4""#,
-    r#"path d="m4.5 15.5 4.25-4.25""#
+    r#"path d="M8.5 4.5h-4v4""#,
+    r#"path d="m4.5 4.5 4.25 4.25""#,
+    r#"path d="M11.5 15.5h4v-4""#,
+    r#"path d="m15.5 15.5-4.25-4.25""#
 );
 icon!(
     RESTORE,
     "rex-restore",
-    r#"path d="M12.25 3.75v4h4""#,
-    r#"path d="m12.25 7.75 4-4""#,
-    r#"path d="M7.75 16.25v-4h-4""#,
-    r#"path d="m7.75 12.25-4 4""#
+    r#"path d="M7.75 3.75v4h-4""#,
+    r#"path d="m7.75 7.75-4-4""#,
+    r#"path d="M12.25 16.25v-4h4""#,
+    r#"path d="m12.25 12.25 4 4""#
 );
 icon!(
     WORKSPACE_GRID,

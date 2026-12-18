@@ -1,4 +1,4 @@
-//! When a pane has a header and what its trailing buttons do: Split right, Split down, Zoom
+//! When a pane has a header and what its trailing buttons do: Split right, Split down, Float, Zoom
 //! and Close, each on the pane the header belongs to, focused or not.
 //!
 //! Settings → Interface → Pane headers decides where the header is. Auto follows the density
@@ -7,7 +7,7 @@
 //! of the pane the pointer rests on, and Hidden draws none. A header that floats never moves the terminal
 //! under it: the grid keeps its rows, so nothing is resized on the server.
 use super::{
-    panel::{Intent, PaneAction},
+    panel::{Intent, LayerAction, PaneAction},
     slots::SlotCtx,
     splits::SplitWay,
     theme::*,
@@ -19,16 +19,16 @@ use rex_rune::{
     settings::{PaneDensity, PaneHeader},
 };
 use rexrs::api::session::Window;
-use rune::{Cursor, El, Icon, SpringPair, Transition, Tx, el, row, text};
+use rune::{Cursor, El, Icon, Transition, Tx, el, row, text};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 /// Floats the header on every pane that has no row, until it is run again.
 pub const TOGGLE: &str = "client.pane_headers.toggle";
 
 /// A header button's square, and the icon in it.
 pub const BUTTON: f32 = 24.;
-const ICON: f32 = 14.;
+const ICON: f32 = 17.;
 /// The band along a pane's top edge where the pointer brings an On hover header out.
 pub const REVEAL: f32 = 36.;
 /// How long the pointer rests in the band before the header shows, and how long after it left
@@ -47,18 +47,23 @@ const GLYPH: f32 = 15.;
 /// The first letters of the name, which a header keeps beside the glyph: a glyph with no room
 /// for them beside it is not worth pushing the name out for.
 const NAME_ROOM: f32 = 36.;
-const BUTTON_GAP: f32 = 2.;
-/// Below [`ROOMY`] a header keeps Zoom and Close only; the pane menu has the splits.
+pub const FULL_BUTTONS: usize = 5;
+/// Below [`ROOMY`] a header keeps Zoom and Close only; the pane menu has the rest.
 const ROOMY: f32 = 200.;
 
 pub const fn action_width(count: usize) -> f32 {
-    (BUTTON + BUTTON_GAP) * count as f32 - BUTTON_GAP
+    BUTTON * count as f32
 }
 
-/// How many trailing buttons a header `width` wide draws: Split right and Split down join Zoom
-/// and Close from [`ROOMY`] up.
+/// Keep both splits at their existing minimum width. Float needs one more button.
 pub fn buttons(width: f32) -> usize {
-    if width >= ROOMY { 4 } else { 2 }
+    if width >= ROOMY + BUTTON {
+        FULL_BUTTONS
+    } else if width >= ROOMY {
+        4
+    } else {
+        2
+    }
 }
 
 /// Keep both tight gaps around the spacer and all the action buttons.
@@ -307,6 +312,48 @@ fn zoomed(window: &Window, block: &str) -> bool {
     layout::is_zoomed(window, block)
 }
 
+/// Rune resolves a held press by its element path on release. A block ID can
+/// survive a reconnect or a move to another tab. Change the path with its
+/// destination, but keep it stable across title, progress and focus updates.
+fn press_key(cx: SlotCtx<'_>, window: &Window, block: &str) -> String {
+    let layer = layers::layer_of(window, block);
+    format!(
+        "pane-source:{:?}",
+        (
+            cx.id,
+            cx.host_id,
+            cx.model.connection_epoch,
+            cx.session,
+            &window.window_id,
+            layer.map(|l| (&l.layer_id, layers::floating(l))),
+            layer
+                .filter(|l| layers::floating(l))
+                .and_then(|_| layers::tiled_anchor(window, block)),
+            zoomed(window, block),
+        )
+    )
+}
+
+/// A model update can also arrive before Rune has redrawn the row. Check
+/// the displayed slot before changing focus or opening a confirmation.
+fn current<'a>(
+    s: &'a Workspace,
+    slot: Option<rex_rune::slots::SlotId>,
+    block: &str,
+    key: &str,
+) -> Option<(SlotCtx<'a>, &'a Window)> {
+    if slot.is_some() != s.slots.in_workspace() {
+        return None;
+    }
+    let cx = s.slot_ctx(slot)?;
+    let window = cx.window?;
+    let layer = layers::layer_of(window, block)?;
+    (cx.model.connected
+        && layout::block_visible(window, layer, block)
+        && press_key(cx, window, block) == key)
+        .then_some((cx, window))
+}
+
 /// The quiet word beside the name of a pane that fills its tab while the others wait.
 pub fn zoomed_chip(cx: SlotCtx<'_>, window: &Window, block: &str) -> Option<El> {
     zoomed(window, block).then(|| {
@@ -317,14 +364,20 @@ pub fn zoomed_chip(cx: SlotCtx<'_>, window: &Window, block: &str) -> Option<El> 
         };
         let slot = cx.id;
         let target = block.to_owned();
-        el().key(format!("pane-zoomed:{block}"))
+        let key: Rc<str> = press_key(cx, window, block).into();
+        let wrapper = el().key(&key).transition(no_presence());
+        let chip = el()
+            .key(format!("pane-zoomed:{block}"))
+            .transition(fade_in())
             .role("button")
             .label("Restore pane")
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
             .tab_index(-1)
             .on_press(move |s: &mut Workspace, tx: &mut Tx| {
-                run(s, slot, &target, PaneAction::Zoom, tx);
+                if current(s, slot, &target, &key).is_some() {
+                    run(s, slot, &target, PaneAction::Zoom, tx);
+                }
             })
             .h(18.)
             .px(7.)
@@ -332,7 +385,8 @@ pub fn zoomed_chip(cx: SlotCtx<'_>, window: &Window, block: &str) -> Option<El> 
             .radius(6.)
             .fill(tint(KEYCAP_FILL))
             .help(format!("Restore pane · {help}"))
-            .child(text("Zoomed").font(medium(10.5)).color(rgb(keycap_ink())))
+            .child(text("Zoomed").font(medium(10.5)).color(rgb(keycap_ink())));
+        wrapper.child(chip)
     })
 }
 
@@ -362,7 +416,7 @@ fn button(
     help: String,
     rest: rune::Color,
     destructive: bool,
-    action: Option<(Option<rex_rune::slots::SlotId>, String, PaneAction)>,
+    action: Option<impl Fn(&mut Workspace, &mut Tx) + 'static>,
 ) -> El {
     let b = row()
         .key(key)
@@ -373,7 +427,7 @@ fn button(
         .radius(6.)
         .continuous_corners()
         .help(help);
-    let Some((slot, block, action)) = action else {
+    let Some(action) = action else {
         return b.child(glyph(icon, ICON, rgb(muted())).opacity(UNAVAILABLE));
     };
     let hover = if destructive {
@@ -386,9 +440,7 @@ fn button(
         .press_scale(0.96)
         .preserve_focus_on_press(true)
         .tab_index(-1)
-        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
-            run(s, slot, &block, action, tx);
-        })
+        .on_press(action)
         .child(
             el().size(22., 22.)
                 .radius(6.)
@@ -432,16 +484,14 @@ pub fn actions_in(
 ) -> El {
     let merged = merged_block(s, cx) == Some(block);
     let count = if merged { 3 } else { buttons(width) };
-    let cluster = row()
+    let area = row()
         .key(format!("pane-actions:{block}"))
-        .gap(BUTTON_GAP)
         .center_y()
         .size(action_width(count), BUTTON)
-        .instant_changes()
-        .motion(STILL)
+        .motion(chrome_motion())
         .transition(no_presence());
     if !lit && !revealed(s, cx, block, merged) {
-        return cluster.inert();
+        return area.inert();
     }
     let rest = rgb(if header_fades(s, lit, faded) || !s.window_focused {
         palette().header_icon_rest
@@ -456,8 +506,23 @@ pub fn actions_in(
             format!("{label} · {keys}")
         }
     };
-    let on = |action: PaneAction| Some((cx.id, block.to_owned(), action));
-    let mut cluster = cluster;
+    let slot = cx.id;
+    let key: Rc<str> = press_key(cx, window, block).into();
+    let on = |action: PaneAction| {
+        let block = block.to_owned();
+        let key = key.clone();
+        move |s: &mut Workspace, tx: &mut Tx| {
+            let Some((cx, window)) = current(s, slot, &block, &key) else {
+                return;
+            };
+            match action {
+                PaneAction::Close if !merged && last_pane(cx, window) => (),
+                PaneAction::Zoom if !can_zoom(window) => (),
+                _ => run(s, slot, &block, action, tx),
+            }
+        }
+    };
+    let mut cluster = row().key(&key).center_y().transition(no_presence());
     if count >= 3 {
         cluster = cluster
             .child(button(
@@ -467,7 +532,7 @@ pub fn actions_in(
                 hint("Split right", "pane.split", json!({"direction": "right"})),
                 rest,
                 false,
-                on(PaneAction::Split(SplitWay::Right)),
+                Some(on(PaneAction::Split(SplitWay::Right))),
             ))
             .child(button(
                 format!("pane-split-down:{block}"),
@@ -476,76 +541,113 @@ pub fn actions_in(
                 hint("Split down", "pane.split", json!({"direction": "down"})),
                 rest,
                 false,
-                on(PaneAction::Split(SplitWay::Down)),
+                Some(on(PaneAction::Split(SplitWay::Down))),
             ));
     }
     if merged {
         // Distinguish ending a pane from removing its slot. Like Close pane
         // in the menu, this goes through the usual human close policy.
-        return cluster.child(button(
+        return area.child(cluster.child(button(
             format!("pane-close:{block}"),
             &CLOSE_PANE,
             "Close pane",
             hint("Close pane…", "pane.close", Value::Null),
             rest,
             true,
-            on(PaneAction::Close),
+            Some(on(PaneAction::Close)),
+        )));
+    }
+    if count == FULL_BUTTONS {
+        let layer = layers::layer_of(window, block);
+        let (action, label) = if layer.is_some_and(layers::floating) {
+            (LayerAction::ReturnToTiles, "Return pane to tiles")
+        } else {
+            (LayerAction::Float, "Float pane")
+        };
+        let blocked = layers::unsupported(cx.model.connected, cx.model.protocol.api_revision)
+            .or_else(|| {
+                if layer.and_then(|l| l.layer_id.as_ref()).is_none() || window.window_id.is_none() {
+                    Some(layers::Blocked::NoPane)
+                } else {
+                    layers::tiled_anchor(window, block)
+                        .is_none()
+                        .then_some(layers::Blocked::NoAnchor)
+                }
+            });
+        let help = match blocked {
+            Some(reason) => format!("{label} · {}", reason.hint()),
+            None => hint(label, action.name(), Value::Null),
+        };
+        let press = blocked.is_none().then(|| {
+            let block = block.to_owned();
+            let key = key.clone();
+            move |s: &mut Workspace, tx: &mut Tx| {
+                let Some((cx, window)) = current(s, slot, &block, &key) else {
+                    return;
+                };
+                // The header leaves a tiled neighbour for Return pane to tiles.
+                if layers::tiled_anchor(window, &block).is_none() {
+                    return;
+                }
+                let Some(target) = layers::layer_of(window, &block).and_then(|layer| {
+                    s.layer_target_in(cx.host, cx.session?, window, layer, &block)
+                }) else {
+                    return;
+                };
+                if s.layer_blocked(Some(&target), action).is_some() {
+                    return;
+                }
+                if let Some(slot) = slot {
+                    s.focus_slot(slot, tx);
+                }
+                s.perform(Intent::Layer(target, action), tx);
+                tx.blur();
+            }
+        });
+        cluster = cluster.child(button(
+            format!("pane-float:{block}"),
+            &FLOAT_PANE,
+            label,
+            help,
+            rest,
+            false,
+            press,
         ));
     }
-    let zoom = if zoomed(window, block) {
-        button(
-            format!("pane-zoom:{block}"),
-            &RESTORE,
-            "Restore pane",
-            hint("Restore pane", "pane.zoom", Value::Null),
-            rest,
-            false,
-            on(PaneAction::Zoom),
-        )
-    } else if !can_zoom(window) {
-        // The only pane already has the whole tab.
-        button(
-            format!("pane-zoom:{block}"),
-            &ZOOM,
-            "Zoom pane",
-            "Zoom pane · this tab has one pane".into(),
-            rest,
-            false,
-            None,
-        )
+    let (icon, label) = if zoomed(window, block) {
+        (&RESTORE, "Restore pane")
     } else {
-        button(
-            format!("pane-zoom:{block}"),
-            &ZOOM,
-            "Zoom pane",
-            hint("Zoom pane", "pane.zoom", Value::Null),
-            rest,
-            false,
-            on(PaneAction::Zoom),
-        )
+        (&ZOOM, "Zoom pane")
     };
-    let close = if last_pane(cx, window) {
-        button(
-            format!("pane-close:{block}"),
-            &CLOSE,
-            "Close pane",
-            "Close pane · the session's only pane".into(),
-            rest,
-            true,
-            None,
-        )
-    } else {
-        button(
-            format!("pane-close:{block}"),
-            &CLOSE,
-            "Close pane",
-            hint("Close pane…", "pane.close", Value::Null),
-            rest,
-            true,
-            on(PaneAction::Close),
-        )
-    };
-    cluster.child(zoom).child(close)
+    let zoomable = can_zoom(window);
+    let zoom = button(
+        format!("pane-zoom:{block}"),
+        icon,
+        label,
+        if zoomable {
+            hint(label, "pane.zoom", Value::Null)
+        } else {
+            "Zoom pane · this tab has one pane".into()
+        },
+        rest,
+        false,
+        zoomable.then(|| on(PaneAction::Zoom)),
+    );
+    let last = last_pane(cx, window);
+    let close = button(
+        format!("pane-close:{block}"),
+        &CLOSE,
+        "Close pane",
+        if last {
+            "Close pane · the session's only pane".into()
+        } else {
+            hint("Close pane…", "pane.close", Value::Null)
+        },
+        rest,
+        true,
+        (!last).then(|| on(PaneAction::Close)),
+    );
+    area.child(cluster.child(zoom).child(close))
 }
 
 /// A floating header's surface: the popover colour over the terminal, with a hairline below
@@ -565,7 +667,7 @@ pub fn floating(header: El, card_radius: f32, top: f32) -> El {
         .continuous_corners()
         .fill(rgb(popover()).alpha(if palette().dark { 0.96 } else { 0.98 }))
         .box_shadow(shadow(0., 6., 18., drop_shadow(0.4)))
-        .transition(Transition::opacity().springs(SpringPair::new(SNAPPY, SNAPPY)))
+        .transition(Transition::opacity().springs(chrome_pair()))
         .child(
             el().pin(Some(0.), None, Some(0.), Some(0.))
                 .h(1.)

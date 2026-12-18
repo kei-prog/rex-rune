@@ -1,6 +1,23 @@
 //! Local chrome preferences; defaults preserve the original toolbar and pane decoration.
 use serde::{Deserialize, Serialize};
 
+/// How the local interface moves. Keep today's timing for older or unknown settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationStyle {
+    Natural,
+    Off,
+    #[default]
+    #[serde(other)]
+    Snappy,
+}
+
+impl AnimationStyle {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Unknown future modes safely keep the toolbar visible.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -10,6 +27,25 @@ pub enum ToolbarBehavior {
     #[default]
     #[serde(other)]
     Always,
+}
+
+/// Local app artwork. Missing and unknown choices use Shell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppIcon {
+    Bright,
+    Twilight,
+    Vibe,
+    Spookie,
+    #[default]
+    #[serde(other)]
+    Shell,
+}
+
+impl AppIcon {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Which existing program glyphs use colour; unknown future values stay monochrome.
@@ -95,7 +131,11 @@ pub const DEFAULT_BACKGROUND_OPACITY: f32 = 1.0;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InterfaceConfig {
+    #[serde(skip_serializing_if = "AppIcon::is_default")]
+    pub app_icon: AppIcon,
     pub toolbar: ToolbarBehavior,
+    #[serde(skip_serializing_if = "AnimationStyle::is_default")]
+    pub animation: AnimationStyle,
     /// Round the corners of a floating window where Rex draws its own frame (Linux).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub rounded_window_corners: bool,
@@ -136,6 +176,13 @@ pub struct InterfaceConfig {
     /// Maximum distinct cached program glyphs per tab (0–5); one preserves legacy behavior.
     pub tab_icon_count: u8,
     pub tab_icon_color: TabIconColor,
+    /// Draw coloured tab and pane-header icons using each program's full-colour tile instead of
+    /// a tinted monochrome glyph.
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_bool"
+    )]
+    pub tab_icon_tiles: bool,
     /// None keeps the legacy `pane_padding` on all four sides. With a value here,
     /// `pane_padding` is horizontal only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,7 +240,9 @@ impl CloseConfirm {
 impl Default for InterfaceConfig {
     fn default() -> Self {
         Self {
+            app_icon: AppIcon::default(),
             toolbar: ToolbarBehavior::default(),
+            animation: AnimationStyle::default(),
             rounded_window_corners: false,
             hide_toolbar_buttons: false,
             background_opacity: DEFAULT_BACKGROUND_OPACITY,
@@ -205,6 +254,7 @@ impl Default for InterfaceConfig {
             tab_numbers: false,
             tab_icon_count: 1,
             tab_icon_color: TabIconColor::default(),
+            tab_icon_tiles: false,
             pane_padding_vertical: None,
             highlight_active_pane: None,
             fade_inactive_pane_headers: false,
@@ -271,6 +321,57 @@ mod tests {
     use super::*;
     use crate::settings::Settings;
     use serde_json::json;
+
+    #[test]
+    fn animation_defaults_to_snappy_and_only_saves_overrides() {
+        for value in [
+            json!({}),
+            json!({"animation": "future"}),
+            json!({"animation": "Snappy"}),
+            json!({"animation": "snappy"}),
+        ] {
+            let config: InterfaceConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(config.animation, AnimationStyle::Snappy);
+            assert!(
+                serde_json::to_value(config)
+                    .unwrap()
+                    .get("animation")
+                    .is_none()
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        for (style, serialized) in [
+            (AnimationStyle::Natural, Some("natural")),
+            (AnimationStyle::Off, Some("off")),
+            (AnimationStyle::Snappy, None),
+        ] {
+            let mut settings = Settings::default();
+            settings.interface.animation = style;
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().interface, settings.interface);
+            let disk: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                disk["interface"].get("animation").and_then(|v| v.as_str()),
+                serialized
+            );
+        }
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        a.interface.animation = AnimationStyle::Natural;
+        a.save_merged(&path).unwrap();
+        b.interface.tab_numbers = true;
+        b.save_merged(&path).unwrap();
+        let merged = Settings::load(&path).unwrap();
+        assert_eq!(merged.interface.animation, AnimationStyle::Natural);
+        assert!(merged.interface.tab_numbers);
+        a.interface.animation = AnimationStyle::Snappy;
+        a.save_merged(&path).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk["interface"].get("animation").is_none());
+    }
 
     #[test]
     fn old_and_unknown_toolbar_settings_keep_the_original_row() {
@@ -552,6 +653,39 @@ mod tests {
     }
 
     #[test]
+    fn tab_icon_tiles_defaults_omits_false_and_roundtrips() {
+        for value in [
+            json!({}),
+            json!({"interface": {}}),
+            json!({"interface": {"tab_icon_tiles": false}}),
+            json!({"interface": {"tab_icon_tiles": "yes"}}),
+            json!({"interface": {"tab_icon_tiles": 1}}),
+        ] {
+            let settings: Settings = serde_json::from_value(value).unwrap();
+            assert!(!settings.interface.tab_icon_tiles);
+        }
+        let default_json = serde_json::to_value(Settings::default()).unwrap();
+        assert!(default_json["interface"].get("tab_icon_tiles").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-tab-tiles.json");
+        for (on, written) in [(true, Some(true)), (false, None)] {
+            let mut settings = Settings::default();
+            settings.interface.tab_icon_tiles = on;
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().interface.tab_icon_tiles, on);
+            let disk: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                disk["interface"]
+                    .get("tab_icon_tiles")
+                    .and_then(|v| v.as_bool()),
+                written
+            );
+        }
+    }
+
+    #[test]
     fn close_confirm_defaults_unknown_partial_and_disk_roundtrip() {
         for value in [
             json!({}),
@@ -681,5 +815,55 @@ mod tests {
             );
             assert_eq!(loaded.interface.background_opacity_cells, serialized);
         }
+    }
+
+    #[test]
+    fn app_icon_defaults_unknown_partial_and_disk_roundtrip() {
+        for value in [
+            json!({}),
+            json!({"interface": {}}),
+            json!({"interface": {"app_icon": "shell"}}),
+            json!({"interface": {"app_icon": "future_icon"}}),
+            json!({"interface": {"app_icon": "Bright"}}),
+        ] {
+            let settings: Settings = serde_json::from_value(value).unwrap();
+            assert_eq!(settings.interface.app_icon, AppIcon::Shell);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        for (choice, serialized) in [
+            (AppIcon::Bright, Some("bright")),
+            (AppIcon::Twilight, Some("twilight")),
+            (AppIcon::Vibe, Some("vibe")),
+            (AppIcon::Spookie, Some("spookie")),
+            (AppIcon::Shell, None),
+        ] {
+            let mut settings = Settings::default();
+            settings.interface.app_icon = choice;
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().interface, settings.interface);
+            let disk: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                disk["interface"].get("app_icon").and_then(|v| v.as_str()),
+                serialized
+            );
+        }
+        // Merged saves preserve another window's app_icon when untouched, and clear the key
+        // when returning to Shell.
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        a.interface.app_icon = AppIcon::Twilight;
+        a.save_merged(&path).unwrap();
+        b.interface.tab_numbers = true;
+        b.save_merged(&path).unwrap();
+        let merged = Settings::load(&path).unwrap();
+        assert_eq!(merged.interface.app_icon, AppIcon::Twilight);
+        assert!(merged.interface.tab_numbers);
+        a.interface.app_icon = AppIcon::Shell;
+        a.save_merged(&path).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk["interface"].get("app_icon").is_none());
     }
 }

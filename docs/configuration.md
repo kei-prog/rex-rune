@@ -82,10 +82,11 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   Ghostty theme's file name), whether you have picked a
   terminal theme yourself (`terminal_theme_chosen`) and whether this client has
   ever declared one (`terminal_theme_declared`);
-- interface zoom (`ui_scale`), the background opacity
-  (`interface.background_opacity`, 0.0 to 1.0, omitted at the default 1.0, and
-  `interface.background_opacity_cells`, written as `true` only when on; see
-  below), the corner notices appear in (`notice_position`),
+- interface zoom (`ui_scale`), the animation style (`interface.animation`:
+  `"snappy"`, `"natural"` or `"off"`, omitted at the default `"snappy"`), the
+  background opacity (`interface.background_opacity`, 0.0 to 1.0, omitted at the
+  default 1.0, and `interface.background_opacity_cells`, written as `true` only
+  when on; see below), the corner notices appear in (`notice_position`),
   and the prompt cool-down (`prompt_cancel_cooldown`, on by default and omitted
   when on). Set it to `false` or turn off **Prompt cool-down** in Settings →
   Interface → Prompts to skip the 10-second per-host wait after cancelling a
@@ -117,7 +118,7 @@ these pages:
   beside an available Tailscale HTTPS address; [scope and
   evidence](parity-2026-11/M3.3-server-settings.md).
 - **Interface**: chrome theme, zoom, rounded window corners, background
-  opacity, toolbar visibility, pane density, pane headers, active-pane outline, header fading, sidebar, tab position, tab icon
+  opacity, app icon, toolbar visibility, pane density, pane headers, active-pane outline, header fading, animation style, sidebar, tab position, tab icon
   count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
@@ -232,6 +233,35 @@ still hold an earlier close. Choosing the time needs Rex Server API 33 or later
 nothing asks it to hold the close. A close that skipped its question under **If
 a program is running** is held for 10 minutes whatever this limit, because Undo
 close is what makes skipping the question safe.
+
+**App icon** in Settings → Interface offers Bright, Twilight, Vibe, Shell
+and Spookie. Shell is the default. The choice changes the artwork in About,
+first launch and empty panes immediately. New windows request the same artwork.
+Rex Rune saves the name in lowercase under `interface.app_icon` and omits
+that field when you choose Shell.
+
+On Linux, choosing an icon also updates the standard per-user Rex Rune
+launcher. Rex Rune saves the chosen SVG in the user's scalable `hicolor`
+icons and changes only the launcher's main `Icon` entry. System launchers,
+symlinks, custom icon names and launches with `--app-id`, `--config` or
+`REX_CONFIG_DIR` are left alone. Some desktops cache icons or use the
+launcher for the taskbar and window switcher. If an update replaces the
+launcher, select the same icon again to reapply it.
+
+**Animation style** in **Settings → Interface → Animation** controls pane zoom,
+restore, sidebar movement, popovers, highlights and the floating toolbar.
+**Snappy** responds quickly. **Natural** eases in more gradually. **Off** stops
+movement and keeps brief fades.
+The desktop's reduced-motion preference takes priority. The pane moves with
+its text, border and controls while the terminal takes its final size once, and
+terminal output appears as soon as it arrives. When you switch tabs within a
+session, the highlight moves between tabs in the toolbar or sidebar, including
+pinned toolbar tabs. Settings and new controls fade in place. Cursor blinking
+has its own setting under **Terminal**.
+
+Settings stores this choice locally as `interface.animation` (`"snappy"`,
+`"natural"` or `"off"`). The default, **Snappy**, is omitted when saving and
+used for missing or unknown values.
 
 **Toolbar visibility** in Interface settings (`interface.toolbar`) offers **Always
 show** (`"always"`, the default and fallback for unknown values), **Show on
@@ -359,9 +389,12 @@ limits](parity-2026-11/M2.7-pane-fade-focus.md).
 
 A pane header shows its program icon, name and activity. Click **Zoomed** to
 restore the other panes. The focused pane shows Split right, Split down,
-Zoom or Restore, and Close. Hover another header to show its buttons without
-moving the name or terminal. Below 200 pt the header keeps Zoom and Close.
-Split actions remain in the pane menu. Zoom is dimmed when there is only one
+Float pane, Zoom or Restore, and Close. On a floating pane, the same button
+returns the pane to tiles. Float is dimmed on the last tiled pane so other
+panes can return beside it. Hover another header to show its buttons without
+moving the name or terminal. Below 224 pt the header omits the floating
+action. Below 200 pt it keeps Zoom and Close. The pane menu still offers
+split and floating actions. Zoom is dimmed when there is only one
 pane, as is Close in a dedicated header on the last pane of a session.
 The pane menu and Commands still offer Close. The usual **Ask before closing**
 preference applies.
@@ -449,10 +482,13 @@ while the count is above zero. **Use colour for tab icons** chooses Always, Acti
 pane (only its first representative glyph in the tab on screen), Active tab, or
 Never. The local `interface.tab_icon_color` defaults to `"never"`, including
 absent and unknown values; other stored values are `"always"`, `"active_pane"` and
-`"active_tab"`. Only existing glyphs are tinted; labels, status and terminal
-output stay unchanged. Always tints every header's glyph; Active pane and Active
-tab tint it only while its pane has the keyboard. The inert active/inactive
-preview uses the same renderer. Shell-theme styling is not built yet. See [count
+`"active_tab"`. Only existing glyphs are tinted by default; labels, status and terminal
+output stay unchanged. **Full-colour tab icons** (`interface.tab_icon_tiles`,
+off by default and omitted when `false`) swaps coloured icons from tinted
+monochrome glyphs to each program's full-colour tile (matching session tiles in
+the sidebar and switcher) whenever **Use colour for tab icons** applies. Always
+colours every header's icon; Active pane and Active tab colour it only while its
+pane has the keyboard. The inert active/inactive preview uses the same renderer. Shell-theme styling is not built yet. See [count
 checks](parity-2026-11/M2.8-tab-icons.md) and [colour checks and
 limits](parity-2026-11/M2.8-tab-icon-colours.md).
 

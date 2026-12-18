@@ -8,6 +8,28 @@ static ORDERLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// Whether a fast exit keeps windows on screen until `last` finishes (for update handoff) instead
 /// of hiding them before `on_quit` and `last`.
 static HIDE_AFTER_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The run ended on a window whose GPU recovery gave up (#440): the process ends with status 1.
+#[cfg(not(target_arch = "wasm32"))]
+static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks this run as ending on a failure, so a fast exit ends the process with status 1.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fail_exit() {
+    FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The status a fast exit ends the process with: 3 when `RUNE_LOOP_CHECK=2` found a differing
+/// picture, 1 when the run ended on a failure (`fail_exit`), else 0.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const fn exit_code(pixel_check_failed: bool, failed: bool) -> i32 {
+    if pixel_check_failed {
+        3
+    } else if failed {
+        1
+    } else {
+        0
+    }
+}
 
 /// What a fast exit runs last: once the app has quit, every window has hidden (as the quit
 /// started) and run its `App::on_quit`, the clipboard has handed over what it holds, tray icons
@@ -123,11 +145,12 @@ pub(crate) fn end_fast(last: fn()) -> ! {
 }
 
 /// Ends this process now with exit code 0 (3 when `RUNE_LOOP_CHECK=2` found a differing picture,
-/// `render::pixel_check`): no destructors, no `atexit`, no DLL detach.
+/// `render::pixel_check`, 1 when the run ended on a failure, `fail_exit`): no destructors, no
+/// `atexit`, no DLL detach.
 #[cfg(not(target_arch = "wasm32"))]
 fn end_process() -> ! {
-    let code = if crate::render::loop_pixel_check_failed() { 3 } else { 0 };
-    end_process_with_code(code)
+    let failed = FAILED.load(std::sync::atomic::Ordering::Relaxed);
+    end_process_with_code(exit_code(crate::render::loop_pixel_check_failed(), failed))
 }
 
 /// Ends this process immediately with `code`: no destructors, no `atexit`, no DLL detach.

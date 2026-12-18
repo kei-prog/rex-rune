@@ -31,7 +31,8 @@ disabled (drawn dim).
   it as for any other change of geometry.
 - The buttons are the four a split pane already has, same size, order, tooltips with
   shortcuts and hover fills: **Split right**, **Split down**, **Zoom** and **Close**.
-  Rex Rune has no floating panes, so there is no Float button.
+  This revision predated floating panes. The [current header](../configuration.md#interface)
+  also includes Float pane when space permits.
 - **Zoom** is dim on the only pane of a tab, as before.
 - **Close** is dim on the **last pane of a session** (one tab with one pane), with the
   tooltip "Close pane · the session's only pane", and does nothing when pressed. It is

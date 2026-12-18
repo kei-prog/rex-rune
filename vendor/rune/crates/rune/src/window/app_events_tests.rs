@@ -5,13 +5,13 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
 
-use super::{ExitFlags, ExitStep, cleanup_hosts, exiting_hosts, finish_orderly_exiting, focus_requested_host, is_error_exit, quit_hosts, run_display_close};
+use super::{ExitFlags, ExitStep, cleanup_hosts, exiting_hosts, finish_orderly_exiting, focus_requested_host, gpu_failure_ending, is_error_exit, quit_hosts, run_display_close};
 use crate::clipboard::MemoryClipboard;
 use crate::quit::{Effect, Event, State as QuitState, step as quit_step};
 use crate::runtime::{Env, Runtime};
 use crate::window::host::any_host::quit_hook_core;
 use crate::window::host::app::{WindowApp, test_app, test_app_with_close_request};
-use crate::window::host::lifecycle::{CloseDecision, ShellCloseAction, close_request_core, take_shell_action};
+use crate::window::host::lifecycle::{CloseDecision, GiveUpOutcome, GiveUpState, ShellCloseAction, close_request_core, give_up_core, take_shell_action};
 use crate::window::state::FirstFrame;
 use crate::window::{AnyHost, Life, WakeEvent};
 use crate::{Cx, El, Tx, el};
@@ -52,6 +52,7 @@ struct TestHost {
     redraw_asked: Rc<RefCell<u32>>,
     menus_cancelled: Rc<RefCell<u32>>,
     log_drop: bool,
+    gave_up: Option<String>,
 }
 
 impl Drop for TestHost {
@@ -93,12 +94,38 @@ impl TestHost {
             redraw_asked: Rc::new(RefCell::new(0)),
             menus_cancelled: Rc::new(RefCell::new(0)),
             log_drop: false,
+            gave_up: None,
         }
     }
 
     fn with_drop_log(mut self) -> Self {
         self.log_drop = true;
         self
+    }
+
+    /// Simulates `Host::give_up_surface` (#440): the window leaves the screen, then
+    /// `give_up_core` finishes it unless it keeps running.
+    fn give_up(&mut self, reason: &str) {
+        let shared = crate::app::SharedCore::default();
+        let handle = crate::window::WindowHandle::new(self.name);
+        let mut closed_for_quit_cleanup = false;
+        self.life.hide(|| 1);
+        let outcome = give_up_core(
+            GiveUpState {
+                life: &mut self.life,
+                keep_running: self.keep_running,
+                closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+                shared: &shared,
+                native_handle: &handle,
+                app: &mut *self.app,
+                clipboard: &mut self.clipboard,
+            },
+            reason,
+        );
+        assert_eq!(shared.window_error().as_deref(), Some(reason));
+        if matches!(outcome, GiveUpOutcome::Finished { .. }) {
+            self.gave_up = Some(reason.to_owned());
+        }
     }
 
     /// Simulates `Host::close` on a window without `keep_running`: `on_close`, then `Life::Finished`.
@@ -117,6 +144,7 @@ impl AnyHost for TestHost {
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
     fn finished(&self) -> bool { self.life.finished() }
     fn keeps_loop(&self) -> bool { self.keeps_loop }
+    fn gave_up(&self) -> Option<&str> { self.gave_up.as_deref() }
 
     fn vanish(&mut self) {
         if self.life.shown() {
@@ -858,4 +886,86 @@ fn native_focus_gate_suppresses_initial_and_duplicate_unfocused_events_until_fir
     assert_eq!(rt.state.app_focus, [true, false, true, true, false]);
     assert_eq!(rt.state.el_focus, [true, false, true, true, false]);
     assert_eq!(take_shell_action(rt.core_mut()), ShellCloseAction::ProgrammaticClose);
+}
+
+const GAVE_UP: &str = "the window's GPU surface was lost 3 times and no software adapter is available: none";
+
+/// #440: the only window losing its GPU for good ends the run, with the reason, as its close
+/// would (`on_close`, then `on_quit`), instead of a process with no window staying alive.
+#[test]
+fn the_last_window_given_up_by_gpu_recovery_ends_the_run_with_its_reason() {
+    for fast_exit in [false, true] {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mem = crate::clipboard::memory();
+        let mut host = TestHost::new("main", true, events.clone(), &mem, None);
+        host.give_up(GAVE_UP);
+        assert!(host.life.finished());
+        let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(host))];
+        let mut quit_state = QuitState::Running;
+
+        assert_eq!(gpu_failure_ending(&hosts).as_deref(), Some(GAVE_UP));
+        assert!(cleanup_hosts(&mut hosts, &mut Vec::new(), true, false, fast_exit, step_quit(&mut quit_state)));
+        assert_eq!(*events.borrow(), vec!["main:on_close", "main:on_quit"], "fast_exit={fast_exit}");
+    }
+}
+
+/// #440: a `keep_running` window stays alive, hidden with `window_error`, and keeps the loop.
+#[test]
+fn a_keep_running_window_given_up_by_gpu_recovery_keeps_the_run_alive() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mem = crate::clipboard::memory();
+    let mut host = TestHost::new("main", true, events.clone(), &mem, None);
+    host.keep_running = true;
+    host.give_up(GAVE_UP);
+    assert_eq!(host.life, Life::Hidden { at: 1 });
+    let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(host))];
+    let mut quit_state = QuitState::Running;
+
+    assert_eq!(gpu_failure_ending(&hosts), None);
+    assert!(!cleanup_hosts(&mut hosts, &mut Vec::new(), true, false, true, step_quit(&mut quit_state)));
+    assert!(hosts[0].is_some());
+    assert!(events.borrow().is_empty());
+}
+
+/// #440: with another window open only the given-up window goes; the run ends with the last
+/// window, as an ordinary quit, not as a GPU failure.
+#[test]
+fn a_window_given_up_beside_another_one_ends_only_itself() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mem = crate::clipboard::memory();
+    let mut first = TestHost::new("first", true, events.clone(), &mem, None);
+    let second = TestHost::new("second", true, events.clone(), &mem, None);
+    first.give_up(GAVE_UP);
+    let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(first)), Some(Box::new(second))];
+    let mut quit_state = QuitState::Running;
+
+    assert_eq!(gpu_failure_ending(&hosts), None, "a window is still open");
+    assert!(!cleanup_hosts(&mut hosts, &mut Vec::new(), true, false, true, step_quit(&mut quit_state)));
+    assert!(hosts[0].is_none(), "the given-up window drops");
+    assert!(hosts[1].is_some());
+    assert_eq!(*events.borrow(), vec!["first:on_close"]);
+
+    hosts[1].as_mut().unwrap().terminate();
+    assert_eq!(gpu_failure_ending(&hosts), None, "the last window closed normally");
+    assert!(cleanup_hosts(&mut hosts, &mut Vec::new(), true, false, true, step_quit(&mut quit_state)));
+    assert_eq!(*events.borrow(), vec!["first:on_close", "second:on_close", "second:on_quit"]);
+
+    // Both in one turn: the run ends on the GPU failure.
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut first = TestHost::new("first", true, events.clone(), &mem, None);
+    let mut second = TestHost::new("second", true, events.clone(), &mem, None);
+    first.give_up(GAVE_UP);
+    second.close();
+    let hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(first)), Some(Box::new(second))];
+    assert_eq!(gpu_failure_ending(&hosts).as_deref(), Some(GAVE_UP));
+}
+
+/// #440: a fast exit after the GPU failure ends the process with status 1; the pixel check's
+/// 3 still wins.
+#[test]
+fn a_run_that_ended_on_a_gpu_failure_exits_with_status_1() {
+    assert_eq!(crate::quit::exit_code(false, false), 0);
+    assert_eq!(crate::quit::exit_code(false, true), 1);
+    assert_eq!(crate::quit::exit_code(true, false), 3);
+    assert_eq!(crate::quit::exit_code(true, true), 3);
 }

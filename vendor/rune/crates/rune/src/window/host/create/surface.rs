@@ -572,17 +572,25 @@ impl Host {
     /// Gives up the window and the device and surface it drew with, as `hide` does for an app
     /// that releases its GPU when closed: it leaves the screen as `hide` leaves it, stops input
     /// and hides the native window (`stop_showing`, `wind_down`), then the window, device and
-    /// surface go. An app sees `window_error` and can `open` the window again.
+    /// surface go. A `keep_running` app sees `window_error` and can `open` the window again;
+    /// any other window finishes as its close would (`finish_given_up`), so the run ends once no
+    /// window is left instead of staying alive with nothing on screen (#440).
     pub(in crate::window) fn give_up_surface(&mut self, reason: String) -> bool {
         self.assert_no_live_frame_texture();
         report_surface_give_up(self.app.rt().window_key(), &reason);
         self.record_live_window_state();
         self.stop_showing();
         self.wind_down();
+        // A window that finishes (`finish_given_up`) ends its drags as a close does, while it
+        // still has its native window.
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if !self.keep_running {
+            self.wayland_drop_closed();
+        }
         self.release_dropping_gpu();
         self.app.rt_mut().set_render_tier(None);
         self.idle = true;
-        self.shared.set_window_error(Some(reason));
+        self.finish_given_up(&reason);
         false
     }
 }

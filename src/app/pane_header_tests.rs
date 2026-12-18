@@ -1,4 +1,4 @@
-//! Pane headers: the Split, Zoom and Close buttons, the Zoomed chip, and where a header is
+//! Pane headers: the Split, Float, Zoom and Close buttons, the Zoomed chip, and where a header is
 //! under each Pane headers choice (Auto, Always, On hover, Hidden).
 use super::pane_verb_tests::{Camera, framed_terminal, rect, sent_verbs};
 use super::*;
@@ -41,15 +41,16 @@ fn rest_at(rt: &mut Runtime<Workspace>, x: f32, y: f32) {
     }
 }
 
-const BUTTONS: [&str; 4] = [
+pub(super) const BUTTONS: [&str; 5] = [
     "pane-split-right",
     "pane-split-down",
+    "pane-float",
     "pane-zoom",
     "pane-close",
 ];
 
 #[test]
-fn a_split_panes_header_ends_in_its_four_buttons() {
+fn a_split_panes_header_ends_in_its_five_buttons() {
     let (mut rt, _host) = drawn("split", PaneHeader::Auto, PaneDensity::Comfortable);
     assert!(!has(&rt, "pane-close:block:c"));
     let [x, y, w, h] = rt.state.area;
@@ -91,7 +92,13 @@ fn a_split_panes_header_ends_in_its_four_buttons() {
         .collect();
     assert_eq!(
         labels,
-        ["Split right", "Split down", "Zoom pane", "Close pane"]
+        [
+            "Split right",
+            "Split down",
+            "Float pane",
+            "Zoom pane",
+            "Close pane"
+        ]
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
@@ -337,14 +344,13 @@ fn auto_gives_a_single_pane_a_header_row_edge_to_edge_and_compact_none() {
     // name follows it.
     assert_eq!(rect(&rt, "pane-icon:block:a")[0], grid[0]);
     assert_eq!(rect(&rt, "pane-name:block:a")[0], grid[0] + 23.);
-    // The same four buttons a split pane has, in the same order, at the trailing end.
+    // The same five buttons a split pane has, in the same order, at the trailing end.
     let at: Vec<f32> = BUTTONS
         .iter()
         .map(|name| rect(&rt, &format!("{name}:block:a"))[0])
         .collect();
     assert!(
-        at.windows(2)
-            .all(|w| w[1] - w[0] == pane_header::BUTTON + 2.),
+        at.windows(2).all(|w| w[1] - w[0] == pane_header::BUTTON),
         "{at:?}"
     );
     let glyph_opacity = |rt: &Runtime<Workspace>, key: &str| {
@@ -355,12 +361,16 @@ fn auto_gives_a_single_pane_a_header_row_edge_to_edge_and_compact_none() {
             .map(|e| e.opacity)
             .fold(1., f32::min)
     };
-    // Split right and Split down are what the header is there for; Zoom has nothing to
-    // hide. This session has a second tab, so the pane can be closed.
+    // This session has a second tab, so the pane can be closed.
     for name in ["pane-split-right", "pane-split-down", "pane-close"] {
         assert_eq!(glyph_opacity(&rt, &format!("{name}:block:a")), 1., "{name}");
     }
-    assert!((glyph_opacity(&rt, "pane-zoom:block:a") - pane_header::UNAVAILABLE).abs() < 0.01);
+    for name in ["pane-float", "pane-zoom"] {
+        assert!(
+            (glyph_opacity(&rt, &format!("{name}:block:a")) - pane_header::UNAVAILABLE).abs()
+                < 0.01
+        );
+    }
     let _ = requests(&host);
     click(&mut rt, "pane-split-down:block:a");
     assert!(
@@ -873,6 +883,8 @@ fn reveal_pane_headers_is_a_local_toggle_that_never_resizes_a_terminal() {
 
 /// Opens the Pane headers popup button in Settings and presses the row named `label`.
 fn choose_pane_headers(rt: &mut Runtime<Workspace>, label: &str) {
+    rt.update(|_, tx| tx.scroll_center("pane-header"));
+    settle(rt);
     let r = rect(rt, "pane-header");
     let (x, y) = (r[0] + r[2] / 2., r[1] + r[3] / 2.);
     rt.pointer_down(x, y);
@@ -902,6 +914,8 @@ fn the_pane_headers_setting_saves_each_choice_and_a_relaunch_keeps_it() {
     let (mut ws, _host) = tabbed_workspace("split");
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     let mut rt = runtime_at(ws, (1440., 1000.));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_center("pane-header"));
     settle(&mut rt);
     assert_eq!(element(&rt, "pane-header").label.as_deref(), Some("Auto"));
     assert_eq!(rt.state.settings.pane_header, PaneHeader::Auto);

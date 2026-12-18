@@ -53,6 +53,17 @@ pub(super) fn run_display_close(hooks: &mut Vec<crate::app::OnDisplayClose>) {
     }
 }
 
+/// The GPU failure a run ends on (#440): why recovery gave up a window that finished, when no
+/// window that keeps the loop running is left. `None` while one is, so a window given up beside
+/// another that stays open ends nothing; a run that later quits normally ends as usual. Read
+/// before `cleanup_hosts` drops the finished hosts.
+pub(in crate::window) fn gpu_failure_ending(hosts: &[Option<Box<dyn AnyHost>>]) -> Option<String> {
+    if hosts.iter().flatten().any(|h| h.keeps_loop() && !h.finished()) {
+        return None;
+    }
+    hosts.iter().flatten().filter(|h| h.finished()).find_map(|h| h.gave_up()).map(str::to_owned)
+}
+
 /// Starts the app's quit when its last main window has finished, runs `App::on_display_close`
 /// hooks before dropping finished hosts when the loop is ending (unless `exiting` is already
 /// true, in which case `exiting_hosts` runs them after `on_quit`), and returns whether the event

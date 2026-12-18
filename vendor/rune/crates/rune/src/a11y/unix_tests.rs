@@ -138,7 +138,7 @@ fn atspi_watcher_invalidation_errors_and_stream_end_clear_stale_state_with_bound
     use zbus::zvariant::Value;
 
     use super::unix::status::{
-        INITIAL_BACKOFF, MAX_BACKOFF, reconnect_backoff, resolve_invalidation_read,
+        INITIAL_BACKOFF, MAX_BACKOFF, ReadError, reconnect_backoff, resolve_invalidation_read,
         update_cached_flag,
     };
 
@@ -161,8 +161,11 @@ fn atspi_watcher_invalidation_errors_and_stream_end_clear_stale_state_with_bound
     assert_eq!(resolve_invalidation_read(Some(Ok(&Value::Bool(false)))), (false, false));
 
     // RPC error or timeout on invalidation refresh resets to false and requests reconnect.
-    assert_eq!(resolve_invalidation_read(Some(Err(()))), (false, true));
+    assert_eq!(resolve_invalidation_read(Some(Err(ReadError::Failed))), (false, true));
     assert_eq!(resolve_invalidation_read(None), (false, true));
+
+    // A missing property (#439) is no screen reader on the same connection: no reconnect.
+    assert_eq!(resolve_invalidation_read(Some(Err(ReadError::MissingProperty))), (false, false));
 
     // Cached flag reports true -> false transitions (stream end / error reset) so windows wake.
     let cached = AtomicBool::new(false);
@@ -171,3 +174,79 @@ fn atspi_watcher_invalidation_errors_and_stream_end_clear_stale_state_with_bound
     assert!(update_cached_flag(&cached, false));
     assert!(!update_cached_flag(&cached, false));
 }
+
+/// An error reply to `Get` named `name`, as zbus turns it into an error for the caller.
+#[cfg(all(feature = "accessibility", target_os = "linux", feature = "dbus"))]
+fn get_error_reply(name: &str) -> zbus::Error {
+    use std::num::NonZeroU32;
+
+    let call = zbus::Message::method_call("/org/a11y/bus", "Get")
+        .unwrap()
+        .serial(NonZeroU32::new(7).unwrap())
+        .build(&("org.a11y.Status", "ScreenReaderEnabled"))
+        .unwrap();
+    let reply = zbus::Message::error(&call.header(), name)
+        .unwrap()
+        .build(&("No such property \u{201c}ScreenReaderEnabled\u{201d}",))
+        .unwrap();
+    zbus::Error::from(reply)
+}
+
+/// KDE Plasma's `org.a11y.Bus` has no `ScreenReaderEnabled` and answers `Get` with
+/// `InvalidArgs` (#439); other buses say `UnknownProperty`. Both mean no screen reader, on the
+/// first read and on a refresh, while every other error, a broken connection or no answer
+/// still gives the connection up.
+#[cfg(all(feature = "accessibility", target_os = "linux", feature = "dbus"))]
+#[test]
+fn atspi_watcher_reads_a_missing_property_as_no_screen_reader_and_other_errors_as_failures() {
+    use std::sync::Arc;
+    use zbus::zvariant::Value;
+
+    use super::unix::status::{ReadError, classify_read_error, resolve_initial_read, resolve_invalidation_read};
+
+    for name in ["org.freedesktop.DBus.Error.InvalidArgs", "org.freedesktop.DBus.Error.UnknownProperty"] {
+        let error = get_error_reply(name);
+        assert!(matches!(error, zbus::Error::MethodError(..)), "{name}: {error:?}");
+        assert_eq!(classify_read_error(&error), ReadError::MissingProperty, "{name}");
+    }
+    for name in [
+        "org.freedesktop.DBus.Error.Failed",
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "org.freedesktop.DBus.Error.NoReply",
+        "org.freedesktop.DBus.Error.Disconnected",
+        "org.freedesktop.DBus.Error.UnknownInterface",
+        "org.freedesktop.DBus.Error.UnknownMethod",
+        "org.freedesktop.DBus.Error.AccessDenied",
+        "org.example.InvalidArgs",
+    ] {
+        assert_eq!(classify_read_error(&get_error_reply(name)), ReadError::Failed, "{name}");
+    }
+
+    let fdo = |error: zbus::fdo::Error| zbus::Error::FDO(Box::new(error));
+    assert_eq!(classify_read_error(&fdo(zbus::fdo::Error::InvalidArgs("x".into()))), ReadError::MissingProperty);
+    assert_eq!(classify_read_error(&fdo(zbus::fdo::Error::UnknownProperty("x".into()))), ReadError::MissingProperty);
+    assert_eq!(classify_read_error(&fdo(zbus::fdo::Error::Failed("x".into()))), ReadError::Failed);
+    assert_eq!(classify_read_error(&fdo(zbus::fdo::Error::ServiceUnknown("x".into()))), ReadError::Failed);
+    let broken = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "failed to read from socket");
+    assert_eq!(classify_read_error(&zbus::Error::InputOutput(Arc::new(broken))), ReadError::Failed);
+    assert_eq!(classify_read_error(&zbus::Error::InvalidReply), ReadError::Failed);
+
+    // The first read keeps the connection unless it failed.
+    assert_eq!(resolve_initial_read(Ok(&Value::Bool(true))), Some(true));
+    assert_eq!(resolve_initial_read(Ok(&Value::Value(Box::new(Value::Bool(false))))), Some(false));
+    assert_eq!(resolve_initial_read(Ok(&Value::U32(1))), Some(false));
+    assert_eq!(resolve_initial_read(Err(ReadError::MissingProperty)), Some(false));
+    assert_eq!(resolve_initial_read(Err(ReadError::Failed)), None);
+
+    // A refresh after an invalidation: a missing property stays, a failure reconnects.
+    let refresh = |name: &str| resolve_invalidation_read(Some(Err(classify_read_error(&get_error_reply(name)))));
+    assert_eq!(refresh("org.freedesktop.DBus.Error.InvalidArgs"), (false, false));
+    assert_eq!(refresh("org.freedesktop.DBus.Error.UnknownProperty"), (false, false));
+    assert_eq!(refresh("org.freedesktop.DBus.Error.Failed"), (false, true));
+    assert_eq!(refresh("org.freedesktop.DBus.Error.ServiceUnknown"), (false, true));
+}
+
+#[cfg(all(feature = "accessibility", target_os = "linux", feature = "dbus"))]
+#[path = "unix_bus_tests.rs"]
+mod bus;

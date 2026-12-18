@@ -527,7 +527,7 @@ pub fn terminal(s: &Workspace) -> El {
             move |s, tx| s.perform(Intent::HostShell(i), tx),
         )
     });
-    page([
+    let mut settings = page([
         typography(s, &inks),
         section(
             "Layout",
@@ -580,7 +580,36 @@ pub fn terminal(s: &Workspace) -> El {
             ],
         ),
         super::titles::titles(s),
-        section(
+    ]);
+    if super::platform::open::PORTAL_SUPPORTED {
+        use rex_rune::settings::terminal::AppLinks;
+        settings = settings.child(section(
+            "Links",
+            [
+                card([select_row(
+                    "links-open-apps",
+                    "Links that open apps",
+                    "",
+                    &AppLinks::ALL.map(AppLinks::name),
+                    AppLinks::ALL
+                        .iter()
+                        .position(|mode| *mode == s.settings.terminal.links_open_apps)
+                        .unwrap_or_default(),
+                    |s, i, _| {
+                        if let Some(&mode) = AppLinks::ALL.get(i) {
+                            s.settings.terminal.links_open_apps = mode;
+                            s.save();
+                        }
+                    },
+                )]),
+                footnote(
+                    "Any program can print a link such as ssh:// that opens an app on this computer. Web and mail links open directly. Local files always ask first.",
+                ),
+            ],
+        ));
+    }
+    settings
+        .child(section(
             "Path browser",
             [
                 card([setting(
@@ -600,9 +629,8 @@ pub fn terminal(s: &Workspace) -> El {
                     "Insert path and Go to directory remember paths per host, on this computer. Turning this off forgets them.",
                 ),
             ],
-        ),
-    ])
-    .gap(12.)
+        ))
+        .gap(12.)
 }
 impl Workspace {
     pub fn set_show_recent_paths(&mut self, show: bool) {

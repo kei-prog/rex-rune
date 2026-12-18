@@ -9,7 +9,7 @@
 //! moves the panes under it: no terminal is resized.
 use super::{theme::*, workspace::Workspace};
 use rex_rune::settings::interface::ToolbarBehavior;
-use rune::{Edge, El, PointerEvent, SpringPair, Transition, Tx, el};
+use rune::{Edge, El, PointerEvent, Transition, Tx, el};
 use std::time::Duration;
 
 /// Floats the toolbar where it has no row, until it is run again.
@@ -148,7 +148,7 @@ pub fn floating(s: &Workspace, toolbar: El) -> El {
         .transition(
             Transition::move_edge(Edge::Top)
                 .combined(Transition::opacity())
-                .springs(SpringPair::new(SNAPPY, SNAPPY)),
+                .springs(chrome_pair()),
         )
         .child(toolbar)
         .child(
@@ -218,6 +218,6 @@ pub fn poll(s: &mut Workspace, clock: f64) -> bool {
 pub fn sequence_float(chip: El) -> El {
     el().key("pending-sequence-float")
         .pin(Some(8.), Some(8.), None, None)
-        .transition(Transition::opacity().springs(SpringPair::new(SNAPPY, SNAPPY)))
+        .transition(Transition::opacity().springs(chrome_pair()))
         .child(chip)
 }

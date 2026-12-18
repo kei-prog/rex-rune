@@ -221,6 +221,29 @@ impl LocalEcho {
     }
 }
 
+/// How an explicit click on a terminal app link is handled on this computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppLinks {
+    AlwaysOpen,
+    NeverOpen,
+    #[default]
+    #[serde(other)]
+    AskFirst,
+}
+
+impl AppLinks {
+    pub const ALL: [Self; 3] = [Self::AskFirst, Self::AlwaysOpen, Self::NeverOpen];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AskFirst => "Ask First",
+            Self::AlwaysOpen => "Always Open",
+            Self::NeverOpen => "Never Open",
+        }
+    }
+}
+
 /// The Terminal page's cursor, keyboard and selection settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -241,6 +264,8 @@ pub struct TerminalConfig {
     /// Speculative Mosh-style local echo for slow connections (default Off).
     #[serde(default, skip_serializing_if = "is_default")]
     pub local_echo: LocalEcho,
+    #[serde(skip_serializing_if = "is_default")]
+    pub links_open_apps: AppLinks,
     /// Offer and remember paths used by the local path browser.
     #[serde(skip_serializing_if = "is_true")]
     pub show_recent_paths: bool,
@@ -292,6 +317,7 @@ impl Default for TerminalConfig {
             key_sequence_hints: true,
             option_key: OptionKey::default(),
             local_echo: LocalEcho::default(),
+            links_open_apps: AppLinks::default(),
             show_recent_paths: true,
             copy_on_selection: false,
             primary_selection: false,
@@ -392,6 +418,7 @@ mod tests {
                     key_sequence_hints: false,
                     option_key: OptionKey::Alt,
                     local_echo: LocalEcho::Adaptive,
+                    links_open_apps: AppLinks::NeverOpen,
                     show_recent_paths: false,
                     copy_on_selection: true,
                     primary_selection: true,
@@ -518,6 +545,20 @@ mod tests {
                 .terminal
                 .keep_program_background
         );
+    }
+
+    #[test]
+    fn app_links_ask_for_old_or_unrecognized_settings() {
+        for json in [r#"{}"#, r#"{"links_open_apps":"unknown"}"#] {
+            let config: TerminalConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.links_open_apps, AppLinks::AskFirst);
+            assert!(
+                serde_json::to_value(config)
+                    .unwrap()
+                    .get("links_open_apps")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

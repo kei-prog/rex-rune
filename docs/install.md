@@ -5,7 +5,7 @@ only the `rex-rune` client binary, its `.desktop` launcher and icons. It never
 installs, replaces or shadows the `rex` server.
 
 Stable binary releases are Linux-only, for **x86_64** (amd64) and **aarch64**
-(arm64). The current release is **0.22.2**. macOS and Windows are source builds:
+(arm64). The current release is **0.23.0**. macOS and Windows are source builds:
 see [Building and development](building.md#macos) and
 [Building and development](building.md#windows).
 

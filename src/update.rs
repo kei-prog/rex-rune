@@ -9,6 +9,7 @@ pub mod installer;
 #[path = "update/no_installer.rs"]
 pub mod installer;
 pub mod pacman;
+use crate::platform::dirs::xdg_data_dir;
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use ring::signature::{ED25519, UnparsedPublicKey};
@@ -1264,15 +1265,6 @@ impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
-}
-
-fn xdg_data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
-        })
 }
 
 /// Run the `--check-update` CLI flow: print one plain-text summary line and return an exit code

@@ -106,6 +106,38 @@ fn handle(s: &Workspace, cx: SlotCtx<'_>, session: &str, id: &str, tab: El) -> E
     }
 }
 
+/// Pins and regular tabs share the toolbar highlight. Each slot has its own.
+pub(super) fn selection(s: &Workspace, slot: Option<SlotId>) -> El {
+    let radius = if slot.is_some() { 6. } else { 8. };
+    let id = slot.map_or_else(
+        || "tab-pill".to_owned(),
+        |id| format!("slot-tab-pill:{}", id.0),
+    );
+    selection_fill(s, radius)
+        .key(id.clone())
+        .matched(id)
+        .matched_in_place()
+        .motion(chrome_motion())
+}
+
+pub(super) fn selection_fill(s: &Workspace, radius: f32) -> El {
+    let pill = el()
+        .inert()
+        .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+        .radius(radius)
+        .continuous_corners()
+        .border(1., border_strong())
+        .transition(no_presence());
+    let fill = palette().surface_active_tab;
+    // Under a translucent window the pill keeps the window's opacity inside its
+    // border, which stays opaque.
+    if s.background_opacity() < 1. {
+        pill.child(see_through(fill, radius, 1.))
+    } else {
+        pill.fill(rgb(fill))
+    }
+}
+
 /// Append a session's tabs, returning the width to reserve before distributing
 /// spare space. In a workspace a pin is a global shortcut and its tab still has a
 /// local handle. On a single server the pin itself takes the tab's place.
@@ -255,37 +287,14 @@ fn append_tabs(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32, f32) 
             e = e.max_w(room);
         }
         if active && !(local && single) {
-            let pill = el()
-                .pin(Some(0.), Some(0.), Some(0.), Some(0.))
-                .radius(radius)
-                .continuous_corners()
-                .border(1., border_strong());
-            // Under a translucent window the pill keeps the window's opacity inside its
-            // border, which stays opaque.
-            let pill = if s.background_opacity() < 1. {
-                pill.child(see_through(p.surface_active_tab, radius, 1.))
-            } else {
-                pill.fill(rgb(p.surface_active_tab))
-            };
-            e = e.child(
-                pill.matched(tab_key(slot, "tab-pill", session))
-                    .transition(no_presence())
-                    .motion(SNAPPY),
-            );
+            e = e.child(selection(s, slot));
         } else {
             e = e.hover(tint(0.07));
         }
         if digits.is_some() {
             e = e.child(tab_number(key("tab-number"), position + 1, None).color(rgb(secondary)));
         }
-        e = tab_icons::append(
-            e,
-            &key("tab-icon"),
-            &icons,
-            active,
-            interface.tab_icon_color,
-            1.,
-        );
+        e = tab_icons::append(e, &key("tab-icon"), &icons, active, interface, 1.);
         if duplicate {
             if icons.is_empty() {
                 e = e.child(glyph(&TABS_TOP, 15., rgb(secondary)));
@@ -387,6 +396,8 @@ pub struct Followed {
 /// selected in one strip (a pin and its tab, over a stale cached view) would otherwise take
 /// each other's edges for their own and scroll the strip back and forth without end.
 pub(super) fn follow_selected(tab: El, slot: Option<SlotId>, key: String) -> El {
+    // Paint the moving fill beneath every tab's label, in either direction.
+    let tab = tab.paint_order(-1);
     tab.on_layout_tx(move |s: &mut Workspace, [x, _, width, _], tx| {
         let Some(rail) = rail_mut(s, slot) else {
             return;

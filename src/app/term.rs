@@ -11,7 +11,7 @@ use super::{
 use ghostty_vt::style::Underline;
 use rex_rune::{
     connection::{Command, Connection},
-    links::Link,
+    links::{Link, LinkOptions, Target},
     settings::{
         terminal::{LocalEcho, SelectionColor, TerminalConfig},
         typography::{SpacingUnit, Typography},
@@ -80,8 +80,9 @@ pub struct Term {
     image_stamp: u64,
     /// The link under the pointer while Ctrl is held, with the cell the pointer is on.
     pub link: Option<(usize, Link)>,
-    /// The link or file path a Ctrl+press went down on; releasing over the same target opens it.
-    pub pressed_link: Option<(String, rex_rune::hints::HintTarget)>,
+    /// The link or quick-preview target a Ctrl+press went down on; releasing over the same
+    /// target opens it.
+    pub pressed_link: Option<ClickedLink>,
     /// The search field over the grid, while this terminal is being searched.
     pub search: Option<TextEdit>,
     /// The last text searched here and the corner the find bar is in.
@@ -106,6 +107,14 @@ pub struct Term {
     pub(super) echo_test_latency: Option<u32>,
     #[cfg(test)]
     pub(super) echo_test_clock: Option<Instant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClickedLink {
+    /// Upstream terminal link (web URL, app URI, or local file via portal dialog).
+    Link(Link),
+    /// Quick-preview target (URL, local file with line/col, or remote file).
+    Preview(Link, rex_rune::hints::HintTarget),
 }
 
 #[derive(Clone, Copy)]
@@ -423,6 +432,7 @@ impl Term {
             self.copy_wanted = None;
             self.copy_mode_active = None;
             self.pending_copy_yank = None;
+            self.pressed_link = None;
             self.restore_generation = generation;
         }
         if self
@@ -474,13 +484,30 @@ impl Term {
         }
         self.initial_size
             .observe(frame.as_ref().map(|frame| (frame.cols, frame.rows)));
+        if !live
+            || frame.is_none()
+            || self
+                .frame
+                .as_ref()
+                .is_none_or(|f| f.stream_epoch != stream_epoch)
+        {
+            self.pressed_link = None;
+        }
         self.frame = frame;
         // The same cell may hold a different link, or none, after output.
-        if let Some((index, _)) = self.link.take() {
+        if let Some((index, previous)) = self.link.take() {
             self.link = self
                 .frame
                 .as_ref()
-                .and_then(|f| f.link_at(index))
+                .and_then(|f| {
+                    f.link_at_with(
+                        index,
+                        LinkOptions {
+                            files: live && matches!(previous.target, Target::LocalPath(_)),
+                            apps: live && matches!(previous.target, Target::App(_)),
+                        },
+                    )
+                })
                 .map(|l| (index, l));
         }
     }
@@ -911,10 +938,18 @@ impl Term {
     }
 
     /// The openable link under a point in the grid's own coordinates, with its cell index.
-    #[cfg(test)]
-    pub fn link_at(&self, x: f32, y: f32, cell: (f32, f32)) -> Option<(usize, Link)> {
+    pub fn link_at(
+        &self,
+        x: f32,
+        y: f32,
+        cell: (f32, f32),
+        options: LinkOptions,
+    ) -> Option<(usize, Link)> {
         let index = self.index(x, y, cell);
-        self.frame.as_ref()?.link_at(index).map(|l| (index, l))
+        self.frame
+            .as_ref()?
+            .link_at_with(index, options)
+            .map(|l| (index, l))
     }
 
     /// The server's cell (column, row) under a point in the grid's own coordinates, clamped
@@ -1059,6 +1094,7 @@ impl Term {
     pub fn end_selection(&mut self) {
         self.copy_wanted = None;
         self.primary_press = None;
+        self.pressed_link = None;
         if self.selecting
             && let Some(mut input) = self.last_selection_input
         {
@@ -2425,11 +2461,12 @@ fn link_marks(
 ) -> Vec<El> {
     let (cw, ch) = m.cell;
     let cols = frame.cols as usize;
-    let help = format!(
-        "{}+click to open {}",
-        super::platform::keys::primary_name(),
-        link.uri
-    );
+    let key_name = super::platform::keys::primary_name();
+    let help = match &link.target {
+        Target::Url(uri) => format!("{key_name}+click to open {uri}"),
+        Target::App(uri) => format!("{key_name}+click for app link {}", uri.as_str()),
+        Target::LocalPath(path) => format!("{key_name}+click to review local path {path}"),
+    };
     let color = frame
         .cells
         .get(link.start / cols)
@@ -3122,7 +3159,7 @@ mod tests {
             .frame(&terminal)
             .unwrap();
         let link = frame.link_at(3).expect("hyperlink");
-        assert_eq!(link.uri, "https://evil.example/");
+        assert_eq!(link.target.as_str(), "https://evil.example/");
         struct LinkState {
             frame: Frame,
             link: Link,

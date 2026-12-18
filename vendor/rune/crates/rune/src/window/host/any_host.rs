@@ -94,6 +94,7 @@ impl AnyHost for Host {
     }
     fn has_shown(&self) -> bool { self.shown }
     fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
+    fn gave_up(&self) -> Option<&str> { self.gave_up.as_deref() }
     fn keeps_loop(&self) -> bool { self.keeps_loop }
     fn closing_ends_app(&mut self) { self.ends_app = true; }
     fn close_after_quit_consent(&mut self, event_loop: &ActiveEventLoop) {

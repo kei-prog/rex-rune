@@ -3,7 +3,7 @@
 //! in the gutters, and empty states. A tab with a single pane draws it edge to edge instead.
 //! Compact density removes card decorations and gaps from tiled panes. Where a header is,
 //! and whether it is a row or floats over the terminal, is `pane_header`'s to say.
-//! Cards spring when the layout changes; the terminal grid inside never animates.
+//! Cards, grids and split handles share one layout, including during sidebar changes.
 use super::{
     activity::{PaneProgram, pane_activity, progress_bar, tab_progress, tab_word},
     dialogs::Toasts,
@@ -264,7 +264,7 @@ fn header(
             &format!("pane-icon:{block}"),
             &icons,
             focused,
-            s.settings.interface.tab_icon_color,
+            &s.settings.interface,
             fade,
         )
     } else {
@@ -530,9 +530,8 @@ fn pane_card(
         .key(format!("pane:{block}"))
         .absolute(rect[0], rect[1])
         .size(rect[2], rect[3])
-        .motion(SNAPPY)
-        // Cards appear and leave at once (a tab or session switch never crossfades terminals);
-        // only a card that stays springs to its new place.
+        // Move the clipped card as a unit. The live grid takes its final size immediately.
+        .motion(chrome_motion())
         .transition(no_presence())
         .on_secondary_press(move |s: &mut Workspace, p, tx| {
             if let Some(slot) = slot {
@@ -592,7 +591,9 @@ fn pane_card(
         };
     let ring = bleed && (outlined || s.drop_hover.as_ref() == Some(&key));
     let mut frame = None;
-    if !bleed {
+    if bleed {
+        c = c.clip_rounded(0.);
+    } else {
         let (weight, mut rim) = match state {
             CardState::Focused if outlined => (1., rgb(palette().focus_border)),
             CardState::Target => (1.5, rgb(accent())),
@@ -615,7 +616,11 @@ fn pane_card(
                 c.border(weight, rim)
                     .box_shadow(shadow(0., 12., 32., drop_shadow(0.45))),
             );
-            c = col().w_full().h_full().clip_rounded(radius);
+            c = col()
+                .w_full()
+                .h_full()
+                .clip_rounded(radius)
+                .transition(no_presence());
         } else {
             c = c.clip_rounded(radius).border(weight, rim);
         }
@@ -639,7 +644,8 @@ fn pane_card(
                 if clear > 0. {
                     c = c.child(el().key("pane-header-clear").w_full().h(clear));
                 }
-                c = c.child(row);
+                // The floating variant already fades its entire surface.
+                c = c.child(row.transition(fade_in()));
                 (None, retry)
             } else {
                 (Some(pane_header::floating(row, radius, top)), retry)
@@ -710,8 +716,7 @@ fn pane_card(
                 });
             }
             let grid = grid
-                // The terminal never animates: not its cells, colours or place, even while the
-                // card around it springs. The card clips it.
+                // Cell and colour changes take effect on the frame they arrive.
                 .instant_changes()
                 .motion(STILL)
                 .on_layout_tx(move |s: &mut Workspace, r, tx| {
@@ -777,11 +782,10 @@ fn pane_card(
                         return;
                     }
                     let mods = tx.mods();
-                    let ctrl_target = (d.phase == Phase::Down
-                        && button == "left"
-                        && super::platform::keys::primary(mods))
-                    .then(|| s.terminal_target_at(&k2, d.x, d.y, cell))
-                    .flatten();
+                    let primary = super::platform::keys::primary(mods);
+                    let ctrl_target = (d.phase == Phase::Down && button == "left" && primary)
+                        .then(|| s.ctrl_link_at(&k2, d.x, d.y, cell, primary))
+                        .flatten();
                     let Some(at) = s.terminals.get(&k2).map(|t| t.cell_at(d.x, d.y, cell)) else {
                         return;
                     };
@@ -796,10 +800,10 @@ fn pane_card(
                         }
                         // Ctrl+click opens a link or file path, even over a program that tracks the mouse.
                         t.pressed_link = None;
-                        if let Some((_, link, target)) = ctrl_target {
+                        if let Some((_, _, clicked)) = ctrl_target {
                             t.clear_selection();
                             t.mouse = None;
-                            t.pressed_link = Some((link.uri, target));
+                            t.pressed_link = Some(clicked);
                             return;
                         }
                         // Shift keeps local selection, as Ghostty and xterm do.
@@ -812,26 +816,40 @@ fn pane_card(
                         t.mouse = None;
                     }
                     // A Ctrl+press on a link/path opens it if released over the same target.
-                    let pressed_uri = s
-                        .terminals
-                        .get(&k2)
-                        .and_then(|t| t.pressed_link.as_ref().map(|(uri, _)| uri.clone()));
-                    if let Some(uri) = pressed_uri {
+                    let pressed = s.terminals.get(&k2).and_then(|t| t.pressed_link.clone());
+                    if let Some(pressed) = pressed {
                         if d.phase != Phase::Up {
                             tx.live_only();
                             return;
                         }
-                        let same = s
-                            .terminal_target_at(&k2, d.x, d.y, cell)
-                            .is_some_and(|(_, l, _)| l.uri == uri);
-                        let target = s
+                        let same = match &pressed {
+                            super::term::ClickedLink::Preview(pressed_link, pressed_target) => {
+                                s.terminal_target_at(&k2, d.x, d.y, cell).is_some_and(
+                                    |(_, l, t)| &l == pressed_link && &t == pressed_target,
+                                )
+                            }
+                            super::term::ClickedLink::Link(pressed_link) => {
+                                let options = s.link_options(k2.0, primary);
+                                s.terminals
+                                    .get(&k2)
+                                    .and_then(|t| t.link_at(d.x, d.y, cell, options))
+                                    .is_some_and(|(_, l)| &l == pressed_link)
+                            }
+                        };
+                        let clicked = s
                             .terminals
                             .get_mut(&k2)
                             .and_then(|t| t.pressed_link.take())
-                            .filter(|_| same)
-                            .map(|(_, target)| target);
-                        if let Some(target) = target {
-                            s.open_clicked_target(k2.clone(), target, tx);
+                            .filter(|_| same);
+                        if let Some(clicked) = clicked {
+                            match clicked {
+                                super::term::ClickedLink::Preview(_, target) => {
+                                    s.open_clicked_target(k2.clone(), target, tx);
+                                }
+                                super::term::ClickedLink::Link(link) => {
+                                    s.activate_link(&k2, link.target);
+                                }
+                            }
                         }
                         return;
                     }
@@ -901,9 +919,10 @@ fn pane_card(
                     let cell = s.metrics().cell;
                     let focused = s.focused_key().as_ref() == Some(&k4);
                     let in_copy = s.copy_mode_on(&k4);
+                    let primary = super::platform::keys::primary(tx.mods());
                     // Holding Ctrl shows the link or file path a click would open.
-                    let hovered = if super::platform::keys::primary(tx.mods()) {
-                        s.terminal_target_at(&k4, p.x, p.y, cell)
+                    let hovered = if primary {
+                        s.ctrl_link_at(&k4, p.x, p.y, cell, primary)
                             .map(|(index, link, _)| (index, link))
                     } else {
                         None
@@ -1131,6 +1150,7 @@ fn pane_card(
                 body.grow(1.)
                     .min_h(0.)
                     .pt(top)
+                    .transition(no_presence())
                     .instant_changes()
                     .motion(STILL)
                     .child(content)
@@ -1158,7 +1178,7 @@ fn pane_card(
                 .size(rect[2], rect[3])
                 .border(1., rgb(palette().focus_border))
                 .inert()
-                .motion(STILL),
+                .motion(chrome_motion()),
         )
     } else {
         c
@@ -1375,7 +1395,7 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
             .px(12.)
             .gap(12.)
             .items_center()
-            .children(s.logo.is_some().then(|| super::widgets::app_logo(s, 44.)))
+            .child(super::widgets::app_logo(s, 44.))
             .child(
                 text(title)
                     .key("empty-title")
@@ -1544,6 +1564,7 @@ pub fn area(s: &Workspace, px: f32, toasts: &mut Option<Toasts>) -> El {
     let m = Metrics { px, ..s.metrics() };
     let area = el()
         .key("panes")
+        .motion(chrome_motion())
         .grow(1.)
         .h_full()
         .min_w(0.)
@@ -2128,6 +2149,13 @@ fn slot_area(
             pane_focus::fades(fading, cx, current, &placement.block),
             toasts,
         );
+        // Restoring a left or upper pane reveals its neighbours underneath it.
+        // Leave the split handles and floating layers above all the tiles.
+        let card = if !is_focus && !layers::floating(&current.layers[placement.layer_index]) {
+            card.paint_order(-1)
+        } else {
+            card
+        };
         if let Some([start, end]) = span {
             controls.push((
                 placement.block.clone(),
@@ -2200,10 +2228,11 @@ fn slot_area(
         };
         let d = divider.clone();
         let handle = divider_handle(
-            // Follow the pane cards so the resize band stays on the seam during reflow.
+            // Keep the resize band on the live seam.
             handle
                 .key(format!("divider:{}", divider.key()))
-                .motion(SNAPPY),
+                .motion(chrome_motion())
+                .transition(no_presence()),
             horizontal,
             dragging,
             flat,

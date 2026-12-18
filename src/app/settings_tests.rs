@@ -2,7 +2,10 @@
 use super::pane_verb_tests::Camera;
 use super::*;
 use crate::app::panel::SettingsSection;
-use rex_rune::settings::{NoticePosition, interface::CloseConfirm};
+use rex_rune::settings::{
+    NoticePosition,
+    interface::{AnimationStyle, CloseConfirm},
+};
 
 /// Settings open on `section`, in a window large enough for the whole dialog, at rest.
 fn settings_at(section: SettingsSection, scale: f32, size: (f32, f32)) -> Runtime<Workspace> {
@@ -740,6 +743,309 @@ fn a_choice_without_settings_behind_it_closes_and_ignores_a_stale_index() {
 }
 
 #[test]
+fn animation_style_is_searchable_keyboard_accessible_and_persistent() {
+    let mut rt = settings_at(SettingsSection::Interface, 1., (640., 480.));
+    rt.update(|s, _| {
+        s.settings_nav.search.text = "natural".into();
+        s.settings_search_changed();
+    });
+    let hit = rt
+        .state
+        .settings_nav
+        .hits()
+        .iter()
+        .position(|h| h.label == "Animation style")
+        .unwrap();
+    rt.update(|s, tx| s.open_settings_hit(hit, tx));
+    rt.update(|_, tx| tx.scroll_center("animation-style"));
+    settle(&mut rt);
+    let [x, y, w, h] = rect(&rt, "animation-style");
+    assert!(x > 0. && x + w <= 640. && y > 0. && y + h <= 480.);
+    let saved = |rt: &Runtime<Workspace>| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap()
+    };
+    rt.pointer_down(x + w / 2., y + h / 2.);
+    rt.pointer_up(x + w / 2., y + h / 2.);
+    settle(&mut rt);
+    assert_eq!(saved(&rt)["interface"]["animation"], "natural");
+    assert_eq!(
+        relaunch(&rt.state).settings.interface.animation,
+        AnimationStyle::Natural
+    );
+    assert!(!rt.reduced_motion());
+    press(&mut rt, Key::Right);
+    press(&mut rt, Key::Text(" ".into()));
+    settle(&mut rt);
+    assert_eq!(saved(&rt)["interface"]["animation"], "off");
+    assert_eq!(
+        relaunch(&rt.state).settings.interface.animation,
+        AnimationStyle::Off
+    );
+    assert!(rt.reduced_motion());
+    assert!(!rt.state.cursor_blink.reduced_motion.get());
+    rt.pointer_down(x + w / 6., y + h / 2.);
+    rt.pointer_up(x + w / 6., y + h / 2.);
+    settle(&mut rt);
+    assert!(saved(&rt)["interface"].get("animation").is_none());
+    assert_eq!(
+        relaunch(&rt.state).settings.interface.animation,
+        AnimationStyle::Snappy
+    );
+    assert!(!rt.reduced_motion());
+    assert!(matches!(kind(&rt), Some(PanelKind::Settings)));
+}
+
+#[test]
+fn animation_tab_selection_moves_only_the_highlight_on_host_update() {
+    let travel = |sidebar, pinned, style, reduced| {
+        let (mut ws, _host) = tabbed_workspace("single");
+        ws.settings.interface.animation = style;
+        ws.settings.vertical_tabs = sidebar;
+        ws.sidebar.set_open(sidebar);
+        if pinned {
+            ws.settings.experimental.multi_server_workspaces = true;
+            ws.settings.pinned_tabs.push(rex_rune::settings::PinnedTab {
+                endpoint: ws.settings.hosts[0].endpoint.clone(),
+                session: "s".into(),
+                window: "single".into(),
+                label: "server".into(),
+            });
+        }
+        let (mut rt, handle) = server_runtime(ws, "block:b");
+        rt.set_system_reduced_motion(reduced);
+        settle(&mut rt);
+        let (key, axis) = if sidebar {
+            ("sidebar-current", 1)
+        } else {
+            ("tab-pill", 0)
+        };
+        let start = rect(&rt, key)[axis];
+        let shared = rt.state.hosts[0].connection.model.clone();
+        shared
+            .lock()
+            .unwrap()
+            .views
+            .get_mut("s")
+            .unwrap()
+            .active_window_id = Some("split".into());
+        handle.update(|s, tx| s.sync_host(s.hosts[0].id, tx));
+        rt.frame(1. / 60.);
+        assert!(!has(&rt, "pane:block:a"));
+        let grid = rect(&rt, "grid:block:b");
+        for _ in 0..5 {
+            rt.frame(1. / 60.);
+        }
+        let mid = rect(&rt, key)[axis];
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "grid:block:b"), grid);
+        let end = rect(&rt, key)[axis];
+        assert!(end > start);
+        (mid - start) / (end - start)
+    };
+    for (sidebar, pinned) in [(true, false), (false, false), (false, true)] {
+        let natural = travel(sidebar, pinned, AnimationStyle::Natural, false);
+        let snappy = travel(sidebar, pinned, AnimationStyle::Snappy, false);
+        assert!(
+            0. < natural && natural < snappy && snappy < 1.,
+            "{sidebar} {pinned} {natural} {snappy}"
+        );
+        assert_eq!(travel(sidebar, pinned, AnimationStyle::Off, false), 1.);
+        assert_eq!(travel(sidebar, pinned, AnimationStyle::Natural, true), 1.);
+    }
+}
+
+#[test]
+fn animation_zoom_moves_the_whole_pane_and_reverses_without_resizing_the_grid() {
+    let zoom_distance = |style, reduced| {
+        let (mut ws, host) = tabbed_workspace("split");
+        ws.settings.interface.animation = style;
+        ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].focused_block_id =
+            Some("block:c".into());
+        let key = ws.term_key("block:c");
+        let (mut rt, handle) = server_runtime(ws, "block:c");
+        let shared = rt.state.hosts[0].connection.model.clone();
+        rt.set_system_reduced_motion(reduced);
+        settle(&mut rt);
+        assert_eq!(rt.state.cursor_blink.reduced_motion.get(), reduced);
+        let instant = reduced || style == AnimationStyle::Off;
+        assert_eq!(rt.reduced_motion(), instant);
+        let original = rect(&rt, "pane:block:c");
+        let inset = rect(&rt, "grid:block:c")[0] - original[0];
+        let right = original[0] + original[2];
+        let actions = rect(&rt, "pane-actions:block:c");
+        let mut distance = 0.;
+        for zoom in [true, false] {
+            shared.lock().unwrap().views.get_mut("s").unwrap().windows[1].zoomed_block_id =
+                zoom.then(|| "block:c".into());
+            handle.update(|s, tx| s.sync_host(s.hosts[0].id, tx));
+            rt.frame(1. / 60.);
+            // Deliver the layout callback for this server update.
+            rt.frame(1. / 60.);
+            let target = rt.state.terminals[&key].rect;
+            let mut last = rect(&rt, "pane:block:c")[0];
+            // Reverse mid-flight. Only the presentation moves, even on the way back.
+            for _ in 0..if zoom { 5 } else { 60 } {
+                let pane = rect(&rt, "pane:block:c");
+                let header = rect(&rt, "pane-header:block:c");
+                let grid = rect(&rt, "grid:block:c");
+                assert!(close(pane[0], header[0]) && close(pane[2], header[2]));
+                assert!(close(pane[0] + pane[2], right));
+                assert!(close(rect(&rt, "pane-actions:block:c")[0], actions[0]));
+                assert!(close(grid[0], pane[0] + inset));
+                assert_eq!(rt.state.terminals[&key].rect, target);
+                assert!(close(grid[2], target[2]), "{grid:?} {target:?}");
+                if instant {
+                    assert!(close(grid[0], target[0]));
+                }
+                assert!(if zoom {
+                    pane[0] <= last
+                } else {
+                    pane[0] >= last
+                });
+                last = pane[0];
+                rt.frame(1. / 60.);
+            }
+            if zoom {
+                distance = original[0] - last;
+                assert!(target[2] > original[2]);
+                click(&mut rt, "pane-zoomed:block:c");
+                let sent = requests(&host);
+                let mut zooms = sent.iter().filter(|r| r.0 == "session.zoom_block");
+                assert_eq!(zooms.next().unwrap().2["block_id"], "block:c");
+                assert!(zooms.next().is_none());
+                assert_eq!(focused(&rt), None);
+            } else {
+                assert_eq!(rect(&rt, "pane:block:c"), original);
+            }
+        }
+        distance
+    };
+    let snappy = zoom_distance(AnimationStyle::Snappy, false);
+    let natural = zoom_distance(AnimationStyle::Natural, false);
+    let off = zoom_distance(AnimationStyle::Off, false);
+    assert!(0. < natural && natural < snappy && snappy < off);
+    assert_eq!(off, zoom_distance(AnimationStyle::Natural, true));
+}
+
+#[test]
+fn animation_restoring_either_side_keeps_the_moving_edge_visible() {
+    let restore = |block: &str| {
+        let (mut ws, _host) = tabbed_workspace("split");
+        ws.settings.interface.animation = AnimationStyle::Natural;
+        let window = &mut ws.hosts[0].model.views.get_mut("s").unwrap().windows[1];
+        window.focused_block_id = Some(block.into());
+        window.zoomed_block_id = Some(block.into());
+        let (mut rt, handle) = server_runtime(ws, block);
+        let shared = rt.state.hosts[0].connection.model.clone();
+        settle(&mut rt);
+        shared.lock().unwrap().views.get_mut("s").unwrap().windows[1].zoomed_block_id = None;
+        handle.update(|s, tx| s.sync_host(s.hosts[0].id, tx));
+        let key = format!("pane:{block}");
+        let mut widths = Vec::new();
+        for _ in 0..12 {
+            rt.frame(1. / 60.);
+            let [x, y, w, h] = rect(&rt, &key);
+            widths.push(w);
+            // Probe just inside the moving edge, away from the split handle.
+            let px = if block == "block:b" {
+                x + w - 10.
+            } else {
+                x + 10.
+            };
+            let py = y + h / 2.;
+            let drawn = rt.element_at_in(&key, px, py).unwrap();
+            assert_eq!(rt.element_at_in("panes", px, py).unwrap(), drawn);
+        }
+        widths
+    };
+    let left = restore("block:b");
+    let right = restore("block:c");
+    assert!(left[0] > left[11]);
+    assert!(left.iter().zip(right).all(|(a, b)| close(*a, b)));
+}
+
+#[test]
+fn animation_sidebar_moves_the_rail_both_panes_and_divider_together() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    ws.settings.interface.animation = AnimationStyle::Natural;
+    let (mut rt, _) = server_runtime(ws, "block:c");
+    settle(&mut rt);
+    let original = rect(&rt, "pane:block:c");
+    let left = rect(&rt, "pane:block:b")[0];
+    let inset = rect(&rt, "grid:block:c")[0] - original[0];
+    let mut last = original[0];
+    for open in [true, false] {
+        rt.update(|s, tx| {
+            s.toggle_sidebar();
+            tx.animated();
+        });
+        for i in 0..60 {
+            rt.frame(1. / 60.);
+            let a = rect(&rt, "pane:block:b");
+            let b = rect(&rt, "pane:block:c");
+            let divider = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("divider:")))
+                .unwrap()
+                .rect;
+            assert!(close(
+                divider[0] + divider[2] / 2.,
+                (a[0] + a[2] + b[0]) / 2.
+            ));
+            assert!(close(b[0] + inset, rect(&rt, "grid:block:c")[0]));
+            assert!(close(a[2], b[2]));
+            if open {
+                let rail = rect(&rt, "sidebar");
+                let edge = rect(&rt, "sidebar-edge");
+                assert!(close(edge[0] + edge[2] / 2., rail[0] + rail[2]));
+                assert!(close(a[0], left + rail[0] + rail[2]));
+                if i == 4 {
+                    assert!(rail[0] < 0. && rail[0] > -rail[2]);
+                }
+            }
+            assert!(if open { b[0] >= last } else { b[0] <= last });
+            last = b[0];
+        }
+    }
+    assert_eq!(rect(&rt, "pane:block:c"), original);
+}
+
+#[test]
+fn animation_swap_and_reattachment_place_the_grid_immediately() {
+    let (ws, _host) = tabbed_workspace("split");
+    let (mut rt, handle) = server_runtime(ws, "block:b");
+    let shared = rt.state.hosts[0].connection.model.clone();
+    settle(&mut rt);
+    for reconnect in [false, true] {
+        let start = rect(&rt, "grid:block:b");
+        {
+            let mut model = shared.lock().unwrap();
+            if reconnect {
+                model.connection_epoch += 1;
+            }
+            let window = &mut model.views.get_mut("s").unwrap().windows[1];
+            let split = window.layers[0]
+                .layout
+                .as_mut()
+                .unwrap()
+                .split
+                .as_mut()
+                .unwrap();
+            std::mem::swap(&mut split.before, &mut split.after);
+        }
+        handle.update(|s, tx| s.sync_host(s.hosts[0].id, tx));
+        rt.frame(1. / 60.);
+        let grid = rect(&rt, "grid:block:b");
+        assert!((start[0] - grid[0]).abs() > 100.);
+        let card = rect(&rt, "pane:block:b");
+        settle(&mut rt);
+        assert_eq!(grid, rect(&rt, "grid:block:b"));
+        assert_eq!(card, rect(&rt, "pane:block:b"));
+    }
+}
+
+#[test]
 fn by_state_is_searchable_and_opens_the_rail_even_at_minimum_width() {
     for size in [(640., 480.), (1024., 700.)] {
         let mut rt = settings_at(SettingsSection::Interface, 1., size);
@@ -950,4 +1256,93 @@ fn working_in_tabs_sits_under_activity_and_needs_it() {
         "a disabled switch does nothing"
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn app_icon_picker_offers_five_icons_and_defaults_to_shell() {
+    use rex_rune::settings::interface::AppIcon;
+    let mut rt = settings_at(SettingsSection::Interface, 1., (1024., 700.));
+    rt.update(|_, tx| tx.scroll_center("app-icons"));
+    settle(&mut rt);
+    assert_eq!(rt.state.settings.interface.app_icon, AppIcon::Shell);
+    let tiles: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.key?.strip_prefix("app-icon-").map(str::to_owned))
+        .collect();
+    assert_eq!(tiles, ["Bright", "Twilight", "Vibe", "Shell", "Spookie"]);
+    let saved = |rt: &Runtime<Workspace>| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap()
+    };
+    click(&mut rt, "app-icon-Vibe");
+    assert_eq!(saved(&rt)["interface"]["app_icon"], "vibe");
+    assert_eq!(
+        relaunch(&rt.state).settings.interface.app_icon,
+        AppIcon::Vibe
+    );
+    press(&mut rt, Key::Right);
+    assert!(focused(&rt).unwrap().contains("app-icon-Shell"));
+    press(&mut rt, Key::Enter);
+    assert!(saved(&rt)["interface"].get("app_icon").is_none());
+    assert_eq!(
+        relaunch(&rt.state).settings.interface.app_icon,
+        AppIcon::Shell
+    );
+
+    // Search Settings highlights the App icon card behind its tiles, and keeps tile focus
+    // when the search mark expires.
+    click(&mut rt, "settings-search");
+    for c in "spookie".chars() {
+        press(&mut rt, Key::Text(c.to_string()));
+    }
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    let found = rect(&rt, "settings-found");
+    let group = rect(&rt, "app-icons");
+    assert!(
+        found[0] >= group[0] - 0.5 && found[1] >= group[1] - 0.5,
+        "{found:?} in {group:?}"
+    );
+    click(&mut rt, "app-icon-Spookie");
+    assert_eq!(rt.state.settings.interface.app_icon, AppIcon::Spookie);
+    let active_focus = focused(&rt).unwrap();
+    assert!(active_focus.contains("app-icon-Spookie"));
+    rt.update(|s, tx| {
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        s.poll_settings(later, tx);
+    });
+    settle(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some(active_focus.as_str()));
+}
+
+#[test]
+fn app_icon_picker_wraps_and_keeps_keyboard_navigation_at_minimum_size() {
+    let mut rt = settings_at(SettingsSection::Interface, 1., (640., 480.));
+    rt.update(|_, tx| tx.scroll_center("app-icons"));
+    settle(&mut rt);
+    let first = rect(&rt, "app-icon-Bright");
+    let second = rect(&rt, "app-icon-Shell");
+    assert!(
+        close(first[0], second[0]) && first[1] + first[3] <= second[1],
+        "{first:?} {second:?}"
+    );
+    click(&mut rt, "app-icon-Vibe");
+    press(&mut rt, Key::Right);
+    assert!(focused(&rt).unwrap().contains("app-icon-Shell"));
+}
+
+#[test]
+fn app_icon_stays_on_default_if_saving_fails() {
+    let mut rt = settings_at(SettingsSection::Interface, 1., (1024., 700.));
+    rt.update(|s, tx| {
+        std::fs::create_dir(&s.settings_path).unwrap();
+        tx.scroll_center("app-icons");
+    });
+    settle(&mut rt);
+    click(&mut rt, "app-icon-Bright");
+    assert_eq!(
+        rt.state.settings.interface.app_icon,
+        rex_rune::settings::interface::AppIcon::Shell
+    );
 }

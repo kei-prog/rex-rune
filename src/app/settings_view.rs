@@ -16,7 +16,7 @@ use super::{
 };
 use rex_rune::settings::{
     NoticePosition, NotificationsConfig, PaneDensity, PaneHeader, TabPosition,
-    interface::{CloseConfirm, InterfaceConfig, ToolbarBehavior, UndoClose},
+    interface::{AnimationStyle, CloseConfirm, InterfaceConfig, ToolbarBehavior, UndoClose},
     workspaces::MAX_WORKSPACES,
 };
 use rune::{El, KeyEvent, PointerButton, ScrollPos, ScrollSpec, Tx, col, el, row, text};
@@ -31,6 +31,12 @@ const PANE_HEADERS: [PaneHeader; 4] = [
     PaneHeader::Always,
     PaneHeader::OnHover,
     PaneHeader::Hidden,
+];
+
+const ANIMATIONS: [AnimationStyle; 3] = [
+    AnimationStyle::Snappy,
+    AnimationStyle::Natural,
+    AnimationStyle::Off,
 ];
 
 const TOOLBARS: [ToolbarBehavior; 3] = [
@@ -250,6 +256,7 @@ fn interface(s: &Workspace) -> El {
     };
     page([
         appearance(s, percent),
+        super::app_icon::picker(s, row_room(s)),
         section(
             "Toolbar",
             [
@@ -404,6 +411,29 @@ fn interface(s: &Workspace) -> El {
             ],
         ),
         section(
+            "Animation",
+            [card([setting_wide(
+                "Animation style",
+                "Natural eases in more gradually. Off keeps only brief fades.",
+                segmented_fixed(
+                    "animation-style",
+                    (3. * each).min(row_room(s)),
+                    &[
+                        Segment::new("Snappy"),
+                        Segment::new("Natural"),
+                        Segment::new("Off"),
+                    ],
+                    ANIMATIONS
+                        .iter()
+                        .position(|style| *style == s.settings.interface.animation),
+                    |s, i, _| {
+                        s.settings.interface.animation = ANIMATIONS[i];
+                        s.save();
+                    },
+                ),
+            )])],
+        ),
+        section(
             "Sidebar and tabs",
             [card([
                 setting(
@@ -469,6 +499,29 @@ fn interface(s: &Workspace) -> El {
                         ][i];
                         s.save();
                     },
+                ),
+                setting(
+                    "Full-colour tab icons",
+                    if s.settings.interface.tab_icon_count == 0 {
+                        "No icons are shown while Show tab icons is 0."
+                    } else if s.settings.interface.tab_icon_color
+                        == rex_rune::settings::interface::TabIconColor::Never
+                    {
+                        "Coloured icons draw each program's full-colour tile once Use colour for tab icons is on."
+                    } else {
+                        "Coloured icons draw each program's full-colour tile instead of a tinted glyph."
+                    },
+                    Switch::new(s.settings.interface.tab_icon_tiles)
+                        .flat()
+                        .label("Full-colour tab icons")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.settings.interface.tab_icon_tiles =
+                                !s.settings.interface.tab_icon_tiles;
+                            s.save();
+                        })
+                        .build(k)
+                        .key("tab-icon-tiles"),
                 ),
                 super::tab_icons::preview(s),
                 setting(

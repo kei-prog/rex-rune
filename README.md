@@ -76,6 +76,35 @@ client, launcher and icons, never the `rex` server.
   `Ctrl Shift Up/Down` moves between shell prompt marks without sending input.
   Ctrl+click (⌘-click) opens http, https, ftp and mailto links with a target
   tooltip, where the platform can.
+- **App links (Linux prototype).** Under **Settings → Terminal → Links**,
+  **Links that open apps** controls Ctrl+click on links such as `ssh://user@host`.
+  **Ask First** shows the actual destination with Cancel focused. **Always Open**
+  skips that prompt. **Never Open** disables app links. Any program, including
+  one on a remote host, can print a link that launches an app on this computer.
+  The desktop portal handles the request and may still ask you to choose an app.
+  Only hierarchical links with a host are supported. SSH links accept a login,
+  host and optional port. These choices leave web, mail, FTP and file links unchanged,
+  and a printed `rex://` link is never handed to the desktop.
+- **Local file links (Linux prototype).** On your personal default Rex socket,
+  Ctrl+click an absolute path or a local `file:` link to review the destination.
+  Quote paths containing spaces or use `%20` in a URI. Cancel has focus.
+  Review the filename and full path. Non-ASCII paths also have an escaped
+  spelling. **Open with…** asks the desktop for an app. Rex Rune blocks
+  symbolic links and requests a folder view for files with any execute bit
+  set or a launcher, installer or script suffix (`.desktop`, `.AppImage`,
+  `.flatpakref`, `.deb`, `.rpm`, `.sh`, `.py`, `.jar` and others). Paths
+  printed by any other host are not links. Trust both the file and the chosen app.
+  The desktop receives a read-only descriptor, but another writer can still
+  change the contents and the app may reopen the path.
+  Both actions can access network mounts. If preparation takes more than
+  ten seconds, Rex Rune sends no open or reveal request to the desktop.
+  Pending filesystem operations may continue and occupy one of four
+  file-action slots until they return.
+  This requires [openat2](https://man7.org/linux/man-pages/man2/openat2.2.html)
+  and the [OpenURI desktop portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html)
+  version 3 or later. If either is unavailable, the action stops.
+  Check the path even inside a local pane. A nested SSH session or container
+  can print a path that refers to a different file on this computer.
 - **Selection and clipboard.** Word and line selection, drag autoscroll, Shift
   selection over mouse-reporting programs, copy on selection, opt-in PRIMARY
   ownership and focused-pane OSC 52 copies that never answer reads.
@@ -116,7 +145,7 @@ client, launcher and icons, never the `rex` server.
   Advanced font settings offer opt-in **Ligatures** for compatible terminal
   fonts while Character spacing is zero.
 - **Layout and interface.** Zoom, independent padding, density, pane outline,
-  header fading, inactive pane fading, focus follows mouse, tab icon count and
+  header fading, inactive pane fading, focus follows mouse, animation style, tab icon count and
   colour, tab fill, toolbar visibility, optional hiding of toolbar buttons, full
   screen, and a Linux borderless window whose Close, Minimize and Maximize
   buttons follow the desktop's button layout and whose corners can be rounded; on macOS the toolbar is the title row

@@ -1,7 +1,9 @@
 //! Settings → Terminal and what its cursor, keyboard and selection settings do in a pane.
 use super::pane_verb_tests::{Camera, app_fonts, framed_terminal, rect};
 use super::*;
-use crate::app::{panel::SettingsSection, select_copy::memory, term};
+use crate::app::{
+    panel::SettingsSection, platform::open::PORTAL_SUPPORTED, select_copy::memory, term,
+};
 use rex_rune::{
     connection::Command,
     settings::terminal::{CursorStyle, LocalEcho, OptionKey, SelectionColor},
@@ -77,6 +79,52 @@ fn choose(rt: &mut Runtime<Workspace>, control: &str, label: &str) {
 }
 
 #[test]
+fn app_link_choices_persist_locally() {
+    if !PORTAL_SUPPORTED {
+        return;
+    }
+    use rex_rune::settings::terminal::AppLinks;
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut ws = workspace();
+    ws.settings_path = dir.path().join("workspace.json");
+    let mut camera = Camera::new();
+    let mut rt =
+        super::pane_verb_tests::studio(ws, (640., 480.), Env::new(true, 2.), camera.is_some());
+    rt.update(|s, tx| {
+        s.perform(Intent::Settings, tx);
+        s.open_section(SettingsSection::Terminal);
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.settings.terminal.links_open_apps,
+        AppLinks::AskFirst
+    );
+    reveal(&mut rt, "links-open-apps");
+    if let Some(camera) = &mut camera {
+        camera.snap(&mut rt, "links-settings");
+        click(&mut rt, "links-open-apps");
+        settle(&mut rt);
+        camera.snap(&mut rt, "links-menu");
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+    }
+    for mode in [
+        AppLinks::AlwaysOpen,
+        AppLinks::NeverOpen,
+        AppLinks::AskFirst,
+    ] {
+        choose(&mut rt, "links-open-apps", mode.name());
+        assert_eq!(
+            Settings::load(&rt.state.settings_path)
+                .unwrap()
+                .terminal
+                .links_open_apps,
+            mode
+        );
+    }
+}
+
+#[test]
 fn the_page_is_headed_cards_in_order_with_a_preview_in_three_of_them() {
     let rt = terminal_settings(|_| {});
     let page = rect(&rt, "settings-scroll:terminal");
@@ -88,20 +136,21 @@ fn the_page_is_headed_cards_in_order_with_a_preview_in_three_of_them() {
         .collect();
     headings.sort_by(|a, b| a.0.total_cmp(&b.0));
     let names: Vec<&str> = headings.iter().map(|(_, name)| name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "Typography",
-            "Layout",
-            "Colours",
-            "Cursor",
-            "Keyboard",
-            "Selection",
-            "Default shell",
-            "Titles",
-            "Path browser"
-        ]
-    );
+    let mut expected = vec![
+        "Typography",
+        "Layout",
+        "Colours",
+        "Cursor",
+        "Keyboard",
+        "Selection",
+        "Default shell",
+        "Titles",
+    ];
+    if PORTAL_SUPPORTED {
+        expected.push("Links");
+    }
+    expected.push("Path browser");
+    assert_eq!(names, expected);
     // Each preview is the first row of its card: under its heading, inside the page, an
     // image to assistive technology and never a control.
     for (key, heading) in [
@@ -1438,7 +1487,13 @@ fn terminal_controls_are_indexed_and_reachable_at_minimum_size() {
                 "Prefer generated titles",
                 "generated-titles",
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(PORTAL_SUPPORTED.then_some((
+            "links",
+            "Links that open apps",
+            "links-open-apps",
+        ))) {
             rt.update(|s, tx| {
                 s.settings_nav.search.text = query.into();
                 s.settings_search_changed();

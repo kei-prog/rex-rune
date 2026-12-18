@@ -17,7 +17,7 @@
   libxrandr,
 }:
 let
-  version = "0.22.2";
+  version = "0.23.0";
   ghosttyArchive = fetchurl {
     url = "https://tip.files.ghostty.org/83fb95624b0439ee660c2679b43b38c8b63769cd/libghostty-vt-source.tar.gz";
     hash = "sha256-7Veum5VYHIjyYU6XbB0/FGwC1EOjwmE5IA653m5kXrQ=";

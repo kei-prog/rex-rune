@@ -4,7 +4,7 @@ pub mod code;
 pub mod file_paths;
 pub mod snapshot;
 
-use crate::links::Link;
+use crate::links::{Link, Target as LinkTarget};
 use crate::terminal::Frame;
 use code::{CodeHintCandidate, extract_code_hint_candidates};
 use file_paths::{ResolvedTarget, classify_uri, detect_all_links_in_lines};
@@ -179,7 +179,7 @@ pub fn detect_target_at(
         raw_cell
     };
     if let Some(link) = frame.link_at(index) {
-        let target = HintTarget::Url(link.uri.clone());
+        let target = HintTarget::Url(link.target.as_str().to_owned());
         return Some((link, target));
     }
     let row = row_idx as u32;
@@ -203,10 +203,9 @@ pub fn detect_target_at(
         while end_col + 1 < cells.len() && cells[end_col + 1].link.as_deref() == Some(raw_uri) {
             end_col += 1;
         }
-        let uri = link_display_uri(&target);
         return Some((
             Link {
-                uri,
+                target: link_target(&target),
                 start: row_idx * cols + start_col,
                 end: row_idx * cols + end_col,
             },
@@ -261,7 +260,7 @@ pub fn detect_target_at(
         let end = last.row as usize * cols + usize::from(end_col);
         return Some((
             Link {
-                uri: link_display_uri(&target),
+                target: link_target(&target),
                 start,
                 end,
             },
@@ -269,6 +268,13 @@ pub fn detect_target_at(
         ));
     }
     None
+}
+
+fn link_target(target: &HintTarget) -> LinkTarget {
+    match target {
+        HintTarget::Url(url) => LinkTarget::Url(url.clone()),
+        _ => LinkTarget::LocalPath(link_display_uri(target)),
+    }
 }
 
 fn link_display_uri(target: &HintTarget) -> String {

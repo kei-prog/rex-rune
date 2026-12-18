@@ -49,9 +49,10 @@ pub(super) mod status {
     use std::sync::{Arc, Mutex, Weak};
     use std::time::Duration;
 
-    use futures_lite::StreamExt;
+    use futures_lite::{FutureExt, StreamExt};
+    use zbus::connection::Builder;
     use zbus::zvariant::{OwnedValue, Value};
-    use zbus::{Connection, Proxy};
+    use zbus::{Connection, Executor, Proxy};
 
     use super::super::Shared;
     use crate::platform::portal;
@@ -63,11 +64,18 @@ pub(super) mod status {
     const SCREEN_READER_PROP: &str = "ScreenReaderEnabled";
     const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
+    /// The errors an `org.a11y.Bus` without a `ScreenReaderEnabled` property answers `Get`
+    /// with (KDE Plasma's says `InvalidArgs: No such property`). They mean "no screen reader",
+    /// not a broken bus.
+    const MISSING_PROPERTY_ERRORS: [&str; 2] =
+        ["org.freedesktop.DBus.Error.InvalidArgs", "org.freedesktop.DBus.Error.UnknownProperty"];
+
     pub(in super::super) const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
     pub(in super::super) const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
     static SCREEN_READER: AtomicBool = AtomicBool::new(false);
     static WATCH_STARTED: AtomicBool = AtomicBool::new(false);
+    static UNRELEASED_REPORTED: AtomicBool = AtomicBool::new(false);
     static LINKS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
     pub(super) fn screen_reader_active() -> bool {
@@ -128,15 +136,50 @@ pub(super) mod status {
         Duration::from_secs(secs).min(MAX_BACKOFF)
     }
 
+    /// How a `Get("org.a11y.Status", "ScreenReaderEnabled")` failed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) enum ReadError {
+        /// The accessibility bus answered, without the property: no screen reader. The
+        /// connection is fine and stays.
+        MissingProperty,
+        /// Any other answer, or none: the connection goes and is made again.
+        Failed,
+    }
+
+    /// Sorts a failed `Get` into a missing property (`InvalidArgs`, `UnknownProperty`) or a
+    /// failure of the bus, the connection or the service.
+    pub(in super::super) fn classify_read_error(error: &zbus::Error) -> ReadError {
+        let missing = match error {
+            zbus::Error::MethodError(name, _, _) => MISSING_PROPERTY_ERRORS.contains(&name.as_str()),
+            zbus::Error::FDO(error) => {
+                matches!(**error, zbus::fdo::Error::InvalidArgs(_) | zbus::fdo::Error::UnknownProperty(_))
+            }
+            _ => false,
+        };
+        if missing { ReadError::MissingProperty } else { ReadError::Failed }
+    }
+
+    /// Resolves the first `Get` on a new connection: `Some(screen_reader_enabled)` keeps the
+    /// connection and watches it, a missing property included (`false`); `None` gives it up.
+    pub(in super::super) fn resolve_initial_read(reply: Result<&Value<'_>, ReadError>) -> Option<bool> {
+        match reply {
+            Ok(value) => Some(decode_screen_reader_reply(value)),
+            Err(ReadError::MissingProperty) => Some(false),
+            Err(ReadError::Failed) => None,
+        }
+    }
+
     /// Resolves a `Get("org.a11y.Status", "ScreenReaderEnabled")` refresh after an invalidation
-    /// signal into `(screen_reader_enabled, should_reconnect)`. Failures and timeouts reset the
-    /// cached state to `false` and request a reconnect so a dead bus never leaves `true` stale.
+    /// signal into `(screen_reader_enabled, should_reconnect)`. A missing property is `false` on
+    /// the same connection. Failures and timeouts reset the cached state to `false` and request a
+    /// reconnect so a dead bus never leaves `true` stale.
     pub(in super::super) fn resolve_invalidation_read(
-        reply: Option<Result<&Value<'_>, ()>>,
+        reply: Option<Result<&Value<'_>, ReadError>>,
     ) -> (bool, bool) {
         match reply {
             Some(Ok(value)) => (decode_screen_reader_reply(value), false),
-            Some(Err(())) | None => (false, true),
+            Some(Err(ReadError::MissingProperty)) => (false, false),
+            Some(Err(ReadError::Failed)) | None => (false, true),
         }
     }
 
@@ -162,81 +205,138 @@ pub(super) mod status {
     async fn run_watch() {
         let mut attempt = 0u32;
         loop {
-            let setup = portal::timeout(RPC_TIMEOUT, async {
-                let conn = Connection::session().await.ok()?;
-                let proxy = zbus::proxy::Builder::<Proxy<'static>>::new(&conn)
-                    .destination(A11Y_BUS_DEST)
-                    .ok()?
-                    .path(A11Y_BUS_PATH)
-                    .ok()?
-                    .interface(DBUS_PROPS_IFACE)
-                    .ok()?
-                    .cache_properties(zbus::proxy::CacheProperties::No)
-                    .build()
-                    .await
-                    .ok()?;
-                // Subscribe before the initial read so a toggle in between is not lost.
-                let changes = proxy.receive_signal("PropertiesChanged").await.ok()?;
-                let initial = proxy
-                    .call::<_, _, OwnedValue>("Get", &(A11Y_STATUS_IFACE, SCREEN_READER_PROP))
-                    .await;
-                let Ok(value) = initial else {
-                    drop(conn.close().await);
-                    return None;
-                };
-                store_and_wake(decode_screen_reader_reply(&value));
-                Some((conn, proxy, changes))
-            })
-            .await
-            .flatten();
-
-            let Some((conn, proxy, mut changes)) = setup else {
-                store_and_wake(false);
-                async_io::Timer::after(reconnect_backoff(attempt)).await;
-                attempt = attempt.saturating_add(1);
-                continue;
+            let watched = match Builder::session() {
+                Ok(builder) => watch_bus(builder, &store_and_wake).await,
+                Err(_) => Watched { attached: false, released: true },
             };
-
-            attempt = 0;
-            while let Some(message) = changes.next().await {
-                let Ok((iface, changed, invalidated)) = message
-                    .body()
-                    .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                else {
-                    continue;
-                };
-                if let Some(enabled) = decode_properties_changed(&iface, &changed) {
-                    store_and_wake(enabled);
-                } else if iface == A11Y_STATUS_IFACE
-                    && invalidated.iter().any(|prop| prop == SCREEN_READER_PROP)
-                {
-                    let reply = portal::timeout(
-                        RPC_TIMEOUT,
-                        proxy.call::<_, _, OwnedValue>(
-                            "Get",
-                            &(A11Y_STATUS_IFACE, SCREEN_READER_PROP),
-                        ),
-                    )
-                    .await;
-                    let mapped = match &reply {
-                        Some(Ok(val)) => Some(Ok(&**val)),
-                        Some(Err(_)) => Some(Err(())),
-                        None => None,
-                    };
-                    let (enabled, reconnect) = resolve_invalidation_read(mapped);
-                    store_and_wake(enabled);
-                    if reconnect {
-                        break;
-                    }
-                }
+            if !watched.released && !UNRELEASED_REPORTED.swap(true, Ordering::Relaxed) {
+                eprintln!("rune: the screen reader watcher could not release its D-Bus connection");
             }
-
-            // Signal stream terminated or invalidation read failed: clear any stale `true` and
-            // reconnect with bounded exponential backoff.
+            // No connection, or it ended: clear any stale `true` and reconnect with bounded
+            // exponential backoff.
             store_and_wake(false);
-            drop(portal::timeout(RPC_TIMEOUT, conn.close()).await);
+            if watched.attached {
+                attempt = 0;
+            }
             async_io::Timer::after(reconnect_backoff(attempt)).await;
             attempt = attempt.saturating_add(1);
         }
+    }
+
+    /// How one connection's watch ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) struct Watched {
+        /// It subscribed and read the state, so the next attempt starts its backoff over.
+        pub(in super::super) attached: bool,
+        /// Nothing holds the connection any more and its executor ran dry, so its socket is
+        /// closed: no clone, signal stream, proxy, match-removal task or socket reader is left.
+        pub(in super::super) released: bool,
+    }
+
+    /// Connects with `builder`, subscribes to `PropertiesChanged` on `org.a11y.Bus`, reads
+    /// `ScreenReaderEnabled` and reports every value to `store` until the connection fails, then
+    /// releases it.
+    ///
+    /// The connection runs on an executor this function ticks (`internal_executor(false)`).
+    /// zbus queues a `RemoveMatch` task holding a clone of the connection whenever a signal
+    /// stream or proxy drops, and its own executor thread stops once it runs out of tasks: a
+    /// task queued after that never ran, and its clone kept the socket open for the life of the
+    /// process (#439, one socket per reconnect). Here the queued tasks run while `release` ticks.
+    pub(in super::super) async fn watch_bus(builder: Builder<'static>, store: &impl Fn(bool)) -> Watched {
+        let Some(Ok(conn)) = portal::timeout(RPC_TIMEOUT, builder.internal_executor(false).build()).await else {
+            return Watched { attached: false, released: true };
+        };
+        let executor = conn.executor().clone();
+        let attached = watch_connection(&conn, store).or(tick(&executor)).await;
+        let released = release(conn, &executor).await;
+        Watched { attached, released }
+    }
+
+    /// Runs the connection's tasks (its socket reader, queued match removals) for as long as
+    /// it is polled.
+    async fn tick(executor: &Executor<'static>) -> bool {
+        loop {
+            executor.tick().await;
+        }
+    }
+
+    async fn read_screen_reader(proxy: &Proxy<'_>) -> Result<OwnedValue, ReadError> {
+        proxy
+            .call::<_, _, OwnedValue>("Get", &(A11Y_STATUS_IFACE, SCREEN_READER_PROP))
+            .await
+            .map_err(|error| classify_read_error(&error))
+    }
+
+    /// Watches one connection: true once it attached. The proxy and signal stream go before
+    /// this returns, so `release` finds only the connection itself.
+    async fn watch_connection(conn: &Connection, store: &impl Fn(bool)) -> bool {
+        let setup = portal::timeout(RPC_TIMEOUT, async {
+            let proxy = zbus::proxy::Builder::<Proxy<'static>>::new(conn)
+                .destination(A11Y_BUS_DEST)
+                .ok()?
+                .path(A11Y_BUS_PATH)
+                .ok()?
+                .interface(DBUS_PROPS_IFACE)
+                .ok()?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .ok()?;
+            // Subscribe before the initial read so a toggle in between is not lost.
+            let changes = proxy.receive_signal("PropertiesChanged").await.ok()?;
+            let initial = read_screen_reader(&proxy).await;
+            Some((proxy, changes, initial))
+        })
+        .await
+        .flatten();
+        let Some((proxy, mut changes, initial)) = setup else { return false };
+        let Some(enabled) = resolve_initial_read(initial.as_ref().map(|v| &**v).map_err(|e| *e)) else {
+            drop(changes);
+            drop(proxy);
+            return false;
+        };
+        store(enabled);
+
+        while let Some(message) = changes.next().await {
+            let Ok((iface, changed, invalidated)) = message
+                .body()
+                .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+            else {
+                continue;
+            };
+            if let Some(enabled) = decode_properties_changed(&iface, &changed) {
+                store(enabled);
+            } else if iface == A11Y_STATUS_IFACE
+                && invalidated.iter().any(|prop| prop == SCREEN_READER_PROP)
+            {
+                let reply = portal::timeout(RPC_TIMEOUT, read_screen_reader(&proxy)).await;
+                let (enabled, reconnect) =
+                    resolve_invalidation_read(reply.as_ref().map(|r| r.as_ref().map(|v| &**v).map_err(|e| *e)));
+                store(enabled);
+                if reconnect {
+                    break;
+                }
+            }
+        }
+        drop(changes);
+        drop(proxy);
+        true
+    }
+
+    /// Closes `conn` and runs its executor until every reference to the connection has gone
+    /// and no task is left: true when that happened within `RPC_TIMEOUT`. Closing first makes
+    /// the queued `RemoveMatch` calls and the socket reader end at once, whatever the bus does.
+    async fn release(conn: Connection, executor: &Executor<'static>) -> bool {
+        let drained = async {
+            drop(conn.clone().close().await);
+            conn.graceful_shutdown().or(async {
+                tick(executor).await;
+            })
+            .await;
+            while !executor.is_empty() {
+                executor.tick().await;
+            }
+        };
+        portal::timeout(RPC_TIMEOUT, drained).await.is_some()
     }
 }

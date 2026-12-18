@@ -184,6 +184,8 @@ pub(super) struct Windows {
     pub(super) any_shown: bool,
     /// First startup window creation error when no loop-keeping host stays alive or ever showed.
     pub(super) startup_error: Option<String>,
+    /// Why GPU recovery gave up the window the run ends on (#440), so that it ends with an error.
+    pub(super) gpu_failure: Option<String>,
     /// First panic caught at the macOS `ApplicationHandler` boundary, re-raised after `run_app` returns.
     #[cfg(target_os = "macos")]
     pub(super) panic: panic_trap::PanicTrap,

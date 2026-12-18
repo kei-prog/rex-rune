@@ -1219,7 +1219,7 @@ pub enum HostCommand {
     Close {
         kind: HumanClose,
         payload: Value,
-        /// Session closes without a prompt are only valid on the captured connection.
+        /// When set, the close is only valid on the captured connection.
         epoch: Option<u64>,
         /// How long an API 33+ server holds the close for Undo close; None is
         /// [`DEFAULT_UNDO_CLOSE_SECS`], and 0 asks for no hold on any revision. API 20 to 32

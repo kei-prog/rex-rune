@@ -259,7 +259,7 @@ fn terminal_row(s: &Workspace, t: &Terminal<'_>, now: Instant) -> El {
         &format!("{key}:icon"),
         &icons,
         active,
-        s.settings.interface.tab_icon_color,
+        &s.settings.interface,
         1.,
     )
     .child(

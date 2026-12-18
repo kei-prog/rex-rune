@@ -19,7 +19,7 @@ use exit::{prepare_fast_exit_wayland_with, run_display_close};
 pub(super) use exit::is_error_exit;
 pub(super) use exit::{
     ExitFlags, ExitStep, cleanup_hosts, exiting_hosts, finish_orderly_exiting,
-    finish_wayland_teardown, quit_hosts,
+    finish_wayland_teardown, gpu_failure_ending, quit_hosts,
 };
 
 /// Drains pending `Tx::focus_window(key)` requests across all hosts (including hosts that finished

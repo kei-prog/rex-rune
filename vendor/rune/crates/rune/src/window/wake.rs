@@ -244,6 +244,8 @@ pub(crate) trait AnyHost {
     fn has_shown(&self) -> bool { false }
     /// The error that finished this host when its first window couldn't be created.
     fn take_startup_error(&mut self) -> Option<String> { None }
+    /// Why GPU recovery gave this host's window up, when that finished the host.
+    fn gave_up(&self) -> Option<&str> { None }
     /// The OS is ending the app without Rune asking: run close hooks before the hosts drop.
     fn terminate(&mut self) {}
     /// Whether this live host has `App::on_quit_request` registered (overlays return false).
