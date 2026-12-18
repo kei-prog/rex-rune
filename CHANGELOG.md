@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- **musl and Alpine Linux ([#450](https://github.com/shuv1337/rex-rune/issues/450)).** The install guide no longer calls musl unsupported: the prebuilt downloads still need glibc, and [Building on musl](docs/building.md#musl-alpine-linux) explains how to build Rex Rune from source on Alpine and other musl systems. On a musl build, the release installer's glibc check no longer calls a glibc-only function, so the client compiles there unchanged and Update now explains that releases are built for glibc. Thanks to Alexandru Ungur ([@alexaandru](https://github.com/alexaandru)) for packaging Rex Rune for Alpine ([aports!114108](https://gitlab.alpinelinux.org/alpine/aports/-/merge_requests/114108)) and for the patches.
+
+### Fixed
+
+- **Repeated terminal reports no longer keep the UI thread busy ([#449](https://github.com/shuv1337/rex-rune/issues/449)).** Programs that repeat unchanged OSC 9;4 progress states, foreground process reports, or program status records (or remove absent status records) no longer wake the UI thread when the stored host model does not change. Bells and desktop notifications still wake on every event. Thanks to keisuke yokota ([@kei-prog](https://github.com/kei-prog)) for the report, measurement, and progress fix.
+
 ## 0.23.0 - 2026-12-17
 
 Rex Rune 0.23.0 adds an animation style setting, an app icon picker, opt-in full-colour tab icons, and Float pane and Return pane buttons in pane headers. On Linux, Ctrl+click now handles local file links and app links with clear choices, and Rune no longer leaves screen reader connections open on KDE Plasma or stays running after its last window loses the GPU.

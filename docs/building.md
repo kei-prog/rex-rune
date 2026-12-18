@@ -50,6 +50,27 @@ The repository is also a Nix flake: `nix build .#rex-rune` builds a package with
 the desktop entry and icons, and `nix develop` gives a shell with the toolchain
 and libraries. See [Nix packaging](nix.md).
 
+### musl (Alpine Linux)
+
+Rex Rune builds and runs on musl with the same command and the native libraries
+from [Requirements](#requirements) (on Alpine: `build-base`, `dbus-dev`,
+`fontconfig-dev`, `git`, `libx11-dev`, `libxcb-dev`, `libxcursor-dev`,
+`libxi-dev`, `libxkbcommon-dev`, `libxrandr-dev`, `linux-headers`, `mesa-dev`,
+`pkgconf`, `vulkan-loader-dev`, `wayland-dev` and `zig`). Two things differ from glibc:
+
+- Build with `RUSTFLAGS="-C target-feature=-crt-static"`. Rust links musl
+  programs statically by default, and Rune loads Wayland, xkbcommon and
+  fontconfig at run time, which a static binary cannot do.
+- The pinned `ghostty-vt-sys` build script knows the `x86_64-unknown-linux-musl`
+  and `aarch64-unknown-linux-musl` targets that rustup installs, but not
+  Alpine's own `*-alpine-linux-musl` triples that its packaged Rust builds for.
+  Use rustup's toolchain, or map those two triples to `x86_64-linux-musl` and
+  `aarch64-linux-musl` in that crate's `zig_target` as Alpine's package does.
+  Other architectures have no Zig target there yet.
+
+Alpine's package ([aports!114108](https://gitlab.alpinelinux.org/alpine/aports/-/merge_requests/114108),
+by Alexandru Ungur) is a working example of both.
+
 Known desktop limits: physical Wayland pointer gestures (move, edge resize,
 double-click, window menu), multi-seat Wayland desktops, input methods beyond
 dead-key composition and Plasma Keyboard's reaction to the terminal input

@@ -215,7 +215,16 @@ preferences.
 
 NixOS users should use [Nix](nix.md); prebuilt Linux Nix binaries (`x86_64-linux`
 and `aarch64-linux`) are available from the opt-in `rex-rune` Cachix cache (see
-[Binary cache](nix.md#binary-cache-cachix)). musl is unsupported.
+[Binary cache](nix.md#binary-cache-cachix)).
+
+The prebuilt Linux downloads (tarballs, `.deb`, `.rpm`, pacman packages and
+`install.sh`) are built for glibc 2.39 or newer, and the AppImage for glibc 2.35
+or newer, so they do not run on musl systems such as Alpine Linux. Rex Rune itself
+works fine there: build it from source as described in
+[Building on musl](building.md#musl-alpine-linux), or use your distribution's
+package where one exists (Alpine's is in progress in
+[aports!114108](https://gitlab.alpinelinux.org/alpine/aports/-/merge_requests/114108)).
+Such a build updates through your package manager, not Settings → Updates.
 
 **Pipe-to-shell is trust on first use:** HTTPS and GitHub deliver the script you
 execute. Its detached `install.sh.minisig` can be verified with a separately

@@ -58,6 +58,24 @@ pub fn user_id() -> String {
     unsafe { libc::getuid() }.to_string()
 }
 
+/// The version of glibc this process runs on, such as `2.39`. `None` where the C library is
+/// not glibc (musl on Alpine, macOS), which is what release archives are built against.
+pub fn glibc_version() -> Option<String> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let version = unsafe { libc::gnu_get_libc_version() };
+        if version.is_null() {
+            return None;
+        }
+        let version = unsafe { std::ffi::CStr::from_ptr(version) };
+        version.to_str().ok().map(str::to_owned)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        None
+    }
+}
+
 /// The process umask. Linux reports it without changing it. Elsewhere `umask(2)` can only
 /// set it, so it is set and put back once and remembered: call this at the start of `main`,
 /// before another thread could create a file in that instant.
@@ -119,6 +137,18 @@ mod tests {
         assert!(!exists(pid), "a reaped child is gone");
         assert_eq!(start_time(pid), None);
         assert!(!exists(0) && !exists(u32::MAX));
+    }
+
+    #[test]
+    fn glibc_is_reported_only_where_this_build_links_it() {
+        let version = glibc_version();
+        if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            let version = version.expect("a glibc build knows its glibc");
+            let (major, minor) = version.split_once('.').expect("major.minor");
+            assert!(major.parse::<u32>().is_ok() && minor.parse::<u32>().is_ok());
+        } else {
+            assert_eq!(version, None);
+        }
     }
 
     #[test]
