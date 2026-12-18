@@ -785,6 +785,12 @@ fn binary_version_has_deadline_and_glibc_is_checked_before_install() {
     let error = binary_version(&binary, Duration::from_millis(60)).unwrap_err();
     assert!(error.to_string().contains("timed out"));
     assert!(start.elapsed() < Duration::from_secs(2));
+    if crate::platform::process::glibc_version().is_none() {
+        // musl (Alpine): nothing a glibc archive needs is here, whatever it asks for.
+        let error = check_glibc("2.0").unwrap_err().to_string();
+        assert!(error.contains("package manager"), "{error}");
+        return;
+    }
     assert!(check_glibc("2.0").is_ok());
     assert!(
         check_glibc("999.0")
@@ -1090,7 +1096,8 @@ fn signed_fixture_end_to_end() {
         allow_loopback_http: true,
     };
     let mut phases = Vec::new();
-    install_with(
+    let before = contents(&layout);
+    let installed = install_with(
         &config,
         "99.0.0",
         &layout,
@@ -1106,8 +1113,16 @@ fn signed_fixture_end_to_end() {
                 progress,
             )
         },
-    )
-    .unwrap();
+    );
+    if crate::platform::process::glibc_version().is_none() {
+        // musl: the glibc archive is refused before it is downloaded, and nothing changes.
+        let error = installed.unwrap_err().to_string();
+        assert!(error.contains("package manager"), "{error}");
+        assert!(server.finish().is_err(), "the tarball was never fetched");
+        assert_eq!(contents(&layout), before);
+        return;
+    }
+    installed.unwrap();
     server.finish().unwrap();
     assert_eq!(fs::read(&layout.binary).unwrap(), binary);
     for (path, icon) in layout.destinations()[..3].iter().zip(icons) {

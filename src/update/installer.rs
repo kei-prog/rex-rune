@@ -528,7 +528,10 @@ fn install_with(
 }
 
 fn check_glibc(required: &str) -> Result<()> {
-    let current = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }.to_str()?;
+    let current = crate::platform::process::glibc_version().context(
+        "release archives are built for glibc and this system uses another C library. Update Rex with your package manager or build it from source",
+    )?;
+    let current = current.as_str();
     let parse = |version: &str| -> Result<(u32, u32)> {
         let (major, minor) = version.split_once('.').context("invalid glibc version")?;
         Ok((major.parse()?, minor.parse()?))
