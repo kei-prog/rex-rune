@@ -199,3 +199,47 @@ async fn host_loop_delivers_the_final_hidden_title_without_another_event() {
     drop(host);
     assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
 }
+
+#[test]
+fn a_repeated_progress_report_does_not_wake_the_host() {
+    use activity::{BlockEvent::Progress, TerminalProgress::*};
+    // Count every attempted wake, even when the consumer hasn't taken the previous one.
+    let (sender, wakes) = flume::unbounded();
+    let shared = Shared {
+        dial: Default::default(),
+        wake: title_wake::HostWake::new(sender),
+        model: Default::default(),
+    };
+    let count = || wakes.drain().count();
+    let report = |progress| shared.block_event(SESSION, "front".into(), Progress(progress));
+    let shown = || shared.model.lock().unwrap().progress.get("front").copied();
+
+    report(None);
+    assert_eq!(count(), 0, "removing a report that was never made");
+    report(Some(Indeterminate));
+    assert_eq!((count(), shown()), (1, Some(Indeterminate)));
+    // A program's keep-alive: the same report, many times a second.
+    for _ in 0..50 {
+        report(Some(Indeterminate));
+    }
+    assert_eq!((count(), shown()), (0, Some(Indeterminate)));
+
+    report(Some(Set(Some(40))));
+    assert_eq!((count(), shown()), (1, Some(Set(Some(40)))));
+    report(Some(Set(Some(40))));
+    assert_eq!(count(), 0, "the same percentage again");
+    report(Some(Set(Some(41))));
+    assert_eq!((count(), shown()), (1, Some(Set(Some(41)))));
+    report(Some(Paused(Some(41))));
+    assert_eq!((count(), shown()), (1, Some(Paused(Some(41)))));
+
+    report(None);
+    assert_eq!((count(), shown()), (1, None));
+    report(None);
+    assert_eq!(count(), 0, "already removed");
+
+    // Another pane reporting the same thing is still news.
+    shared.block_event(SESSION, "back".into(), Progress(Some(Indeterminate)));
+    report(Some(Indeterminate));
+    assert_eq!(count(), 2);
+}
