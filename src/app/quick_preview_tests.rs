@@ -278,7 +278,7 @@ fn ctrl_click_routes_local_file_and_rejects_disallowed_osc8_scheme() {
         .state
         .terminal_target_at(&key, 5.5 * cell.0, 0.5 * cell.1, cell)
         .expect("local file target under Ctrl+click");
-    assert!(link.uri.contains("notes.md:12:4"));
+    assert!(link.target.as_str().contains("notes.md:12:4"));
     rt.update(|s, tx| s.open_clicked_target(key.clone(), target, tx));
     assert_eq!(rt.state.quick_preview.spawned.len(), 1);
     let clicked = &rt.state.quick_preview.spawned[0];
@@ -437,5 +437,100 @@ fn remote_quick_preview_opener_failure_drops_staging_directory_immediately() {
     assert!(
         rt.state.download_rows().is_empty(),
         "transient quick-preview transfers must not appear in saved download rows"
+    );
+}
+
+#[test]
+fn ctrl_click_routes_preview_files_and_falls_back_to_upstream_app_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes.md");
+    std::fs::write(&file, "# notes").unwrap();
+    let abs = std::fs::canonicalize(&file).unwrap();
+
+    let (mut ws, _host) = tabbed_workspace("single");
+    ws.home.endpoint = ws.settings.hosts[0].endpoint.clone();
+    ws.settings.quick_preview_command = vec!["/usr/local/bin/quick-web-preview".into()];
+    ws.hosts[0].model.places.insert(
+        "block:a".into(),
+        Place {
+            cwd: Some(dir.path().display().to_string()),
+            ..Place::default()
+        },
+    );
+    let output = format!(
+        "./notes.md:12:4\r\nssh://demo@example.invalid\r\n{}\r\n",
+        abs.display()
+    );
+    let _rx = attach_pane(&mut ws, "block:a", 120, 6, &output);
+    let mut rt = runtime_at(ws, (1024., 700.));
+    rt.on_key = Some(crate::app::input::on_window_key);
+    rt.frame(1. / 60.);
+    rt.frame(1. / 60.);
+
+    let grid = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("grid:block:a"))
+        .expect("grid rect")
+        .rect;
+    let cell = rt.state.metrics().cell;
+    let ctrl_click = |rt: &mut Runtime<Workspace>, row: f32| {
+        let (x, y) = (grid[0] + 1.5 * cell.0, grid[1] + (row + 0.5) * cell.1);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+            ctrl: true,
+            ..Mods::default()
+        }));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(1. / 60.);
+        rt.frame(1. / 60.);
+    };
+
+    // 1. With quick_preview_command set, Ctrl+click on a relative file launches quick preview.
+    ctrl_click(&mut rt, 0.);
+    assert!(rt.state.panel.is_none());
+    assert_eq!(rt.state.quick_preview.spawned.len(), 1);
+    assert_eq!(
+        std::fs::canonicalize(&rt.state.quick_preview.spawned[0].target).unwrap(),
+        abs
+    );
+    assert_eq!(
+        (
+            rt.state.quick_preview.spawned[0].line,
+            rt.state.quick_preview.spawned[0].col
+        ),
+        (Some(12), Some(4))
+    );
+
+    if !crate::app::platform::open::PORTAL_SUPPORTED {
+        return;
+    }
+
+    // 2. App links (ssh://) fall back to the upstream confirmation dialog.
+    ctrl_click(&mut rt, 1.);
+    assert!(rt.state.panel.is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("ssh://demo@example.invalid"))
+    );
+    assert!(rt.state.opened_links.is_empty());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1. / 60.);
+    assert!(rt.state.panel.is_none());
+
+    // 3. With quick_preview_command cleared, local absolute paths use the upstream portal dialog.
+    rt.update(|s, _| s.settings.quick_preview_command.clear());
+    ctrl_click(&mut rt, 2.);
+    assert_eq!(rt.state.quick_preview.spawned.len(), 1);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("reveal-file"))
     );
 }

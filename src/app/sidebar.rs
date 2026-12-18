@@ -13,9 +13,7 @@ use super::{
     workspace::Workspace,
 };
 use rex_rune::{connection::HostCommand, settings::HostFilter};
-use rune::{
-    Cursor, Cx, Edge, El, PointerButton, ScrollSpec, SpringPair, Transition, Tx, col, el, row, text,
-};
+use rune::{Cursor, Cx, Edge, El, PointerButton, ScrollSpec, Transition, Tx, col, el, row, text};
 
 const HOST_ROW: f32 = 28.;
 const SESSION_ROW: f32 = 32.;
@@ -31,6 +29,22 @@ fn max_width(s: &Workspace) -> f32 {
 
 pub(super) fn width(s: &Workspace) -> f32 {
     s.sidebar.width().min(max_width(s))
+}
+
+impl Workspace {
+    /// Pane rectangles are computed before Rune reports the new flex layout. Apply the
+    /// sidebar inset to the last measured row now so splits never use the previous width.
+    pub(super) fn layout_sidebar(&mut self) {
+        let [x, y, w, h] = self.slots.area;
+        let left = if self.sidebar.is_open() {
+            width(self)
+        } else {
+            0.
+        };
+        if w > 0. && x != left {
+            self.on_workspace_layout([left, y, (x + w - left).max(0.), h]);
+        }
+    }
 }
 
 /// A host heads its sessions, or has a terminal count in Machines.
@@ -376,8 +390,9 @@ pub(super) fn current_fill(id: &'static str) -> El {
         .border(1., border_strong())
         .inert()
         .matched(id)
+        .matched_in_place()
         .transition(no_presence())
-        .motion(SNAPPY)
+        .motion(chrome_motion())
 }
 
 /// The Workspaces group at the top of the list.
@@ -691,7 +706,7 @@ fn window_row(
         &format!("sidebar-tab-icon:{index}:{session}:{id}"),
         &icons,
         active,
-        s.settings.interface.tab_icon_color,
+        &s.settings.interface,
         if model.connected { 1. } else { 0.65 },
     )
     .child(
@@ -1102,11 +1117,12 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 .pr(6.),
             ),
     );
-    let mut rail = col().key("sidebar").w(width).h_full().transition(
-        Transition::move_edge(Edge::Leading)
-            .combined(Transition::opacity())
-            .springs(SpringPair::new(SNAPPY, SNAPPY)),
-    );
+    let mut rail = col()
+        .key("sidebar")
+        .w(width)
+        .h_full()
+        .motion(STILL)
+        .transition(Transition::move_edge(Edge::Leading).springs(chrome_pair()));
     if !translucent {
         rail = rail.fill(rgb(p.surface_rail));
     } else if p.surface_rail != p.ground {
@@ -1130,7 +1146,12 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
 /// The sidebar's resize edge, in the gutter beside it.
 pub fn sidebar_edge(s: &Workspace) -> El {
     divider_handle(
-        el().key("sidebar-edge").w(10.).mx(-5.).h_full(),
+        el().key("sidebar-edge")
+            .w(10.)
+            .mx(-5.)
+            .h_full()
+            .motion(STILL)
+            .transition(Transition::offset(-width(s), 0.).springs(chrome_pair())),
         true,
         s.sidebar_drag_start.is_some(),
         false,
@@ -1147,6 +1168,7 @@ pub fn sidebar_edge(s: &Workspace) -> El {
         if saved > limit && (next >= limit || s.sidebar.width() >= limit) {
             s.sidebar.set_width(saved);
         }
+        s.layout_sidebar();
         tx.instant();
         if d.phase == rune::Phase::Up {
             s.sidebar_drag_start = None;
@@ -1155,6 +1177,7 @@ pub fn sidebar_edge(s: &Workspace) -> El {
     })
     .on_double_press(|s: &mut Workspace| {
         s.sidebar.reset_width();
+        s.layout_sidebar();
         s.save();
     })
 }

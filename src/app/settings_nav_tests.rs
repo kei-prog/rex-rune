@@ -459,6 +459,7 @@ fn search_reads_the_rows_the_pages_are_built_from() {
         ("font size", "Font size", "Terminal"),
         ("zoom", "Interface zoom", "Interface"),
         ("toolbar", "Toolbar visibility", "Interface"),
+        ("twilight", "App icon", "Interface"),
         ("download folder", "Download folder", "Interface"),
         ("client label", "Client label", "Remote Hosts"),
         (
@@ -750,14 +751,6 @@ fn settings_navigation_draws_at_normal_and_minimum_size() {
     };
     let dir = std::path::PathBuf::from(dir);
     let gpu = rune::render::Gpu::headless();
-    let (loaded, ready) = std::sync::mpsc::channel();
-    let images = rune::ImageCache::new(std::sync::Arc::new(move || {
-        let _ = loaded.send(());
-    }));
-    let logo = images.load(crate::app::APP_ICON);
-    ready
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
     for (name, scale, size) in [
         ("normal", 1., (1024., 700.)),
         ("minimum", 1., (640., 480.)),
@@ -767,13 +760,13 @@ fn settings_navigation_draws_at_normal_and_minimum_size() {
         ws.settings.ui_scale = scale;
         ws.perform(Intent::Settings, &mut rune::Tx::default());
         let mut rt = crate::app::fonts::test_runtime(ws, view, size, Env::new(true, 2.));
-        rt.state.logo = Some(logo.clone());
         rt.on_key = Some(crate::app::input::on_key);
         // Each runtime owns a different atlas and set of resident render caches.
         let mut painter = rune::render::Renderer::new(&gpu.device, rune::render::OFFSCREEN_FORMAT);
         settle(&mut rt);
         for capture in [
             "interface",
+            "app-icon",
             "notifications",
             "search",
             "found",
@@ -782,6 +775,7 @@ fn settings_navigation_draws_at_normal_and_minimum_size() {
             "shortcuts",
         ] {
             match capture {
+                "app-icon" => rt.update(|_, tx| tx.scroll_center("app-icons")),
                 "notifications" => click(&mut rt, "settings-section:notifications"),
                 "search" => {
                     click(&mut rt, "settings-search");

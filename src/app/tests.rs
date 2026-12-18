@@ -941,6 +941,9 @@ fn tabs_and_splits_start_the_right_hosts_shell() {
     ws.term_theme = Some(rex_rune::terminal_theme::TerminalTheme::midnight());
     let target = super::panel::PaneTarget {
         host: 1,
+        host_id: ws.hosts[1].id,
+        epoch: ws.hosts[1].model.connection_epoch,
+        window: Some("w".into()),
         session: "b".into(),
         block: "block:1".into(),
         label: "shell".into(),
@@ -1888,6 +1891,35 @@ fn zoom_in_a_query_keeps_text_and_small_windows_keep_their_layout_floor() {
     assert_eq!(focused(&rt), focus);
     assert!((rt.state.area[2] - 640.).abs() < 1.);
     std::fs::remove_file(&rt.state.settings_path).unwrap();
+}
+
+/// A live grid and a window event queue for testing server-driven layout updates.
+fn server_runtime(
+    mut ws: Workspace,
+    block: &str,
+) -> (Runtime<Workspace>, rune::AppHandle<Workspace>) {
+    let (sender, _terminal) = flume::unbounded();
+    pane_verb_tests::framed_terminal(&mut ws, block, &sender, b"shell");
+    let key = ws.term_key(block);
+    ws.hosts[0]
+        .model
+        .terminals
+        .insert(key.1.clone(), ws.terminals[&key].connection.clone());
+    let shared = ws.hosts[0].connection.model.clone();
+    *shared.lock().unwrap() = ws.hosts[0].model.clone();
+    // Window runtimes require a cause for animation. A bare Runtime doesn't.
+    let size = (1024., 700.);
+    let app = rune::App::new(AppSpec {
+        fonts: rune_theme_opencode::FONTS,
+        families: super::fonts::TEST_FAMILIES,
+        on_key: Some(super::input::on_window_key),
+        poll: Some(super::poll),
+        ..AppSpec::new("Rex", size, placeholder, view)
+    })
+    .with_state(ws);
+    let handle = app.handle();
+    let rt = app.headless_runtime(size, Env::new(true, 1.));
+    (rt, handle)
 }
 
 fn runtime_at(ws: Workspace, size: (f32, f32)) -> Runtime<Workspace> {
@@ -5098,6 +5130,10 @@ fn ssh_start_is_explicit_one_shot_and_defaults_to_not_now() {
     ws.hosts[0].model.ssh_problem = Some(ssh_facts("Linux", 1000, true));
     let commands = capture_host(&mut ws, 0);
     let mut rt = runtime_at(ws, (640., 480.));
+    // Let the empty pane settle at the minimum window size before clicking.
+    for _ in 0..40 {
+        rt.frame(1. / 60.);
+    }
     assert!(has(&rt, "offer-ssh-start"));
     assert!(rt.state.ssh_setup.ran.is_empty());
     click(&mut rt, "offer-ssh-start");

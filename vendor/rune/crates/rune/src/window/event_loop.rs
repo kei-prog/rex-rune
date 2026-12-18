@@ -328,7 +328,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let mut windows = Windows {
         factory: Some(factory), args, proxy, hosts: Vec::new(), gpu: Rc::default(),
         retired_gpus: super::retire::RetireSet::default(),
-        any_shown: false, startup_error: None,
+        any_shown: false, startup_error: None, gpu_failure: None,
         #[cfg(target_os = "macos")]
         panic: super::panic_trap::PanicTrap::default(),
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -409,7 +409,8 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let display_error = windows.display_error.take();
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     let display_error: Option<String> = None;
-    let startup_error = windows.startup_error.take();
+    // A run that ended on a window its GPU gave up (#440) returns that as its error.
+    let startup_error = windows.startup_error.take().or_else(|| windows.gpu_failure.take());
     #[cfg(target_os = "macos")]
     let panic = windows.panic.take();
     #[cfg(not(target_os = "macos"))]

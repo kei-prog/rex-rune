@@ -301,6 +301,9 @@ pub enum SessionAction {
 #[derive(Clone, Debug)]
 pub struct PaneTarget {
     pub host: usize,
+    pub host_id: HostId,
+    pub epoch: u64,
+    pub window: Option<String>,
     pub session: String,
     pub block: String,
     /// The server's label for the pane, which Rename starts from.
@@ -539,6 +542,8 @@ pub enum PanelKind {
     Discover,
     /// Confirm forgetting a saved host; its server and programs are untouched.
     RemoveHost(usize),
+    /// Confirm a local file or app link a terminal printed, against the pane that printed it.
+    OpenLink(super::terminal_links::PendingLink),
     Confirm {
         method: String,
         payload: Value,
@@ -702,6 +707,7 @@ impl Panel {
             | PanelKind::SshAgents
             | PanelKind::Choice(_)
             | PanelKind::Discover
+            | PanelKind::OpenLink(_)
             | PanelKind::RemoveHost(_)
             | PanelKind::Confirm { .. }
             | PanelKind::StartSsh { .. }

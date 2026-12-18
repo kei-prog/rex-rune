@@ -2743,6 +2743,7 @@ fn focus_moves_between_slot_and_pane_without_moving_the_grid() {
 
 #[test]
 fn six_tiled_grids_share_just_the_slot_gaps_and_user_padding() {
+    use super::pane_header_tests::BUTTONS;
     use rex_rune::settings::PaneDensity;
     for (size, compact) in [
         ((2000., 1100.), false),
@@ -2848,29 +2849,29 @@ fn six_tiled_grids_share_just_the_slot_gaps_and_user_padding() {
             };
             let before = geometry(&rt);
             assert_eq!(before.len(), 12);
-            assert_eq!(action_count(&rt), 4);
+            assert_eq!(action_count(&rt), BUTTONS.len());
             let [x, y, ..] = rect(&rt, "pane-header:bottom");
             rt.pointer_move(x + 20., y + 12.);
             frames(&mut rt);
             assert_eq!(
                 action_count(&rt),
-                8,
+                2 * BUTTONS.len(),
                 "only the hovered host reveals its own buttons"
             );
             assert_eq!(geometry(&rt), before);
             rt.pointer_move(x + 20., y + 80.);
             frames(&mut rt);
-            assert_eq!(action_count(&rt), 4);
+            assert_eq!(action_count(&rt), BUTTONS.len());
             rt.update(|s, _| s.toggle_pane_headers());
             frames(&mut rt);
-            assert_eq!(action_count(&rt), 24);
+            assert_eq!(action_count(&rt), 6 * BUTTONS.len());
             assert_eq!(geometry(&rt), before);
             rt.update(|s, tx| {
                 s.toggle_pane_headers();
                 s.focus_slot(SlotId(0), tx);
             });
             frames(&mut rt);
-            assert_eq!(action_count(&rt), 4);
+            assert_eq!(action_count(&rt), BUTTONS.len());
             assert_eq!(geometry(&rt), before);
 
             // Focus the lower pane and hit the first 4 pt of its controls.
@@ -2888,12 +2889,7 @@ fn six_tiled_grids_share_just_the_slot_gaps_and_user_padding() {
                 .into_iter()
                 .filter(|e| e.path.contains("divider:top:bottom") && e.help.is_some() && !e.exiting)
                 .collect();
-            for action in [
-                "pane-split-right",
-                "pane-split-down",
-                "pane-zoom",
-                "pane-close",
-            ] {
+            for action in BUTTONS {
                 let [x, y, w, ..] = rect(&rt, &format!("{action}:bottom"));
                 assert!(bands.iter().any(|band| {
                     let [dx, dy, dw, dh] = band.rect;

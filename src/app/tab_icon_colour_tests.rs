@@ -547,3 +547,243 @@ fn tab_icon_colours_draw() {
     }
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
+
+fn icon_graphic(rt: &Runtime<Workspace>, key: &str) -> rune::ElementInfo {
+    let root = element(rt, key);
+    rt.elements()
+        .into_iter()
+        .find(|e| {
+            !e.exiting && e.path.starts_with(&format!("{}/", root.path)) && e.text_color.is_some()
+        })
+        .unwrap_or_else(|| panic!("no icon below {key}"))
+}
+
+fn assert_tile(rt: &Runtime<Workspace>, key: &str, ctx: &str) {
+    let icon = icon_graphic(rt, key);
+    assert_eq!(icon.rect[2], 17., "expected 17pt tile width ({ctx})");
+    assert_eq!(icon.rect[3], 17., "expected 17pt tile height ({ctx})");
+    assert_eq!(
+        icon.text_color,
+        Some(rune::Color::WHITE),
+        "expected untinted tile ({ctx})"
+    );
+}
+
+fn assert_glyph(rt: &Runtime<Workspace>, key: &str, expected: rune::Color, ctx: &str) {
+    let icon = icon_graphic(rt, key);
+    assert_eq!(icon.rect[2], 13., "expected 13pt glyph width ({ctx})");
+    assert_eq!(icon.rect[3], 13., "expected 13pt glyph height ({ctx})");
+    assert_eq!(icon.text_color, Some(expected), "glyph colour ({ctx})");
+}
+
+#[test]
+fn full_colour_tiles_switch_only_coloured_icons_and_keep_layout_local() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    for sidebar in [false, true] {
+        let (mut ws, host) = tabbed_workspace("split");
+        ws.hosts[0]
+            .model
+            .programs
+            .insert("block:b".into(), "antigravity".into());
+        ws.hosts[0]
+            .model
+            .programs
+            .insert("block:c".into(), "claude".into());
+        ws.hosts[0]
+            .model
+            .programs
+            .insert("block:a".into(), "claude".into());
+        ws.settings.interface.tab_icon_count = 2;
+        ws.settings.vertical_tabs = sidebar;
+        if sidebar {
+            ws.sidebar.toggle();
+        }
+        ws.sync_prefetch();
+        let (sender, sent) = flume::unbounded();
+        framed_terminal(&mut ws, "block:b", &sender, b"unchanged");
+        let mut rt = runtime_at(ws, (1024., 700.));
+        settle(&mut rt);
+        let before: Vec<_> = rt.elements().into_iter().filter(|e| !e.exiting).collect();
+        host.drain();
+        sent.drain();
+
+        for mode in MODES {
+            rt.update(|s, _| {
+                s.settings.interface.tab_icon_color = mode;
+                s.settings.interface.tab_icon_tiles = true;
+            });
+            settle(&mut rt);
+            let after: Vec<_> = rt.elements().into_iter().filter(|e| !e.exiting).collect();
+            assert_eq!(before.len(), after.len());
+            for (a, b) in before.iter().zip(&after) {
+                let is_icon = a.path.contains("tab-icon:") || a.path.contains("pane-icon:");
+                if !is_icon {
+                    assert_eq!(
+                        (&a.path, &a.key, &a.text, a.rect, a.text_color),
+                        (&b.path, &b.key, &b.text, b.rect, b.text_color),
+                        "non-icon {mode:?} sidebar={sidebar} {}",
+                        a.path
+                    );
+                }
+            }
+            for (tab, active, count) in [("split", true, 2usize), ("single", false, 1usize)] {
+                let base = if sidebar {
+                    format!("sidebar-tab-icon:0:s:{tab}")
+                } else {
+                    format!("tab-icon:{tab}")
+                };
+                for i in 0..count {
+                    let key = if i == 0 {
+                        base.clone()
+                    } else {
+                        format!("{base}:{i}")
+                    };
+                    let ctx = format!("{mode:?} sidebar={sidebar} {key}");
+                    if in_color(mode, active, i == 0) {
+                        assert_tile(&rt, &key, &ctx);
+                    } else {
+                        assert_glyph(&rt, &key, rgb(if active { ink() } else { muted() }), &ctx);
+                    }
+                }
+            }
+            // Pane headers follow the same rule.
+            for (block, focused) in [("block:b", true), ("block:c", false)] {
+                let key = format!("pane-icon:{block}");
+                let ctx = format!("{mode:?} sidebar={sidebar} {key}");
+                if in_color(mode, focused, true) {
+                    assert_tile(&rt, &key, &ctx);
+                } else {
+                    assert_glyph(&rt, &key, rgb(if focused { ink() } else { muted() }), &ctx);
+                }
+            }
+            assert!(host.is_empty() && sent.is_empty() && rt.state.claimed.is_empty());
+        }
+        std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+}
+
+#[test]
+fn full_colour_tiles_settings_search_toggle_save_and_preview() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    let (mut ws, host) = tabbed_workspace("single");
+    ws.settings.interface.tab_icon_color = TabIconColor::Always;
+    ws.perform(Intent::Settings, &mut rune::Tx::default());
+    let mut rt = runtime_at(ws, (1024., 700.));
+    rt.update(|s, _| {
+        s.settings_nav.search.text = "Full-colour tab icons".into();
+        s.settings_search_changed();
+    });
+    let hit = &rt.state.settings_nav.hits()[0];
+    assert_eq!(hit.label, "Full-colour tab icons");
+    assert_eq!(hit.page, crate::app::panel::SettingsSection::Interface);
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    host.drain();
+
+    // Off by default: preview draws tinted glyph.
+    assert!(!rt.state.settings.interface.tab_icon_tiles);
+    rt.update(|_, tx| tx.scroll_center("tab-icons-preview"));
+    settle(&mut rt);
+    assert_glyph(
+        &rt,
+        "tab-icons-preview-icon",
+        rgb(shell().tint),
+        "default preview",
+    );
+
+    // Toggle on: persists to disk, survives relaunch, and preview draws full-colour tiles.
+    rt.update(|_, tx| tx.scroll_center("tab-icon-tiles"));
+    settle(&mut rt);
+    click(&mut rt, "tab-icon-tiles");
+    settle(&mut rt);
+    assert!(rt.state.settings.interface.tab_icon_tiles);
+    assert!(
+        Settings::load(&rt.state.settings_path)
+            .unwrap()
+            .interface
+            .tab_icon_tiles
+    );
+    assert!(relaunch(&rt.state).settings.interface.tab_icon_tiles);
+
+    rt.update(|_, tx| tx.scroll_center("tab-icons-preview"));
+    settle(&mut rt);
+    assert_tile(&rt, "tab-icons-preview-icon", "active preview tile");
+    assert_tile(&rt, "tab-icons-preview-inactive", "inactive preview tile");
+
+    // Toggle back off: omits key from workspace.json and restores tinted glyphs.
+    rt.update(|_, tx| tx.scroll_center("tab-icon-tiles"));
+    settle(&mut rt);
+    click(&mut rt, "tab-icon-tiles");
+    settle(&mut rt);
+    assert!(!rt.state.settings.interface.tab_icon_tiles);
+    let disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap();
+    assert!(disk["interface"].get("tab_icon_tiles").is_none());
+    rt.update(|_, tx| tx.scroll_center("tab-icons-preview"));
+    settle(&mut rt);
+    assert_glyph(
+        &rt,
+        "tab-icons-preview-icon",
+        rgb(shell().tint),
+        "restored preview glyph",
+    );
+    assert!(host.is_empty() && rt.state.claimed.is_empty());
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn full_colour_tiles_fade_in_inactive_headers_and_disconnected_sidebar() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    let (mut ws, host) = tabbed_workspace("split");
+    ws.hosts[0]
+        .model
+        .programs
+        .insert("block:b".into(), "antigravity".into());
+    ws.hosts[0]
+        .model
+        .programs
+        .insert("block:c".into(), "claude".into());
+    ws.settings.interface.tab_icon_color = TabIconColor::Always;
+    ws.settings.interface.tab_icon_tiles = true;
+    ws.settings.interface.fade_inactive_pane_headers = true;
+    let (sender, sent) = flume::unbounded();
+    for block in ["block:b", "block:c"] {
+        framed_terminal(&mut ws, block, &sender, b"unchanged");
+    }
+    let mut rt = runtime_at(ws, (1024., 700.));
+    settle(&mut rt);
+    host.drain();
+    sent.drain();
+
+    // Focused pane tile stays opaque; unfocused faded header tile dims to 0.85 and restores on hover.
+    assert_tile(&rt, "pane-icon:block:b", "focused pane tile");
+    assert_eq!(icon_graphic(&rt, "pane-icon:block:b").opacity, 1.);
+    assert_tile(&rt, "pane-icon:block:c", "unfocused pane tile");
+    assert!((icon_graphic(&rt, "pane-icon:block:c").opacity - 0.85).abs() < 0.02);
+
+    let [x, y, w, h] = rect(&rt, "pane-header:block:c");
+    rt.pointer_move(x + w / 2., y + h / 2.);
+    settle(&mut rt);
+    assert!((icon_graphic(&rt, "pane-icon:block:c").opacity - 1.).abs() < 0.02);
+
+    rt.pointer_move(0., 0.);
+    settle(&mut rt);
+    assert!((icon_graphic(&rt, "pane-icon:block:c").opacity - 0.85).abs() < 0.02);
+
+    // Disconnected sidebar tab dims its tile to 0.65.
+    rt.update(|s, _| {
+        s.settings.vertical_tabs = true;
+        s.sidebar.toggle();
+        s.hosts[0].model.connected = false;
+    });
+    settle(&mut rt);
+    assert_tile(
+        &rt,
+        "sidebar-tab-icon:0:s:split",
+        "disconnected sidebar tile",
+    );
+    assert!((icon_graphic(&rt, "sidebar-tab-icon:0:s:split").opacity - 0.65).abs() < 0.02);
+
+    assert!(host.is_empty() && sent.is_empty() && rt.state.claimed.is_empty());
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}

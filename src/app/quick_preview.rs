@@ -1,6 +1,9 @@
 //! External quick-preview routing (`quick_preview_command`) for terminal URLs and local/remote
 //! file paths triggered by keyboard link hints or Ctrl+click.
-use super::workspace::{HostId, Workspace};
+use super::{
+    term::ClickedLink,
+    workspace::{HostId, Workspace},
+};
 use rex_rune::{
     connection::{HostCommand, downloads::Request},
     download::{self, Failure, State as DownloadState, Transfer},
@@ -154,6 +157,29 @@ impl Workspace {
     /// Whether a non-empty `quick_preview_command` is configured.
     pub fn has_quick_preview_command(&self) -> bool {
         self.settings.quick_preview_command().is_some()
+    }
+
+    /// Resolves the Ctrl+hover / Ctrl+click link under `(x, y)` in terminal `key`.
+    /// When `quick_preview_command` is configured, URLs and local/remote file paths
+    /// route through quick preview while other links (such as app URIs) fall back to
+    /// upstream `link_at`. When unset, upstream `link_at` policy applies.
+    pub(super) fn ctrl_link_at(
+        &self,
+        key: &(HostId, String),
+        x: f32,
+        y: f32,
+        cell: (f32, f32),
+        primary: bool,
+    ) -> Option<(usize, Link, ClickedLink)> {
+        if primary
+            && self.has_quick_preview_command()
+            && let Some((index, link, target)) = self.terminal_target_at(key, x, y, cell)
+        {
+            return Some((index, link.clone(), ClickedLink::Preview(link, target)));
+        }
+        let options = self.link_options(key.0, primary);
+        let (index, link) = self.terminals.get(key)?.link_at(x, y, cell, options)?;
+        Some((index, link.clone(), ClickedLink::Link(link)))
     }
 
     /// Detects an openable URL or local/remote file path under `(x, y)` in terminal `key`.

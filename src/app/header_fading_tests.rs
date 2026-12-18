@@ -203,6 +203,7 @@ fn header_fading_matrix_changes_only_names_and_enabled_icons() {
                                             "pane-close:",
                                             "pane-split-right:",
                                             "pane-split-down:",
+                                            "pane-float:",
                                             "pane-zoom:",
                                         ]
                                         .iter()

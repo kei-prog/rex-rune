@@ -694,6 +694,7 @@ impl Host {
             initial_gpu, gpu_pool,
             shown: false,
             startup_error: None,
+            gave_up: None,
             started: false,
             clock: FrameClock::new(crate::time::now()),
             idle: true,

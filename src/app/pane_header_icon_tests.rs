@@ -1,17 +1,11 @@
 //! PN02: every pane header draws its own program's glyph before its name, as Rex for macOS
 //! does, under the same count and colour settings as tabs, without moving the terminal.
+use super::pane_header_tests::BUTTONS;
 use super::pane_verb_tests::{Camera, framed_terminal, rect};
 use super::*;
 use crate::app::{activity::PaneProgram, pane_header, tab_icons, theme::*};
 use rex_rune::settings::interface::TabIconColor;
 use rex_rune::settings::{PaneDensity, PaneHeader};
-
-const BUTTONS: [&str; 4] = [
-    "pane-split-right",
-    "pane-split-down",
-    "pane-zoom",
-    "pane-close",
-];
 
 fn settle(rt: &mut Runtime<Workspace>) {
     for _ in 0..90 {
@@ -61,6 +55,8 @@ fn merged_close_and_split_icons_share_the_same_optical_frame() {
 /// `nvim` and `git` are distinct glyphs, so a header showing its neighbour's would show.
 fn programmes(ws: &mut Workspace) {
     let model = &mut ws.hosts[0].model;
+    model.protocol.api_revision = Some(rex_rune::layers::MIN_API_REVISION);
+    model.views.get_mut("s").unwrap().windows[1].layers[0].layer_id = Some("tiled".into());
     model.programs.insert("block:b".into(), "nvim".into());
     model.programs.insert("block:c".into(), "git".into());
 }
@@ -78,6 +74,28 @@ fn glyph_cells(rt: &Runtime<Workspace>, header: &str) -> usize {
                     .is_some_and(|key| key.starts_with("pane-icon:"))
         })
         .count()
+}
+
+#[test]
+fn pane_header_actions_follow_the_chrome_theme() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    programmes(&mut ws);
+    let mut rt = runtime(ws);
+    settle(&mut rt);
+    let check = |rt: &Runtime<Workspace>| {
+        for name in BUTTONS {
+            let icon = glyph(rt, &format!("{name}:block:b"));
+            assert_eq!(icon.text_color, Some(rgb(muted())), "{name}");
+            assert_eq!(&icon.rect[2..], &[17., 17.], "{name}");
+            assert_eq!(icon.opacity, 1., "{name}");
+        }
+        muted()
+    };
+    let dark = check(&rt);
+    rt.update(|s, tx| s.set_chrome(rex_rune::settings::ChromeTheme::light_default(), tx));
+    settle(&mut rt);
+    assert_ne!(dark, check(&rt));
+    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -449,6 +467,7 @@ fn a_narrow_header_keeps_its_buttons_and_drops_the_glyph() {
     settle(&mut rt);
     let pane = rect(&rt, "pane:block:b");
     assert!(pane[2] < 120., "{pane:?}");
+    assert!(!has(&rt, "pane-float:block:b"));
     assert!(
         !pane_header::glyph_fits(
             pane[2],
@@ -553,6 +572,8 @@ fn an_activity_word_drops_the_glyph_before_it_pushes_close_out() {
             has(&rt, "pane-word:block:b"),
             "{ratio}: the word stays beside the buttons"
         );
+        assert_eq!(has(&rt, "pane-split-right:block:b"), ratio == 0.33);
+        assert!(!has(&rt, "pane-float:block:b"));
         let word = element(&rt, "pane-word:block:b");
         assert_eq!(word.text_cut, ratio == 0.15, "{ratio}: {:?}", word.rect);
         assert!(word.rect[0] + word.rect[2] <= rect(&rt, "pane-actions:block:b")[0]);
@@ -578,7 +599,7 @@ fn an_activity_word_drops_the_glyph_before_it_pushes_close_out() {
 }
 
 /// The reconnecting strip's Retry pill cannot shrink, so the glyph gives way for it too. On a
-/// 640×480 split, test two and four buttons and the point where Offline joins Retry.
+/// 640×480 split, test two and five buttons and the point where Offline joins Retry.
 #[test]
 fn the_reconnecting_strip_drops_the_glyph_before_retry_meets_the_buttons() {
     let _families = rune::text::with_families("Inter", "Inter");
@@ -752,5 +773,11 @@ fn draw(size: (f32, f32), prefix: &str) {
     });
     settle(&mut rt);
     camera.snap(&mut rt, &format!("{prefix}-off"));
+    rt.update(|s, tx| {
+        s.settings.interface.tab_icon_count = 1;
+        s.set_chrome(rex_rune::settings::ChromeTheme::light_default(), tx);
+    });
+    settle(&mut rt);
+    camera.snap(&mut rt, &format!("{prefix}-light"));
     std::fs::remove_file(&rt.state.settings_path).ok();
 }

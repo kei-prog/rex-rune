@@ -45,8 +45,10 @@ pub use process::{fast_exit, fast_exit_hide_after_last, orderly_exit};
 pub use process::exit_deadline;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use process::{
-    end_fast, end_process_with_code, fast_exit_hides_after_last, fast_exit_hook,
+    end_fast, end_process_with_code, fail_exit, fast_exit_hides_after_last, fast_exit_hook,
 };
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use process::exit_code;
 
 /// Why the application was asked to quit or is quitting.
 ///

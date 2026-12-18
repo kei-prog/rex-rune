@@ -252,10 +252,14 @@ fn first_block<'a>(node: &'a ViewLayoutNode, exclude: &str) -> Option<&'a str> {
 /// client's policy is a tiled one in the same window. None when the tiled layer has none.
 pub fn tiled_anchor(window: &Window, block: &str) -> Option<String> {
     let layer = tiled(window)?;
-    if let Some(node) = &layer.layout
-        && let Some(found) = first_block(node, block)
-    {
-        return Some(found.to_owned());
+    if let Some(node) = &layer.layout {
+        // A stale tree must not send a pane to a block in another layer.
+        let found = first_block(node, block)?;
+        return layer
+            .blocks
+            .iter()
+            .any(|b| b.block_id.as_deref() == Some(found))
+            .then(|| found.to_owned());
     }
     // A view without a layout tree still lists the layer's blocks in layout order.
     layer
@@ -528,6 +532,11 @@ mod tests {
         let window = window();
         assert_eq!(tiled_anchor(&window, "f").as_deref(), Some("a"));
         assert_eq!(tiled_anchor(&window, "a").as_deref(), Some("b"));
+        let mut stale = window.clone();
+        stale.layers[0].blocks.remove(0);
+        assert_eq!(tiled_anchor(&stale, "f"), None);
+        stale.layers[0].layout = None;
+        assert_eq!(tiled_anchor(&stale, "f").as_deref(), Some("b"));
         // With no tiled layer, or no block in it, there is nothing to return beside: this
         // client never makes one up.
         let mut empty = window.clone();

@@ -236,6 +236,8 @@ pub(crate) struct Host {
     pub(in crate::window) shown: bool,
     /// Why the first window couldn't be created when this host won't stay alive without one.
     pub(in crate::window) startup_error: Option<String>,
+    /// Why GPU recovery gave this window up, once that finished the host (`finish_given_up`).
+    pub(in crate::window) gave_up: Option<String>,
     pub(in crate::window) started: bool,
     pub(in crate::window) clock: FrameClock,
     pub(in crate::window) idle: bool,

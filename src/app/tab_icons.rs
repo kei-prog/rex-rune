@@ -3,7 +3,7 @@ use super::{
     activity::PaneProgram,
     program_icons::{ProgramIcon, shell},
     theme::*,
-    widgets::program_glyph_hovering,
+    widgets::{program_glyph_hovering, program_tile},
     workspace::Workspace,
 };
 use rex_rune::settings::interface::{InterfaceConfig, TabIconColor};
@@ -52,10 +52,10 @@ pub fn append(
     key: &str,
     icons: &[TabIcon],
     active: bool,
-    mode: TabIconColor,
+    interface: &InterfaceConfig,
     fade: f32,
 ) -> El {
-    each(parent, key, icons, active, mode, fade, false)
+    each(parent, key, icons, active, interface, fade, false)
 }
 
 /// As [`append`], and each glyph returns to its own resting colour while a hover group around
@@ -65,7 +65,7 @@ pub fn append_restoring(
     key: &str,
     icons: &[TabIcon],
     active: bool,
-    mode: TabIconColor,
+    interface: &InterfaceConfig,
     faded: bool,
 ) -> El {
     each(
@@ -73,7 +73,7 @@ pub fn append_restoring(
         key,
         icons,
         active,
-        mode,
+        interface,
         if faded { 0.85 } else { 1. },
         true,
     )
@@ -84,27 +84,40 @@ fn each(
     key: &str,
     icons: &[TabIcon],
     active: bool,
-    mode: TabIconColor,
+    interface: &InterfaceConfig,
     fade: f32,
     restore: bool,
 ) -> El {
+    let mode = interface.tab_icon_color;
     for (index, icon) in icons.iter().enumerate() {
-        let rest = if in_color(mode, active, index == 0) {
-            glyph_tint(icon.icon.tint, palette().dark)
-        } else if active {
-            ink()
-        } else {
-            muted()
-        };
-        let tone = if restore && fade < 1. {
-            if in_color(mode, active, index == 0) {
-                let softened = rex_rune::color::over(rest, card(), fade);
-                rgb(rex_rune::color::readable(softened, popover(), ink(), 3.1))
-            } else {
-                rgb(palette().header_muted_faded)
+        let colored = in_color(mode, active, index == 0);
+        let graphic = if colored && interface.tab_icon_tiles {
+            let mut tile = program_tile(icon.icon, 17.);
+            if restore && fade < 1. {
+                tile = tile.group_opacity(fade, 1.);
+            } else if fade < 1. {
+                tile = tile.opacity(fade);
             }
+            el().size(15., 15.).center().child(tile)
         } else {
-            rgb(rest).alpha(fade)
+            let rest = if colored {
+                glyph_tint(icon.icon.tint, palette().dark)
+            } else if active {
+                ink()
+            } else {
+                muted()
+            };
+            let tone = if restore && fade < 1. {
+                if colored {
+                    let softened = rex_rune::color::over(rest, card(), fade);
+                    rgb(rex_rune::color::readable(softened, popover(), ink(), 3.1))
+                } else {
+                    rgb(palette().header_muted_faded)
+                }
+            } else {
+                rgb(rest).alpha(fade)
+            };
+            program_glyph_hovering(icon.icon, 15., tone, restore.then(|| rgb(rest)))
         };
         let mut cell = el()
             .key(if index == 0 {
@@ -112,12 +125,7 @@ fn each(
             } else {
                 format!("{key}:{index}")
             })
-            .child(program_glyph_hovering(
-                icon.icon,
-                15.,
-                tone,
-                restore.then(|| rgb(rest)),
-            ));
+            .child(graphic);
         if let Some(program) = &icon.program {
             cell = cell.help(program.clone());
         }
@@ -197,7 +205,7 @@ pub fn preview(s: &Workspace) -> El {
             key,
             &icons,
             active,
-            s.settings.interface.tab_icon_color,
+            &s.settings.interface,
             1.,
         )
         .child(

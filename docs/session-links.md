@@ -41,6 +41,10 @@ entry; a desktop picks it up once its MIME cache is refreshed
   it was and says so.
 - **An offline host** is waited for, up to 30 seconds, then the link gives up
   with a notice.
+- **Not from terminal output.** Ctrl+clicking a `rex://` link that a program
+  printed in a pane does nothing: **Links that open apps** never hands the
+  `rex` scheme to the desktop, so a program cannot move this window to another
+  session ([#415](https://github.com/shuv1337/rex-rune/issues/415)).
 - **An open question or form** (a script's prompt, a confirmation, a rename or
   other form) is never dismissed by a link: the link is refused with a notice
   and the dialog keeps what was typed. Menus and lists close.

@@ -45,6 +45,7 @@ rex_install() (
             rm -f -- "$bin/$name" "$data/applications/dev.shuv.$name.desktop" "$data/$name/install.json"
             for size in 32 128 256; do rm -f -- "$data/icons/hicolor/${size}x${size}/apps/dev.shuv.$name.png"; done
         done
+        for icon in bright twilight vibe shell spookie; do rm -f -- "$data/icons/hicolor/scalable/apps/dev.shuv.rex-rune-$icon.svg"; done
         if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$data/applications" ]; then update-desktop-database "$data/applications"; fi
         if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d "$data/icons/hicolor" ]; then gtk-update-icon-cache -f -t "$data/icons/hicolor" >/dev/null 2>&1 || :; fi
         printf '%s\n' 'Removed Rex Rune desktop client user install (rex-rune); preferences and any Rex server (rex) kept.'

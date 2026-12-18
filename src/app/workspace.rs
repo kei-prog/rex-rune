@@ -54,6 +54,31 @@ pub struct HostState {
     pub(super) url_opens: super::remote::UrlOpenRate,
 }
 
+/// The host update arrives after the input that requested it. Give tab highlights
+/// and pane layout changes an animation cause, leaving attachment and drag instant.
+fn animate_host_change(old: &HostModel, new: &HostModel) -> bool {
+    if !old.connected
+        || !new.connected
+        || old.connection_epoch != new.connection_epoch
+        || old.selected != new.selected
+    {
+        return false;
+    }
+    let (Some(a), Some(b)) = (old.window(), new.window()) else {
+        return false;
+    };
+    a.window_id.is_some()
+        && b.window_id.is_some()
+        && (a.window_id != b.window_id
+            || a.zoomed_block_id != b.zoomed_block_id
+            || a.tiled_zoomed_block_id != b.tiled_zoomed_block_id
+            || a.layers.len() != b.layers.len()
+            || a.layers
+                .iter()
+                .zip(&b.layers)
+                .any(|(l, r)| l.state != r.state || l.blocks.len() != r.blocks.len()))
+}
+
 /// How a close is sent. The default is how a confirmed close, or one under Never, always
 /// has been.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,7 +122,6 @@ pub struct Notice {
 }
 
 pub struct Workspace {
-    pub logo: Option<rune::Image>,
     pub images: Option<rune::ImageCache>,
     pub options: Options,
     pub settings: Settings,
@@ -466,7 +490,6 @@ impl Workspace {
         };
         let local_keymap = super::recorder::local_keymap(&settings);
         let mut this = Self {
-            logo: None,
             images: None,
             options,
             settings,
@@ -1064,6 +1087,9 @@ impl Workspace {
         if model.connected {
             // Once connected, a later drop is a failure to show.
             self.end_first_run();
+        }
+        if index == self.active && animate_host_change(&self.hosts[index].model, &model) {
+            tx.animated();
         }
         self.hosts[index].model = model;
         self.publish_tailnet_relay();
@@ -1870,7 +1896,7 @@ impl Workspace {
         None
     }
 
-    pub fn save(&mut self) {
+    pub fn save(&mut self) -> bool {
         self.settings.last_host = self
             .settings
             .hosts
@@ -1882,10 +1908,13 @@ impl Workspace {
             // A host was added, edited or removed, or something was chosen for it.
             self.end_first_run();
         }
-        if let Err(error) = self.settings.save_merged(&self.settings_path) {
-            self.notify(format!("Preferences not saved: {error:#}"));
-        }
+        let result = self.settings.save_merged(&self.settings_path);
         self.sync_prefetch();
+        if let Err(error) = result {
+            self.notify(format!("Preferences not saved: {error:#}"));
+            return false;
+        }
+        true
     }
 
     /// Ask each host for the views of the sessions whose tabs the sidebar lists: those of
@@ -2306,6 +2335,7 @@ impl Workspace {
         self.settings.set_tab_position(position);
         if position != TabPosition::Top {
             self.sidebar.set_open(true);
+            self.layout_sidebar();
         }
         self.save();
     }
@@ -2314,6 +2344,7 @@ impl Workspace {
         self.clear_focus_history_walk();
         self.cancel_rearrange();
         self.sidebar.toggle();
+        self.layout_sidebar();
         self.save();
     }
 
@@ -2926,28 +2957,40 @@ impl Workspace {
 
     pub fn target(&self, block: &str) -> Option<PaneTarget> {
         let model = self.model();
+        let window = model.window()?;
         Some(PaneTarget {
             host: self.active,
+            host_id: self.hosts[self.active].id,
+            epoch: model.connection_epoch,
+            window: window.window_id.clone(),
             session: model.selected.clone()?,
             block: block.into(),
             label: self.block_label(block),
             name: self.pane_name(block),
-            tab: super::activity::tab_name(model, model.window()?, self.generated_titles()),
+            tab: super::activity::tab_name(model, window, self.generated_titles()),
         })
     }
 
     pub fn target_exists(&self, target: &PaneTarget) -> bool {
-        self.hosts[target.host]
-            .model
-            .views
-            .get(&target.session)
-            .is_some_and(|v| {
-                v.windows
-                    .iter()
-                    .flat_map(|w| &w.layers)
-                    .flat_map(|l| &l.blocks)
-                    .any(|b| b.block_id.as_deref() == Some(&target.block))
-            })
+        self.pane_window(target).is_some()
+    }
+
+    /// The tab and connection named by a pane close must still be the ones
+    /// the user saw. The worker checks the same epoch again after queueing.
+    fn send_pane_close(&mut self, target: &PaneTarget, payload: Value, mut hold: Hold) {
+        if !self.hosts.get(target.host).is_some_and(|host| {
+            host.id == target.host_id
+                && host.model.connected
+                && host.model.connection_epoch == target.epoch
+        }) || self
+            .pane_window(target)
+            .is_none_or(|w| w.window_id != target.window)
+        {
+            self.inform("That pane changed. Nothing was closed.");
+            return;
+        }
+        hold.epoch = Some(target.epoch);
+        self.send_close(target.host, HumanClose::Pane, payload, hold);
     }
 
     /// The floating-layer verbs for a captured pane, anchored where the pane menu was: the
@@ -3277,7 +3320,7 @@ impl Workspace {
                 };
                 if let Some(hold) = self.unasked_close(target.host, closing) {
                     self.close_panel(tx);
-                    self.send_close(target.host, HumanClose::Pane, payload, hold);
+                    self.send_pane_close(&target, payload, hold);
                     return;
                 }
                 let title = format!("Close {} in {}?", target.name, target.tab);
@@ -4088,7 +4131,7 @@ impl Workspace {
                         self.confirmed_pane_close(&target, &payload, Hold::default());
                     }
                     Some(target) => {
-                        self.send_close(target.host, HumanClose::Pane, payload, Hold::default());
+                        self.send_pane_close(&target, payload, Hold::default());
                     }
                     None if method == "session.close_window" || method == "block.close" => {
                         if let Some(session) = &self.model().selected {

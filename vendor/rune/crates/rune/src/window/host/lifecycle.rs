@@ -36,6 +36,8 @@ mod transparency;
 pub(in crate::window) use show::flash_applies_in_life;
 
 #[cfg(test)]
+pub(in crate::window) use close::{GiveUpOutcome, GiveUpState, give_up_core};
+#[cfg(test)]
 pub(in crate::window) use close::{quit_cleanup_hook_core, should_ask_quit_consent_on_last_window_close, should_defer_close_for_quit_cleanup, should_park_released_gpu};
 
 /// What `Host::shell` does with the pending shell, user-close, and minimize requests.

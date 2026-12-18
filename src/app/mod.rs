@@ -4,6 +4,7 @@ mod actions;
 mod activity;
 mod activity_chip;
 mod activity_list;
+mod app_icon;
 mod appearance;
 mod bindings;
 mod commands;
@@ -42,6 +43,7 @@ mod server_tailscale;
 mod session_link;
 mod sounds;
 mod tailnet_relay;
+mod terminal_links;
 pub use notify::notify_restart_failure;
 mod host_key;
 mod pair_device;
@@ -101,8 +103,6 @@ use std::time::Duration;
 use theme::*;
 use workspace::Workspace;
 
-const APP_ICON: &[u8] = include_bytes!("../../resources/icons/256x256/apps/dev.shuv.rex-rune.png");
-
 /// The app id windows carry unless `--app-id` names another; the launcher's name and
 /// `StartupWMClass`.
 const APP_ID: &str = "dev.shuv.rex-rune";
@@ -151,8 +151,12 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     let insets = cx.chrome_insets();
     s.window_state
         .set(window_controls::WindowState::of(cx, maximized));
-    // The poll that steps the cursor's blink has no view context to ask.
-    s.cursor_blink.reduced_motion.set(cx.is_reduced_motion());
+    // Only the desktop preference suppresses cursor blinking. Animation style is for chrome.
+    let reduced = cx.system_reduced_motion();
+    s.cursor_blink.reduced_motion.set(reduced);
+    let animation = s.settings.interface.animation;
+    cx.reduced_motion(reduced || animation == rex_rune::settings::interface::AnimationStyle::Off);
+    theme::set_animation(animation);
     if s.unified_title {
         // The title row grows with the interface zoom, and the traffic lights stay centred in it.
         cx.titlebar_height(platform::chrome::TITLE_ROW * scale);
@@ -399,7 +403,13 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let prompts_changed = s.poll_prompts(now, tx);
     let focus_history_changed = s.poll_focus_history(now, tx);
     let link_changed = s.poll_session_link(now, tx);
-    let toolbar_changed = toolbar_reveal::poll(s, clock) | s.poll_cursor_blink(clock, tx);
+    let placement = toolbar_reveal::placement(s);
+    let toolbar_changed = toolbar_reveal::poll(s, clock);
+    if toolbar_changed && toolbar_reveal::placement(s) != placement {
+        // The pointer's reveal delay expires on a poll, after the hover event.
+        tx.animated();
+    }
+    let cursor_changed = s.poll_cursor_blink(clock, tx);
     let mut changed = s.poll_navigation(now, tx)
         || remote_changed
         || updates_changed
@@ -407,6 +417,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || prompts_changed
         || focus_history_changed
         || link_changed
+        || cursor_changed
         || toolbar_changed
         || activity_changed
         || terminals_changed
@@ -563,7 +574,7 @@ pub fn run(
     let fonts = fonts::launch(family, fallbacks);
     // Before any window exists: Rune keeps the first id it is given.
     rune::set_app_id(app_id(options.app_id.as_deref(), &mut std::io::stderr()));
-    if let Err(error) = rune::set_app_icon(APP_ICON) {
+    if let Err(error) = app_icon::set_window_icon(settings.interface.app_icon) {
         eprintln!("Could not load the Rex window icon: {error}");
     }
     Workspace::clean_up_download_leftovers();
@@ -573,9 +584,7 @@ pub fn run(
         fonts: fonts.files,
         families: fonts.families,
         setup: Some(|s: &mut Workspace, wake| {
-            let images = rune::ImageCache::new(wake);
-            s.logo = Some(images.load(APP_ICON));
-            s.images = Some(images);
+            s.images = Some(rune::ImageCache::new(wake));
         }),
         on_key: Some(input::on_window_key),
         poll: Some(poll),

@@ -78,7 +78,7 @@ fn keywords(page: Page, ssh_available: bool) -> &'static str {
         Page::Sub(SubPage::AdvancedFont) => "font leading tracking spacing fallback bold italic",
         Page::Section(section) => match section {
             SettingsSection::Interface => {
-                "appearance layout window scale zoom sidebar tabs downloads colors colours palette"
+                "appearance layout window scale zoom icon sidebar tabs downloads colors colours palette"
             }
             SettingsSection::Server => {
                 "active host connection version build process listeners tailscale tailnet sign in sign out members login pair pairing device qr"
@@ -358,7 +358,7 @@ fn mark() -> El {
         .fill(fill)
         .border(1., outline)
         .inert()
-        .transition(Transition::opacity().springs(SpringPair::new(SNAPPY, POP)))
+        .transition(Transition::opacity().springs(SpringPair::new(chrome_motion(), pop_motion())))
 }
 
 /// What the mark leaves on its row once its time is up: out of flow, empty and inert.

@@ -164,17 +164,7 @@ impl Windows {
             }
             // A window or overlay that closed, or a window/overlay queued this turn,
             // is reconciled before the loop sleeps.
-            if needs_turn_cleanup(
-                this.hosts.iter().flatten().map(|host| TurnCleanupHostFlags {
-                    finished: host.finished(),
-                    pending_overlays: host.has_pending_overlays(),
-                    pending_shared_windows: host.has_pending_shared_windows(),
-                    pending_focus_window: host.has_pending_focus_window(),
-                }),
-                crate::windows::has_opened(),
-                crate::quit::cleanup::has_pending_quit(),
-                this.needs_wayland_flash_cleanup(),
-            ) {
+            if this.turn_needs_cleanup() {
                 this.cleanup(event_loop);
             }
             this.poll_quit_cleanup(event_loop);
@@ -213,7 +203,9 @@ impl Windows {
             if !event_loop.exiting() && !this.retired_gpus.is_empty() {
                 this.retired_gpus.poll_due(now);
             }
-            if !event_loop.exiting() && this.hosts.iter().flatten().any(|host| host.has_pending_focus_window()) {
+            // `turn_ends` paints, and a paint whose GPU surface recovery gives up can finish its
+            // window or queue a quit (#440): reconciled now, not after the loop has gone to sleep.
+            if !event_loop.exiting() && this.turn_needs_cleanup() {
                 this.cleanup(event_loop);
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -409,6 +401,38 @@ impl Windows {
             },
         );
     }
+}
+
+impl Windows {
+    /// Whether the turn must run `cleanup` before the loop sleeps (`hosts_need_turn_cleanup`).
+    fn turn_needs_cleanup(&self) -> bool {
+        hosts_need_turn_cleanup(
+            &self.hosts,
+            crate::windows::has_opened(),
+            crate::quit::cleanup::has_pending_quit(),
+            self.needs_wayland_flash_cleanup(),
+        )
+    }
+}
+
+/// `needs_turn_cleanup` over `hosts` as they are now.
+pub(super) fn hosts_need_turn_cleanup(
+    hosts: &[Option<Box<dyn AnyHost>>],
+    has_opened: bool,
+    has_pending_quit: bool,
+    needs_wayland_flash_cleanup: bool,
+) -> bool {
+    needs_turn_cleanup(
+        hosts.iter().flatten().map(|host| TurnCleanupHostFlags {
+            finished: host.finished(),
+            pending_overlays: host.has_pending_overlays(),
+            pending_shared_windows: host.has_pending_shared_windows(),
+            pending_focus_window: host.has_pending_focus_window(),
+        }),
+        has_opened,
+        has_pending_quit,
+        needs_wayland_flash_cleanup,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

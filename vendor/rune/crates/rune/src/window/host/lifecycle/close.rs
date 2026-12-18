@@ -321,6 +321,40 @@ impl Host {
         self.app.close_shared();
     }
 
+    /// What a window whose GPU surface was given up (`Host::give_up_surface`) does after it
+    /// left the screen and let its window, device and surface go (`give_up_core`): a
+    /// `keep_running` host stays, hidden, with `window_error` for the app to reopen it; any other
+    /// finishes as a closed window does, so a run whose last window it was ends (#440) instead
+    /// of staying alive with nothing on screen.
+    pub(in crate::window) fn finish_given_up(&mut self, reason: &str) {
+        if self.life.finished() {
+            return;
+        }
+        let outcome = give_up_core(
+            GiveUpState {
+                life: &mut self.life,
+                keep_running: self.keep_running,
+                closed_for_quit_cleanup: &mut self.closed_for_quit_cleanup,
+                shared: &self.shared,
+                native_handle: &self.native_handle,
+                app: &mut *self.app,
+                clipboard: &mut self.clipboard,
+            },
+            reason,
+        );
+        let GiveUpOutcome::Finished { quit_after } = outcome else { return };
+        self.recover_wake.disconnect();
+        self.gave_up = Some(reason.to_owned());
+        self.finish_host();
+        if self.keeps_loop {
+            crate::quit::cleanup::on_main_host_finished();
+        }
+        // No event loop here: a quit `on_close` asked for runs from the loop's cleanup turn.
+        if let Some(after) = quit_after {
+            crate::quit::cleanup::queue_pending_quit(after, crate::QuitReason::User, true);
+        }
+    }
+
     /// Creates the native window. On failed initial creation, finishes the host (running
     /// `on_open_failed` then `on_close` once, freeing its key, and closing its handles) unless
     /// this is a startup `keep_running` / `windowless` host or a window that already showed.
@@ -673,6 +707,55 @@ pub(in crate::window) fn finish_destroyed_core(
         state.native_handle.set_shown(false);
         DestroyedOutcome::KeptRunning { quit_after }
     }
+}
+
+/// Host fields updated by [`give_up_core`] once recovery gave up a window's GPU surface.
+pub(in crate::window) struct GiveUpState<'a> {
+    pub(in crate::window) life: &'a mut Life,
+    pub(in crate::window) keep_running: bool,
+    pub(in crate::window) closed_for_quit_cleanup: &'a mut bool,
+    pub(in crate::window) shared: &'a crate::app::SharedCore,
+    pub(in crate::window) native_handle: &'a crate::window::WindowHandle,
+    pub(in crate::window) app: &'a mut dyn WindowApp,
+    pub(in crate::window) clipboard: &'a mut crate::clipboard::Client,
+}
+
+/// What [`give_up_core`] did to the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum GiveUpOutcome {
+    /// `keep_running`: hidden, with `window_error`, for the app to open again.
+    KeptRunning,
+    /// Closed for good, with any `Tx::quit` / `Tx::relaunch` its `on_close` asked for.
+    Finished { quit_after: Option<crate::quit::After> },
+}
+
+/// Completes giving up a window's GPU surface without touching platform handles, after the
+/// window left the screen (`stop_showing`, `wind_down`) and its window, device and surface went.
+///
+/// Sets `window_error` to `reason`. A `keep_running` host (including `windowless`) stays, hidden,
+/// so the app can `open` it again. Any other finishes as its close would: `on_close` runs once
+/// and its clipboard writes flush, the handle closes with `reason` as its failure and its key is
+/// freed. Once no window keeping the loop is left the run ends, instead of a process with no
+/// window staying alive (#440).
+pub(in crate::window) fn give_up_core(state: GiveUpState<'_>, reason: &str) -> GiveUpOutcome {
+    if state.life.finished() {
+        return GiveUpOutcome::Finished { quit_after: None };
+    }
+    state.shared.set_window_error(Some(reason.to_owned()));
+    if state.keep_running {
+        return GiveUpOutcome::KeptRunning;
+    }
+    if !*state.closed_for_quit_cleanup {
+        *state.closed_for_quit_cleanup = true;
+        state.app.rt_mut().cancel_pending_pastes();
+        state.app.run_on_close();
+        state.clipboard.flush_core(state.app.rt_mut());
+    }
+    let quit_after = state.app.rt_mut().shell_request.take().and_then(Shell::after);
+    state.life.finish();
+    state.native_handle.mark_closed(Some(reason.to_owned()));
+    state.app.close_shared();
+    GiveUpOutcome::Finished { quit_after }
 }
 
 #[cfg(test)]

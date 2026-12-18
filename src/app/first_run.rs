@@ -65,7 +65,7 @@ impl Workspace {
                 .px(12.)
                 .gap(12.)
                 .items_center()
-                .children(self.logo.is_some().then(|| app_logo(self, 44.)))
+                .child(app_logo(self, 44.))
                 .child(
                     text(TITLE)
                         .key("empty-title")

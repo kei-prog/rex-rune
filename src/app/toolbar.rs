@@ -5,6 +5,7 @@
 //! Tooltips name each control's shortcut from the effective keymap (`keycaps.rs`), never from a
 //! literal.
 use super::{
+    pane_header::{FULL_BUTTONS, action_width},
     panel::Intent,
     tab_rail,
     theme::*,
@@ -150,7 +151,7 @@ fn over(s: &Workspace, split: bool) -> f32 {
             102.
         }),
         divider.then_some(7.),
-        merged.then_some(super::pane_header::action_width(4)),
+        merged.then_some(action_width(FULL_BUTTONS)),
         (merged && super::title_row::has_strip(s)).then_some(64.),
     ];
     let drawn = parts.iter().flatten();
@@ -225,10 +226,10 @@ pub(super) fn shortfall(s: &Workspace) -> Budget {
         } else {
             GAP
         },
-        // Compact actions remove two pane buttons and the divider. Retry,
+        // Compact actions remove three pane buttons and the divider. Retry,
         // when present, also moves out of the title row.
         title_shortfall: (left
-            - (super::pane_header::action_width(4) - super::pane_header::action_width(2))
+            - (action_width(FULL_BUTTONS) - action_width(2))
             - 7.
             - GAP
             - if s.unified_title && super::title_row::has_strip(s) {
@@ -383,10 +384,17 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             .on_secondary_press(move |s: &mut Workspace, p, _| {
                 s.pin_menu(menu.clone(), (p.x, p.y));
             })
-            .children(
-                (active && translucent)
-                    .then(|| super::theme::see_through(p.surface_active_tab, 8., 1.)),
-            )
+            .children(active.then(|| {
+                // A stale session view can show both a pin and its regular tab
+                // as selected after a transfer. Only the current handle moves.
+                if s.model().selected.as_deref().is_some_and(|session| {
+                    s.shown_pin_index(s.active, session, &pin.window) == Some(index)
+                }) {
+                    tab_rail::selection(s, None)
+                } else {
+                    tab_rail::selection_fill(s, 8.)
+                }
+            }))
             .child(host_glyph(
                 s,
                 format!("pinned-host:{index}"),
@@ -407,11 +415,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
                     .shrink(),
             );
         if active {
-            item = tab_rail::follow_selected(item, None, format!("pinned-tab:{index}"))
-                .border(1., border_strong());
-            if !translucent {
-                item = item.fill(rgb(p.surface_active_tab));
-            }
+            item = tab_rail::follow_selected(item, None, format!("pinned-tab:{index}"));
         } else {
             item = item.hover(tint(0.09));
         }

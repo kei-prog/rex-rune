@@ -25,6 +25,17 @@ impl Windows {
         }
         let _ = collect_startup_errors(&mut self.hosts, &mut self.any_shown, &mut self.startup_error);
         let ok = self.startup_error.is_none();
+        // A give-up racing a quit already under way leaves that quit as it was.
+        if self.gpu_failure.is_none()
+            && !event_loop.exiting()
+            && !crate::quit::quitting()
+            && let Some(reason) = app_events::gpu_failure_ending(&self.hosts)
+        {
+            eprintln!("rune: no window is left after its GPU surface was given up, so the app ends with status 1: {reason}");
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::quit::fail_exit();
+            self.gpu_failure = Some(reason);
+        }
         self.reconcile_wayland_flash_quit(event_loop, ok);
         if let Some(pending) = crate::quit::cleanup::take_pending_quit()
             && !event_loop.exiting()

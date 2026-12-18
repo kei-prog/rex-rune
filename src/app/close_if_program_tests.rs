@@ -63,14 +63,16 @@ fn closes(rx: &flume::Receiver<HostCommand>) -> Vec<Sent> {
 /// A silent close under If a program is running: bound to the connection it was checked on
 /// and held for 600 s.
 const QUIET: (Option<u64>, Option<u32>) = (Some(7), Some(600));
-/// A confirmed close, as it always was.
-const CONFIRMED: (Option<u64>, Option<u32>) = (None, None);
+/// Single-pane closes keep their original connection even after confirmation.
+fn confirmed(way: Way) -> (Option<u64>, Option<u32>) {
+    (matches!(way, Way::Pane | Way::Keyboard).then_some(7), None)
+}
 
-/// A close under Never, as it always was: only a session close is bound to its connection.
+/// Under Never, session closes also keep their original connection.
 fn never(way: Way) -> (Option<u64>, Option<u32>) {
     match way {
         Way::Session => (Some(7), None),
-        _ => (None, None),
+        _ => confirmed(way),
     }
 }
 
@@ -144,7 +146,7 @@ fn sent(way: Way, hold: (Option<u64>, Option<u32>)) -> Vec<Sent> {
 }
 
 fn asks(ws: &Workspace, way: Way) -> bool {
-    let method = sent(way, CONFIRMED)[0].0;
+    let method = sent(way, confirmed(way))[0].0;
     ws.panel
         .as_ref()
         .is_some_and(|p| matches!(&p.kind, PanelKind::Confirm { method: m, .. } if m == method))
@@ -198,7 +200,7 @@ fn a_program_in_any_pane_that_would_end_asks_the_usual_question() {
                 ws.submit(&mut rune::Tx::default());
                 assert_eq!(
                     closes(&rx),
-                    sent(way, CONFIRMED),
+                    sent(way, confirmed(way)),
                     "{way:?} with {pane} busy"
                 );
             } else {
@@ -385,7 +387,11 @@ fn the_undo_close_time_limit_sets_how_long_an_asked_or_unasked_close_is_held() {
             assert!(asks(&ws, way) && rx.is_empty(), "{limit:?} {way:?}");
             ws.submit(&mut rune::Tx::default());
             let held = limit_held(limit);
-            assert_eq!(closes(&rx), sent(way, (None, held)), "{limit:?} {way:?}");
+            assert_eq!(
+                closes(&rx),
+                sent(way, (confirmed(way).0, held)),
+                "{limit:?} {way:?}"
+            );
 
             // Under Never, with no question.
             let (mut ws, rx) = idle(CloseConfirm::Never);
@@ -415,7 +421,7 @@ fn a_close_that_skipped_its_question_is_held_ten_minutes_whatever_the_limit() {
         ws.submit(&mut rune::Tx::default());
         assert_eq!(
             closes(&rx),
-            sent(Way::Pane, (None, limit_held(limit))),
+            sent(Way::Pane, (Some(7), limit_held(limit))),
             "{limit:?}"
         );
     }
@@ -447,7 +453,7 @@ fn undo_close_is_offered_with_the_limit_off_only_while_rex_may_still_hold_a_clos
     assert_eq!(ws.notices.last().unwrap().text, UNDO_CLOSE_OFF);
     // A close sent with the limit Off is not held, so there is still nothing to undo.
     close(&mut ws, Way::Pane);
-    assert_eq!(closes(&rx), sent(Way::Pane, (None, Some(0))));
+    assert_eq!(closes(&rx), sent(Way::Pane, (Some(7), Some(0))));
     assert!(!undo(&ws).enabled && !asked(&mut ws, &rx));
 
     // A close that skipped its question is held for ten minutes even then.
@@ -509,7 +515,7 @@ fn undo_close_is_offered_with_the_limit_off_only_while_rex_may_still_hold_a_clos
     let long = ws.undo_until[&id];
     ws.settings.interface.close_confirm = CloseConfirm::Never;
     close(&mut ws, Way::Pane);
-    assert_eq!(closes(&rx), sent(Way::Pane, (None, Some(30))));
+    assert_eq!(closes(&rx), sent(Way::Pane, (Some(7), Some(30))));
     assert_eq!(ws.undo_until[&id], long);
     let left = long - std::time::Instant::now();
     assert!((590..=600).contains(&left.as_secs()), "{left:?}");

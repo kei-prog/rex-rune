@@ -972,3 +972,127 @@ fn el_and_tx_size_invariants_preserved() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
+/// What GPU recovery giving up does to a window (#440), after `stop_showing` left it `Hidden`
+/// and its window, device and surface went.
+fn give_up_probe(keep_running: bool) -> (TypedWindowApp<ProbeState>, WindowHandle, Arc<Mutex<Vec<String>>>) {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handle = WindowHandle::new("main");
+    let mut app = probe_app("Main", (260.0, 180.0), Arc::clone(&events), handle.clone(), "main")
+        .on_close(on_close_probe);
+    if keep_running {
+        app = app.keep_running();
+    }
+    (TypedWindowApp::from_app(app, Arc::new(|| {})), handle, events)
+}
+
+#[test]
+fn a_window_whose_gpu_surface_is_given_up_finishes_unless_it_keeps_running() {
+    let reason = "the window's GPU surface was lost 3 times and no software adapter is available: none";
+
+    // Without `keep_running`: closed for good, as its close would, with the reason as its failure.
+    let (mut typed, handle, events) = give_up_probe(false);
+    let shared_core = Arc::clone(&typed.shared.core);
+    let mem = crate::clipboard::memory();
+    let mut clipboard = crate::clipboard::Client::default();
+    clipboard.use_memory(&mem);
+    let mut life = Life::Unopened;
+    life.show();
+    life.hide(|| 1);
+    let mut closed_for_quit_cleanup = false;
+    let outcome = give_up_core(
+        GiveUpState {
+            life: &mut life,
+            keep_running: false,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        reason,
+    );
+    assert_eq!(outcome, GiveUpOutcome::Finished { quit_after: None });
+    assert!(life.finished(), "a window that does not keep running never comes back");
+    assert!(closed_for_quit_cleanup);
+    assert!(handle.is_closed());
+    assert_eq!(handle.failure().as_deref(), Some(reason));
+    assert_eq!(shared_core.window_error().as_deref(), Some(reason));
+    assert_eq!(*events.lock().unwrap(), vec!["close:main:closed=false:failure=None"]);
+
+    // Once only.
+    let again = give_up_core(
+        GiveUpState {
+            life: &mut life,
+            keep_running: false,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        "a later reason",
+    );
+    assert_eq!(again, GiveUpOutcome::Finished { quit_after: None });
+    assert_eq!(events.lock().unwrap().len(), 1);
+    assert_eq!(handle.failure().as_deref(), Some(reason));
+
+    // `keep_running`: stays, hidden, with `window_error`, for the app to open again.
+    let (mut typed, handle, events) = give_up_probe(true);
+    let shared_core = Arc::clone(&typed.shared.core);
+    let mut life = Life::Unopened;
+    life.show();
+    life.hide(|| 7);
+    let mut closed_for_quit_cleanup = false;
+    let outcome = give_up_core(
+        GiveUpState {
+            life: &mut life,
+            keep_running: true,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        reason,
+    );
+    assert_eq!(outcome, GiveUpOutcome::KeptRunning);
+    assert_eq!(life, Life::Hidden { at: 7 });
+    assert!(!closed_for_quit_cleanup);
+    assert!(!handle.is_closed(), "a keep_running window can still be opened");
+    assert_eq!(handle.failure(), None);
+    assert_eq!(shared_core.window_error().as_deref(), Some(reason));
+    assert!(events.lock().unwrap().is_empty(), "on_close waits for a real close");
+    assert!(life.show(), "and it shows again");
+}
+
+#[test]
+fn a_quit_asked_for_in_on_close_of_a_given_up_window_is_returned() {
+    fn on_close_quit(s: &mut ProbeState, tx: &mut Tx) {
+        s.events.lock().unwrap().push("close".into());
+        tx.quit();
+    }
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handle = WindowHandle::new("main");
+    let app = probe_app("Main", (260.0, 180.0), Arc::clone(&events), handle.clone(), "main").on_close(on_close_quit);
+    let mut typed = TypedWindowApp::from_app(app, Arc::new(|| {}));
+    let shared_core = Arc::clone(&typed.shared.core);
+    let mut clipboard = crate::clipboard::Client::default();
+    let mut life = Life::Unopened;
+    life.show();
+    life.hide(|| 1);
+    let mut closed_for_quit_cleanup = false;
+    let outcome = give_up_core(
+        GiveUpState {
+            life: &mut life,
+            keep_running: false,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        "lost",
+    );
+    assert_eq!(outcome, GiveUpOutcome::Finished { quit_after: Some(crate::quit::After::Exit) });
+    assert_eq!(*events.lock().unwrap(), vec!["close"]);
+}

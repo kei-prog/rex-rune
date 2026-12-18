@@ -702,29 +702,30 @@ impl Workspace {
     }
 
     #[cfg(test)]
-    fn show_in_folder(&mut self, path: PathBuf) {
+    pub(super) fn show_in_folder(&mut self, path: PathBuf) {
         self.downloads.shown.push(path);
     }
 
     #[cfg(not(test))]
     fn show_in_folder(&mut self, path: PathBuf) {
-        self.on_desktop("show", move || super::platform::open::reveal(&path));
+        self.on_desktop("show the file", move || {
+            super::platform::open::reveal(&path)
+        });
     }
 
     /// Run a desktop call off the UI thread; a failure becomes a notice.
     #[cfg(not(test))]
-    fn on_desktop(
+    pub(super) fn on_desktop(
         &mut self,
         what: &'static str,
         f: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) {
         let handle = self.handle.clone();
         let _ = std::thread::Builder::new()
-            .name(format!("rex-{what}-download"))
+            .name("rex-desktop".into())
             .spawn(move || {
                 if let Err(error) = f() {
-                    handle
-                        .update(move |s, _| s.notify(format!("Couldn't {what} the file: {error}")));
+                    handle.update(move |s, _| s.notify(format!("Couldn't {what}: {error}")));
                 }
             });
     }

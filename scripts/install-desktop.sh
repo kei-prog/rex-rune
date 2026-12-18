@@ -63,6 +63,9 @@ case "${1:-}" in
         for size in 32 128 256; do
             rm -f -- "$icons/${size}x${size}/apps/dev.shuv.rex-rune.png"
         done
+        for icon in bright twilight vibe shell spookie; do
+            rm -f -- "$icons/scalable/apps/dev.shuv.rex-rune-$icon.svg"
+        done
         remove_legacy_launcher
         refresh_caches
         echo "Removed Rex Rune's launcher, icons and $bin_dir/rex-rune"
