@@ -168,6 +168,33 @@ pub struct InterfaceConfig {
     /// The Undo Close time limit.
     #[serde(skip_serializing_if = "UndoClose::is_default")]
     pub undo_close: UndoClose,
+    /// Keep the current session's toolbar tabs visible when Tab position is Sidebar or By state.
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_bool"
+    )]
+    pub keep_tabs_in_toolbar: bool,
+    /// Switch the By state sidebar from All Tabs to Activity (one row per reporting pane).
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_bool"
+    )]
+    pub sidebar_activity: bool,
+    /// Grouping of the By state sidebar's Activity view, independent of the Activity popup.
+    #[serde(skip_serializing_if = "super::ActivityView::is_priority")]
+    pub activity_grouping: super::ActivityView,
+    /// Uncheck Show Idle Tabs in By state's All Tabs view.
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_bool"
+    )]
+    pub hide_idle_tabs: bool,
+    /// Uncheck Show Idle Tabs in By state's Activity view.
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_bool"
+    )]
+    pub hide_idle_activity: bool,
     /// Share spare toolbar tab-track width; sidebar rows keep their existing layout.
     pub tabs_fill_available_space: bool,
     /// Prefix each tab with its position, the number `client.tab.goto` takes.
@@ -250,6 +277,11 @@ impl Default for InterfaceConfig {
             close_confirm: CloseConfirm::default(),
             close_confirm_programs: Vec::new(),
             undo_close: UndoClose::default(),
+            keep_tabs_in_toolbar: false,
+            sidebar_activity: false,
+            activity_grouping: super::ActivityView::default(),
+            hide_idle_tabs: false,
+            hide_idle_activity: false,
             tabs_fill_available_space: false,
             tab_numbers: false,
             tab_icon_count: 1,
@@ -865,5 +897,68 @@ mod tests {
         let disk: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(disk["interface"].get("app_icon").is_none());
+    }
+
+    #[test]
+    fn sidebar_activity_and_keep_tabs_in_toolbar_default_off_omit_defaults_and_merge() {
+        use crate::settings::{ActivityView, TabPosition};
+        for value in [
+            json!({}),
+            json!({"interface": {}}),
+            json!({
+                "interface": {
+                    "keep_tabs_in_toolbar": false,
+                    "sidebar_activity": "yes",
+                    "activity_grouping": "future",
+                    "hide_idle_tabs": 0,
+                    "hide_idle_activity": null
+                }
+            }),
+        ] {
+            let settings: Settings = serde_json::from_value(value).unwrap();
+            assert!(!settings.interface.keep_tabs_in_toolbar);
+            assert!(!settings.interface.sidebar_activity);
+            assert_eq!(settings.interface.activity_grouping, ActivityView::Priority);
+            assert!(!settings.interface.hide_idle_tabs);
+            assert!(!settings.interface.hide_idle_activity);
+            let encoded = serde_json::to_value(&settings).unwrap();
+            for key in [
+                "keep_tabs_in_toolbar",
+                "sidebar_activity",
+                "activity_grouping",
+                "hide_idle_tabs",
+                "hide_idle_activity",
+            ] {
+                assert!(encoded["interface"].get(key).is_none(), "{key}");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        for toolbar_first in [true, false] {
+            Settings::default().save(&path).unwrap();
+            let mut a = Settings::load(&path).unwrap();
+            let mut b = Settings::load(&path).unwrap();
+            a.interface.keep_tabs_in_toolbar = true;
+            a.interface.sidebar_activity = true;
+            a.interface.activity_grouping = ActivityView::Session;
+            a.interface.hide_idle_activity = true;
+            b.set_tab_position(TabPosition::ByState);
+            b.interface.hide_idle_tabs = true;
+            if toolbar_first {
+                a.save_merged(&path).unwrap();
+                b.save_merged(&path).unwrap();
+            } else {
+                b.save_merged(&path).unwrap();
+                a.save_merged(&path).unwrap();
+            }
+            let saved = Settings::load(&path).unwrap();
+            assert!(saved.interface.keep_tabs_in_toolbar);
+            assert!(saved.interface.sidebar_activity);
+            assert_eq!(saved.interface.activity_grouping, ActivityView::Session);
+            assert!(saved.interface.hide_idle_tabs);
+            assert!(saved.interface.hide_idle_activity);
+            assert_eq!(saved.tab_position(), TabPosition::ByState);
+        }
     }
 }

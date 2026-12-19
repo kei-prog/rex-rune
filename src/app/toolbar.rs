@@ -75,8 +75,8 @@ fn narrow_bar(s: &Workspace) -> bool {
     s.bar_room() < NARROW_BAR
 }
 
-fn ordinary_tabs(s: &Workspace) -> bool {
-    !s.slots.in_workspace() && !s.sidebar_tabs()
+pub(super) fn ordinary_tabs(s: &Workspace) -> bool {
+    !s.slots.in_workspace() && (!s.sidebar_tabs() || s.settings.interface.keep_tabs_in_toolbar)
 }
 
 fn item_count(s: &Workspace) -> usize {

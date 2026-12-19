@@ -149,6 +149,18 @@ impl Terminal<'_> {
 }
 
 impl Workspace {
+    pub(super) fn tab_has_focus(&self, host: usize, session: &str, id: &str) -> bool {
+        if self.slots.in_workspace() {
+            self.slot_ctx(Some(self.slots.focused)).is_some_and(|cx| {
+                cx.host == host
+                    && cx.session == Some(session)
+                    && cx.window.and_then(|w| w.window_id.as_deref()) == Some(id)
+            })
+        } else {
+            self.tab_in_front(host, session, id)
+        }
+    }
+
     fn terminal<'a>(&self, tab: KnownTab<'a>, now: Instant) -> Terminal<'a> {
         let host = &self.hosts[tab.host];
         let model = &host.model;
@@ -210,15 +222,7 @@ impl Workspace {
                 None => location,
             }
         });
-        let focused = if self.slots.in_workspace() {
-            self.slot_ctx(Some(self.slots.focused)).is_some_and(|cx| {
-                cx.host == tab.host
-                    && cx.session == Some(session)
-                    && cx.window.and_then(|w| w.window_id.as_deref()) == Some(id)
-            })
-        } else {
-            self.tab_in_front(tab.host, session, id)
-        };
+        let focused = self.tab_has_focus(tab.host, session, id);
         Terminal {
             tab,
             host_id: host.id,

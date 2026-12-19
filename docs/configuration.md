@@ -17,10 +17,11 @@ rex-rune 'rex://session?host=ssh://me%40my-host.example.ts.net&session=session:0
 | `--session <LABEL\|ID>` | Select a session by exact label or ID. Missing or ambiguous names never pick an arbitrary session. |
 | `--new <LABEL>` | Explicitly create a persistent session (conflicts with `--session`). Ordinary attachment never creates or destroys sessions. |
 | `--block <ID>` | Initially focus this terminal block. |
-| `-e, --exec <COMMAND> [ARGS]…` | Create a session on the active host whose terminal runs `COMMAND` with `ARGS` instead of an interactive shell, in the login environment of the host's shell. `-eCOMMAND`, `-e=COMMAND` and `--exec=COMMAND` work too. It must come last: every argument after it, `--` and words starting with `-` included, belongs to the command, so `--exec` cannot be combined with Rune's own flags (after `--`). The arguments must be valid UTF-8. Without `--hold`, Rex closes the terminal and its tab when the command exits, except a command that fails within about 250 ms, which Rex keeps open so its error can be read; the session stays on the server, empty, and the Rex Rune window stays open. Checked against Rex 1.0.2-snapshot.3043 (API 37) and an older snapshot that negotiates API 21. |
+| `-e, --exec <COMMAND> [ARGS]…` | Create a session on the active host whose terminal runs `COMMAND` with `ARGS` instead of an interactive shell, in the login environment of the host's shell. `-eCOMMAND`, `-e=COMMAND` and `--exec=COMMAND` work too. It must come last: every argument after it, `--` and words starting with `-` included, belongs to the command, so `--exec` cannot be combined with Rune's own flags (after `--`). The arguments must be valid UTF-8. Without `--hold` or `--keep-session`, Rex closes the terminal and its tab when the command exits, except a command that fails within about 250 ms, which Rex keeps open so its error can be read and keeps that window and session open. Closing the running tab or pane by hand before the command exits also leaves the disposable session empty. Rex Rune then closes that session automatically once its launched block is gone and the session has no blocks or windows left, through the normal close path; it closes only that empty, windowless session, so nothing is lost, and asks for no undo hold. A session made with `--new` is persistent, and a session with another tab, block or detached block is left open. The Rex Rune window stays open. Rex's own `--exec` and `--hold` terminal exit behavior was checked against Rex 1.0.2-snapshot.3043 (API 37) and an older snapshot that negotiates API 21; Rex Rune's auto-close path is covered by mock-server and headless UI tests. |
 | `--dir <DIR>` | Create a session whose terminal starts in `DIR`. `DIR` names a folder on the server's machine; a relative `DIR` is taken from the folder Rex Rune was started in, and Rex starts in the home folder when `DIR` does not exist there. |
 | `--title <TITLE>` | Create a session labelled `TITLE`, with `TITLE` as its first tab's name. With `--new`, `--new` names the session and `--title` the tab. Control characters become spaces and a title longer than 128 characters is cut short. Without `--title` the tab is named Shell, so it shows its program's terminal title. |
 | `--hold` | With `--exec`, keep the terminal open after the command exits. Without `--exec` it does nothing, since a shell stays open anyway. |
+| `--keep-session` | With `--exec`, keep the session after the command exits instead of closing it automatically when it has no blocks or windows left. Without `--exec` it does nothing. |
 | `--app-id <APP>` | The app id (Wayland) or window class (X11) the window carries, instead of `dev.shuv.rex-rune`. One that is empty, has control characters or is longer than 255 bytes is ignored with a warning on stderr. macOS and Windows ignore it. |
 | `--font <FAMILY>` | Override the saved terminal family for this launch. Fonts are resolved through the system's font list (fontconfig on Linux, Core Text on macOS, DirectWrite on Windows); an unavailable primary family uses the platform's monospaced font (SF Mono, else Menlo, on macOS; Cascadia Mono, else Consolas, on Windows) or else bundled IBM Plex Mono, and reports it on stderr. |
 | `--font-fallback <FAMILY>` | Override the saved fallback list for this launch. Repeat for an ordered list. System script/symbol fallbacks remain available. |
@@ -29,7 +30,7 @@ rex-rune 'rex://session?host=ssh://me%40my-host.example.ts.net&session=session:0
 | `--config <PATH>` | Use a separate workspace preferences file. |
 | `--window-size <WxH>` | Override the saved startup size (default: the last non-maximized size, else `1440x900`); tiling compositors may override it. |
 | `--check-update` | Verify the latest signed release manifest, print channel-specific upgrade guidance, and exit without starting the UI. |
-| `URL` | Open a `rex://session` link: a session, or one of its tabs, on a saved host (see [Session links](session-links.md)). On Linux a Rex Rune window already open for the same settings file on the same display takes it; otherwise a new window opens. Conflicts with `--endpoint`, `--session`, `--block`, `--new`, `--exec`, `--dir`, `--title`, `--hold` and `--check-update`. A link Rex Rune cannot read exits with status 2 and says why, without repeating the link. |
+| `URL` | Open a `rex://session` link: a session, or one of its tabs, on a saved host (see [Session links](session-links.md)). On Linux a Rex Rune window already open for the same settings file on the same display takes it; otherwise a new window opens. Conflicts with `--endpoint`, `--session`, `--block`, `--new`, `--exec`, `--dir`, `--title`, `--hold`, `--keep-session` and `--check-update`. A link Rex Rune cannot read exits with status 2 and says why, without repeating the link. |
 
 On first run, the default host uses a nonblank `REX_SERVER` if set, otherwise
 `unix://$XDG_RUNTIME_DIR/rex/server.sock` (or `unix:///run/user/<uid>/rex/server.sock`
@@ -38,13 +39,19 @@ when `XDG_RUNTIME_DIR` is unset). On macOS the socket is at
 `REX_SERVER` or pass a network endpoint; the local placeholder reports that Unix
 sockets are unavailable and can be removed once another host is saved.
 
-`--exec`, `--dir`, `--title` and `--hold` conflict with `--session` and `--block`.
+`--exec`, `--dir`, `--title`, `--hold` and `--keep-session` conflict with `--session` and `--block`.
 Any of `--new`, `--exec`, `--dir` or `--title` creates exactly one session on
 first connect, never again on a reconnect or a restart after an update, and
 opens it instead of the saved session or multi-server workspace. A session made
 by `--exec`, `--dir` or `--title` without `--new` is not remembered as the
 host's session, so the next plain launch, and other windows, keep reopening the
-one they would have.
+one they would have. A session made by `--exec` without `--hold`,
+`--keep-session` or `--new` is disposable: when its launched command exits and
+the session has zero blocks and zero windows, Rex Rune closes that session once
+through the normal close path; it closes only that empty, windowless session,
+so nothing is lost, and it asks for no undo hold. It never closes a session on
+a reconnect, and any remaining tab, block or detached block keeps it open. No
+other session is auto-closed.
 
 Without an endpoint override, a plain launch also restores the active host's
 saved session. If there is no saved session, it selects the first listed session.
@@ -430,18 +437,21 @@ and buttons instead, so the glyph never pushes Close out of its pane or Retry ov
 the buttons. Header rows are 26 pt on workspace tiles and 28 pt on single-server
 and floating panes. Showing or hiding the icon leaves the grid unchanged. See [checks and captures](parity-2026-11/pane-header-icon.md).
 
-In Interface settings, **Tab position → Sidebar** lists each session's tabs under
+In Interface → Sidebar and tabs, **Tab position → Sidebar** lists each session's tabs under
 it in the sidebar, with their program icon, label and activity word, and takes the
-tab strip out of the toolbar while the sidebar is open; closing the sidebar brings
-the strip back without changing the setting. Choosing Sidebar opens the sidebar.
-Clicking a tab selects its session and window, and Commands and the keyboard
+tab strip out of the toolbar while the sidebar is open unless **Keep tabs in toolbar**
+(`interface.keep_tabs_in_toolbar`, off by default and omitted when `false`) is turned on;
+closing the sidebar always brings the strip back without changing the setting. Choosing
+Sidebar opens the sidebar. Clicking a tab selects its session and window, and Commands and the keyboard
 shortcuts then act on it as usual. To list the tabs of sessions this client hasn't
 attached, it reads their layouts with read-only `session.view` requests, one at a
 time, for expanded hosts while the sidebar shows tabs; it never attaches them or
 opens their terminals, and a failed read is retried after 1, 5 and then every 30
 seconds. **Top** keeps tabs in the toolbar.
 
-**Tab position → By state** opens the sidebar and groups tabs across connected
+**Tab position → By state** opens the sidebar in **All Tabs** by default
+(`interface.sidebar_activity: false`) and remembers your last eye choice across
+launches (`interface.sidebar_activity`). It groups tabs across connected
 machines. Each tab appears once, even with several panes. Look under **Needs you**
 for questions, errors or a bell you missed. **Idle**, **Running**, **Paused** and
 **Done** follow. The newest known state comes first in each group. Running shows
@@ -449,9 +459,11 @@ three rows plus the current tab if it falls outside those three. **Show all** la
 for this window. A brief gap between jobs keeps a tab in Running for two seconds.
 Muting a tab or switching off Activity in tabs puts it in Idle without its report.
 
+Click the eye button beside **+** (`Show Activity` / `Show All Tabs`, or `client.sidebar.activity.toggle` / **Show activity in sidebar** in Commands) to switch **By state** between **All Tabs** and **Activity** (`interface.sidebar_activity`, omitted when `false`). **Activity** reuses cached tab and status data with no extra polling, showing one row per reporting pane grouped by **Priority** (`Needs you`, `Error`, `Done`, `Working`, `Idle`; default) or **Session** (`interface.activity_grouping`, omitted when `priority`). Both **All Tabs** and **Activity** end their filter menu with **Show Idle Tabs** (`interface.hide_idle_tabs` and `interface.hide_idle_activity`, each remembered independently and omitted when `false`). Press Space in the filter menu to toggle **Show Idle Tabs** without closing the menu. Clicking an **Activity** row selects its tab and, when the target split is not already focused, sends one `session.focus_block` request followed by one confirming view read (`session.attach` when already attached, or read-only `session.view`), pausing keyboard input and paste until the server confirms focus on the split.
+
 The host filter applies to the list and to **Machines** below it. The current
-machine always stays visible. **Find a terminal** searches all connected machines,
-including hidden ones. It matches a tab's name, machine or displayed message,
+machine always stays visible. **Find a terminal** searches all connected machines
+and all tabs, including idle tabs hidden by **Show Idle Tabs** and quiet shells omitted from **Activity**. It matches a tab's name, machine or displayed message,
 never the terminal's contents. The list fills in as the usual activity sweep
 reads layouts. A tab without a chosen name or cached title keeps its session
 name and tab number. When available, the focused pane's chosen label or the
@@ -459,8 +471,7 @@ app reporting the visible activity comes first, as in **DB checks · Atlas tab 4
 Finding these names takes no extra requests.
 
 Closing the sidebar brings back the toolbar tabs and session search. Commands
-offers **List tabs by state** and **List tabs by session** to switch between the
-two sidebar layouts. By state saves `vertical_tabs: true` and `tabs_by_state: true`,
+offers **List tabs by state**, **List tabs by session** and **Show activity in sidebar** / **Show all tabs in sidebar**. By state saves `vertical_tabs: true` and `tabs_by_state: true`,
 so older clients show Sidebar. The second key is absent for Top and Sidebar.
 See [behavior and checks](parity-2026-11/terminals-by-state.md).
 
@@ -728,8 +739,8 @@ Opening the list does not mark tabs seen; muted tabs are omitted.
 
 An age such as `4m` measures a state this client watched begin. **`reported 4m`**
 means the baseline report arrived four minutes ago, not that the state began
-then. The state may be older. Unknown ages are omitted; only the open list
-refreshes its elapsed labels, and those ages pause while the computer sleeps.
+then. The state may be older. Unknown ages are omitted; only visible activity views
+refresh their elapsed labels, and those ages pause while the computer sleeps.
 See [elapsed-time meaning](parity-2026-11/M3.2-elapsed-time.md).
 
 The chip counts known, unmuted, out-of-sight tabs that need you or have errors.

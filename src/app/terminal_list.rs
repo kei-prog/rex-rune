@@ -11,6 +11,7 @@ use super::{
     theme::*,
     workspace::Workspace,
 };
+use rex_rune::connection::perform::sanitize_text;
 use rune::{Cursor, El, PointerButton, Tx, col, row, text};
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,9 @@ impl Workspace {
             .panel
             .as_ref()
             .is_some_and(|p| matches!(p.kind, PanelKind::Terminals));
-        if !self.by_state() && !finding {
+        let activity = self.activity_sidebar();
+        let terminals = finding || (self.by_state() && !activity);
+        if !terminals && !activity {
             self.terminal_list.deadline = None;
             return (false, None);
         }
@@ -35,11 +38,13 @@ impl Workspace {
         let redraw = deadline.is_some_and(|end| end <= now);
         let minute = now + Duration::from_secs(60);
         let mut next = deadline.filter(|end| *end > now).unwrap_or(minute);
-        for t in self.activity_times.values() {
-            if let Run::Until(end) = t.run
-                && end > now
-            {
-                next = next.min(end);
+        if terminals {
+            for t in self.activity_times.values() {
+                if let Run::Until(end) = t.run
+                    && end > now
+                {
+                    next = next.min(end);
+                }
             }
         }
         *deadline = Some(next);
@@ -105,12 +110,40 @@ const TERMINAL: f32 = 44.;
 const GAP: f32 = 2.;
 const BETWEEN: f32 = 12.;
 
-/// Append to the existing scroller after Workspaces. Counts include folded rows.
-pub fn list(s: &Workspace, mut list: El) -> (El, usize, usize) {
-    let now = Instant::now();
+fn filtered_rows(s: &Workspace, now: Instant) -> (Vec<Terminal<'_>>, usize) {
     let mut rows = s.terminals_by_state(now);
     let total = rows.len();
     rows.retain(|t| s.host_visible_in_sidebar(t.tab.host));
+    if s.settings.interface.hide_idle_tabs {
+        rows.retain(|t| t.section != Section::Idle || t.focused);
+    }
+    let footer_total = if s.settings.interface.hide_idle_tabs {
+        rows.len()
+    } else {
+        total
+    };
+    (rows, footer_total)
+}
+
+/// Only the rows currently exposed by the filter and the Running section count
+/// as explicit destinations in a session the user has never opened.
+pub(super) fn listed_tabs(s: &Workspace) -> std::collections::HashSet<(usize, &str, &str)> {
+    let (rows, _) = filtered_rows(s, Instant::now());
+    let mut tabs = std::collections::HashSet::new();
+    for section in rows.chunk_by(|a, b| a.section == b.section) {
+        for (i, t) in section.iter().enumerate() {
+            if s.terminal_list.expanded || !t.folded(i) {
+                tabs.insert((t.tab.host, t.tab.session.session_id.as_str(), t.tab.id));
+            }
+        }
+    }
+    tabs
+}
+
+/// Append to the existing scroller after Workspaces. Counts include folded rows.
+pub fn list(s: &Workspace, mut list: El) -> (El, usize, usize) {
+    let now = Instant::now();
+    let (rows, total) = filtered_rows(s, now);
     let mut counts = vec![0; s.hosts.len()];
     for section in rows.chunk_by(|a, b| a.section == b.section) {
         let label = section[0].section.label();
@@ -149,7 +182,7 @@ pub fn list(s: &Workspace, mut list: El) -> (El, usize, usize) {
     (list.child(machines.pb(BETWEEN)), hidden, total)
 }
 
-fn header(label: &'static str, count: Option<usize>) -> El {
+pub(super) fn header(label: &'static str, count: Option<usize>) -> El {
     row()
         .h(HEADER)
         .pt(1.)
@@ -201,10 +234,10 @@ fn show_all(expanded: bool) -> El {
 /// The same line is displayed and searched. A multiline report contributes
 /// only the part the user can see.
 fn second_line(s: &Workspace, t: &Terminal<'_>) -> String {
-    let machine = &s.settings.hosts[t.tab.host].label;
-    let session = &t.tab.session.label;
-    let mut line = if *session == t.name {
-        machine.clone()
+    let machine = sanitize_text(&s.settings.hosts[t.tab.host].label, 160);
+    let session = sanitize_text(&t.tab.session.label, 160);
+    let mut line = if session == t.name {
+        machine
     } else {
         format!("{session} · {machine}")
     };
@@ -212,10 +245,11 @@ fn second_line(s: &Workspace, t: &Terminal<'_>) -> String {
         .message
         .as_deref()
         .and_then(|m| m.lines().next())
+        .map(|m| sanitize_text(m, 160))
         .filter(|m| !m.is_empty())
     {
         line.push_str(" · ");
-        line.push_str(message);
+        line.push_str(&message);
     }
     line
 }

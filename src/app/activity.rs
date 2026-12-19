@@ -12,6 +12,7 @@ use rex_rune::connection::{
     activity::{
         BlockedKind, ProgramState, StatusRecord, TERMINAL as TERMINAL_CREATOR, TerminalProgress,
     },
+    perform::sanitize_text,
 };
 use rex_rune::notify_coord::{Claim, Request, SeenSnapshot, Server};
 use rexrs::api::session;
@@ -38,7 +39,7 @@ pub struct TabActivity {
     pub progress: Option<TerminalProgress>,
 }
 
-fn blocks(window: &session::Window) -> impl Iterator<Item = &str> + Clone {
+pub(super) fn blocks(window: &session::Window) -> impl Iterator<Item = &str> + Clone {
     window
         .layers
         .iter()
@@ -46,7 +47,7 @@ fn blocks(window: &session::Window) -> impl Iterator<Item = &str> + Clone {
         .filter_map(|b| b.block_id.as_deref())
 }
 
-fn focused_block(window: &session::Window) -> Option<&str> {
+pub(super) fn focused_block(window: &session::Window) -> Option<&str> {
     window
         .focused_block_id
         .as_deref()
@@ -92,16 +93,19 @@ pub(super) fn tab_name_or(
     generated: bool,
     fallback: impl FnOnce() -> String,
 ) -> String {
-    if !default_title(window) {
-        return window.label.clone().expect("explicit tab label");
-    }
-    focused_block(window)
-        .and_then(|b| model.shown_title(b, generated))
-        .map(Cow::into_owned)
-        .unwrap_or_else(fallback)
+    // Toolbar, sidebar, menus and close prompts share one display title.
+    // Rename still edits the server's original label.
+    let title = if default_title(window) {
+        focused_block(window)
+            .and_then(|b| model.shown_title(b, generated))
+            .unwrap_or_else(|| Cow::Owned(fallback()))
+    } else {
+        Cow::Borrowed(window.label.as_deref().expect("explicit tab label"))
+    };
+    sanitize_text(&title, 160)
 }
 
-fn default_pane_label(block: &session::LayerBlock) -> bool {
+pub(super) fn default_pane_label(block: &session::LayerBlock) -> bool {
     block.creator_name.as_deref() == Some(TERMINAL_CREATOR)
         && block.label.as_deref().is_none_or(|l| {
             l.is_empty() || block.flavor.as_deref().and_then(|f| f.rsplit('.').next()) == Some(l)
@@ -210,7 +214,9 @@ pub fn pane_activity(model: &HostModel, block: &str) -> TabActivity {
 /// The record that speaks for a set: the highest state; among equals one that reports
 /// progress, so a percentage doesn't depend on record or pane order; then the one whose state
 /// began last, so the newest task's message speaks, not the one whose id sorts last.
-fn deciding<'a>(records: impl Iterator<Item = &'a StatusRecord>) -> Option<&'a StatusRecord> {
+pub(super) fn deciding<'a>(
+    records: impl Iterator<Item = &'a StatusRecord>,
+) -> Option<&'a StatusRecord> {
     records.max_by(|a, b| {
         (a.state, a.progress.is_some())
             .cmp(&(b.state, b.progress.is_some()))
@@ -447,6 +453,8 @@ impl Workspace {
         self.track_activity_times_at(index, std::time::Instant::now());
         let id = self.hosts[index].id;
         let epoch = self.hosts[index].model.activity_epoch;
+        // A completed pane stays read across grouping, filter and visibility changes.
+        let mut results = super::activity_sidebar::Results::new(epoch);
         if self.activity_epochs.insert(id, epoch) != Some(epoch) {
             self.tab_states.retain(|(host, _), _| *host != id);
         }
@@ -462,6 +470,12 @@ impl Workspace {
                 let activity = tab_activity(model, window);
                 let key = (id, window_id.clone());
                 let seen = self.tab_seen(index, session, &window_id);
+                // Tab acknowledgement may precede the requested split's focus.
+                // Acknowledge only the pane the user actually selected.
+                let pane_seen = seen
+                    && !self.navigation.awaiting_pane()
+                    && self.tab_has_focus(index, session, &window_id);
+                results.track(&self.hosts[index].pane_results, model, window, pane_seen);
                 if seen {
                     seen_tabs.push(NoteTarget {
                         host: id,
@@ -483,6 +497,7 @@ impl Workspace {
                 }
             }
         }
+        self.hosts[index].pane_results = results;
         for (key, (state, seen, latch)) in &now {
             if *latch {
                 self.unseen_done.insert(key.clone());

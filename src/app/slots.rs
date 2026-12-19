@@ -735,8 +735,8 @@ impl Workspace {
         self.drag = None;
         self.cancel_slot_drag();
         self.clear_focus_history_walk();
+        // Each forwarded press remembers its own pane for the matching release.
         self.bindings.sequence.clear();
-        self.forwarded.clear();
         for term in self.terminals.values_mut() {
             if let Some(edit) = &mut term.search {
                 edit.focused = false;

@@ -858,6 +858,12 @@ icon!(
     r#"circle cx="9" cy="9" r="5""#,
     r#"path d="m13 13 3.5 3.5""#
 );
+icon!(
+    EYE,
+    "rex-eye",
+    r#"path d="M2.25 10Q10 2.5 17.75 10Q10 17.5 2.25 10Z""#,
+    r#"circle cx="10" cy="10" r="2.5""#
+);
 // A funnel: the sidebar's host filter, narrowing the list.
 icon!(
     FILTER,

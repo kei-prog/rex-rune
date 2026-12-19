@@ -781,3 +781,122 @@ fn draw(size: (f32, f32), prefix: &str) {
     camera.snap(&mut rt, &format!("{prefix}-light"));
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
+
+/// A pane still opening its first stream is blank, not reconnecting: no strip until it fails.
+#[test]
+fn a_pane_opening_its_first_stream_has_no_reconnecting_strip() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    programmes(&mut ws);
+    let (sender, _sent) = flume::unbounded();
+    framed_terminal(&mut ws, "block:b", &sender, b"$ prompt");
+    framed_terminal(&mut ws, "block:c", &sender, b"$ prompt");
+    {
+        let mut m = ws.terminals[&ws.term_key("block:b")]
+            .connection
+            .model
+            .lock()
+            .unwrap();
+        m.connected = false;
+        m.opening = true;
+        m.status = "Restoring terminal…".into();
+    }
+    let mut rt = runtime_at(ws, (1200., 800.));
+    settle(&mut rt);
+    assert!(
+        !has(&rt, "strip-action:block:b"),
+        "opening is not reconnecting"
+    );
+    rt.update(|s, _| {
+        let key = s.term_key("block:b");
+        let mut m = s.terminals[&key].connection.model.lock().unwrap();
+        m.opening = false;
+        m.status = "Reconnecting · refused".into();
+    });
+    settle(&mut rt);
+    assert!(
+        has(&rt, "strip-action:block:b"),
+        "a failed first open offers Retry"
+    );
+}
+
+/// A pane still marked opening on a disconnected host is not healthy and still shows the strip.
+#[test]
+fn a_pane_opening_on_a_disconnected_host_still_shows_the_strip() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    programmes(&mut ws);
+    let (sender, _sent) = flume::unbounded();
+    framed_terminal(&mut ws, "block:b", &sender, b"$ prompt");
+    framed_terminal(&mut ws, "block:c", &sender, b"$ prompt");
+    {
+        let mut m = ws.terminals[&ws.term_key("block:b")]
+            .connection
+            .model
+            .lock()
+            .unwrap();
+        m.connected = false;
+        m.control_connected = false;
+        m.opening = true;
+        m.opening_since = Some(std::time::Instant::now());
+        m.status = "Restoring terminal…".into();
+    }
+    let mut rt = runtime_at(ws, (1200., 800.));
+    settle(&mut rt);
+    assert!(
+        has(&rt, "strip-action:block:b"),
+        "disconnected host shows strip even while pane is still opening"
+    );
+    assert!(
+        super::super::title_row::has_strip(&rt.state),
+        "title_row::has_strip follows the same rule as panes::strip_in"
+    );
+}
+
+/// Opening grace expires after `OPENING_GRACE` (~2 s) and `title_row::has_strip` agrees with
+/// `panes::strip_in` before and after expiry.
+#[test]
+fn opening_grace_expires_and_title_row_uses_shared_strip_rule() {
+    let (mut ws, _host) = tabbed_workspace("single");
+    let (sender, _sent) = flume::unbounded();
+    framed_terminal(&mut ws, "block:a", &sender, b"$ prompt");
+    let now = std::time::Instant::now();
+    {
+        let mut m = ws.terminals[&ws.term_key("block:a")]
+            .connection
+            .model
+            .lock()
+            .unwrap();
+        m.connected = false;
+        m.control_connected = true;
+        m.opening = true;
+        m.opening_since = Some(now);
+        m.status = "Restoring terminal…".into();
+    }
+    let mut rt = runtime_at(ws, (1200., 800.));
+    settle(&mut rt);
+    assert!(!has(&rt, "strip-action:block:a"));
+    assert!(
+        !super::super::title_row::has_strip(&rt.state),
+        "title_row hides strip during healthy first open"
+    );
+    // Simulate a stuck ticket past OPENING_GRACE.
+    rt.update(|s, _| {
+        let key = s.term_key("block:a");
+        s.terminals[&key]
+            .connection
+            .model
+            .lock()
+            .unwrap()
+            .opening_since =
+            Some(now - rex_rune::connection::OPENING_GRACE - std::time::Duration::from_millis(50));
+        assert!(s.terminals.get_mut(&key).unwrap().expire_opening(now));
+    });
+    settle(&mut rt);
+    assert!(
+        has(&rt, "strip-action:block:a"),
+        "stuck opening pane shows strip once grace elapses"
+    );
+    assert!(
+        super::super::title_row::has_strip(&rt.state),
+        "title_row shows strip once opening grace elapses"
+    );
+}

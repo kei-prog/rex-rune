@@ -782,6 +782,7 @@ async fn rejected_bundle_gets_fresh_ticket_and_new_socket() {
         SESSION,
         "block",
         &sender,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -5213,6 +5214,7 @@ async fn queued_terminal_commands_from_old_session_are_ignored_after_rebind() {
             &mut sweep,
             &mut inputs,
             &mut theme,
+            "unix:///nowhere",
         )
         .await
         .unwrap();
@@ -5311,6 +5313,7 @@ async fn transfer_window_refreshes_cached_unattached_visible_slot_destination_be
         &mut sweep,
         &mut inputs,
         &mut theme,
+        "unix:///nowhere",
     )
     .await
     .unwrap();

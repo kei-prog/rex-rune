@@ -465,6 +465,23 @@ fn interface(s: &Workspace) -> El {
                     ),
                 ),
                 setting(
+                    "Keep tabs in toolbar",
+                    "Show the current session's tabs above the terminal when Tab position is Sidebar or By state.",
+                    Switch::new(s.settings.interface.keep_tabs_in_toolbar)
+                        .flat()
+                        .label("Keep tabs in toolbar")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.cancel_rearrange();
+                            s.settings.interface.keep_tabs_in_toolbar =
+                                !s.settings.interface.keep_tabs_in_toolbar;
+                            s.reveal_tab_again = true;
+                            s.save();
+                        })
+                        .build(k)
+                        .key("keep-tabs-in-toolbar"),
+                ),
+                setting(
                     "Show tab icons",
                     "0–5 distinct programs; focused pane first.",
                     stepper(

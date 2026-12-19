@@ -153,8 +153,9 @@ fn report(
 
 /// This launch's arguments for the restarted client: every override (font, window size,
 /// config, endpoint, app id, Rune's own after `--`) except those that create a session
-/// (`--new`, `--dir`, `--title`, `--hold`, and `--exec` with its command), which this launch
-/// already did, and a `rex://session` link, which this launch already opened.
+/// (`--new`, `--dir`, `--title`, `--hold`, `--keep-session`, and `--exec` with its command),
+/// which this launch already did, and a `rex://session` link, which this launch already
+/// opened.
 pub fn restart_args(args: Vec<OsString>) -> Vec<OsString> {
     // Each was already fulfilled on this launch; never create a second session.
     const CREATING: [&str; 3] = ["--new", "--dir", "--title"];
@@ -191,6 +192,7 @@ pub fn restart_args(args: Vec<OsString>) -> Vec<OsString> {
             result.extend(args);
             break;
         } else if arg != "--hold"
+            && arg != "--keep-session"
             && !CREATING
                 .iter()
                 .any(|flag| text.strip_prefix(flag).is_some_and(|v| v.starts_with('=')))
@@ -255,6 +257,7 @@ mod tests {
                 "--title=Htop",
                 "--dir=/srv/app",
                 "--hold",
+                "--keep-session",
                 "-e",
                 "htop",
                 "-d",

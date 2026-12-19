@@ -113,6 +113,7 @@ const IDS: &[&str] = &[
     "host.stop_server",
     "host.remove",
     "view.sidebar",
+    "view.sidebar_activity",
     "view.tab_position",
     "view.tabs_by_state",
     "view.pane_density",
@@ -424,7 +425,8 @@ fn a_search_is_one_list_with_the_best_match_first() {
     search(&mut ws, "quit");
     assert_eq!(labels(&ws), ["Close app"]);
     search(&mut ws, "view");
-    assert_eq!(labels(&ws).len(), 15, "every View command");
+    assert_eq!(labels(&ws).len(), 16, "every View command");
+    assert!(labels(&ws).iter().any(|l| l == "Show activity in sidebar"));
     // A shortcut is found as typed, not by its letters.
     search(&mut ws, "ctrl shift d");
     // The exact D shortcut ranks ahead of the Down prefix.
@@ -1351,7 +1353,24 @@ fn view_commands_name_the_change_they_make() {
 
     assert_eq!(label(&ws, "view.tabs_by_state"), "List tabs by state");
     choose(&mut ws, "view.tabs_by_state");
-    assert!(ws.by_state());
+    assert!(ws.by_state() && !ws.activity_sidebar());
+    assert_eq!(label(&ws, "host.filter"), "Filter sidebar tabs…");
+    assert_eq!(
+        label(&ws, "view.sidebar_activity"),
+        "Show activity in sidebar"
+    );
+    choose(&mut ws, "view.sidebar_activity");
+    assert!(ws.activity_sidebar());
+    assert_eq!(label(&ws, "host.filter"), "Filter sidebar activity…");
+    assert_eq!(
+        label(&ws, "view.sidebar_activity"),
+        "Show all tabs in sidebar"
+    );
+    choose(&mut ws, "view.sidebar_activity");
+    assert!(ws.by_state() && !ws.activity_sidebar());
+    ws.settings.interface.keep_tabs_in_toolbar = true;
+    assert_eq!(label(&ws, "view.tab_position"), "Show tabs in toolbar only");
+    ws.settings.interface.keep_tabs_in_toolbar = false;
     assert_eq!(label(&ws, "view.tabs_by_state"), "List tabs by session");
     assert_eq!(label(&ws, "session.switch"), "Find a terminal…");
     assert_eq!(command(&ws, "session.switch").entry.detail, "Ctrl K");

@@ -31,6 +31,17 @@ struct Inventory {
     blocks: Vec<session::Block>,
 }
 
+/// Classify one `session.list_blocks` reply body, including detached blocks. Anything that is
+/// not an explicit array of blocks is unknown and can never authorize a close.
+pub(super) fn classify(text: &str) -> Blocks {
+    match crate::transport::detached_result::<Inventory>(text) {
+        Ok(inventory) if inventory.blocks.is_empty() => Blocks::Empty,
+        Ok(_) => Blocks::Present,
+        Err(rexrs::Error::Api(rexrs::ApiError::SessionNotFound { .. })) => Blocks::SessionGone,
+        Err(_) => Blocks::Unknown,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Reader {
     sessions: HashSet<String>,
@@ -80,14 +91,7 @@ impl Reader {
         self.sessions.insert(result.session.clone());
         self.reads.push(Box::pin(async move {
             if let Ok(Ok(text)) = tokio::time::timeout_at(deadline, reply).await {
-                result.blocks = match crate::transport::detached_result::<Inventory>(&text) {
-                    Ok(inventory) if inventory.blocks.is_empty() => Blocks::Empty,
-                    Ok(_) => Blocks::Present,
-                    Err(rexrs::Error::Api(rexrs::ApiError::SessionNotFound { .. })) => {
-                        Blocks::SessionGone
-                    }
-                    Err(_) => Blocks::Unknown,
-                };
+                result.blocks = classify(&text);
             }
             result
         }));

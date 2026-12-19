@@ -1748,3 +1748,57 @@ fn the_app_poll_drives_the_refresh_only_while_the_list_is_open() {
     assert!(ws.panel.as_ref().unwrap().activity_refresh.unwrap() > Instant::now());
     assert!(rx.iter().all(|rx| rx.is_empty()), "a redraw sends nothing");
 }
+
+#[test]
+fn same_id_replacement_must_not_inherit_held_keys() {
+    use rune::{PhysicalInput, PhysicalKeyCode};
+    let (mut ws, _rx) = fixture();
+    let (old_tx, old_rx) = flume::unbounded();
+    let (new_tx, new_rx) = flume::unbounded();
+    let _old = framed_terminal(&mut ws, "front", &old_tx, b"original");
+    let mut rt = runtime_at(ws, (900., 650.));
+    settle(&mut rt);
+    let send = |rt: &mut Runtime<Workspace>, pressed, repeat| {
+        rt.physical_key_input(
+            PhysicalInput::Key {
+                key: PhysicalKeyCode::KeyX,
+                mods: Mods::default(),
+                pressed,
+                repeat,
+                text: None,
+                consumed_mods: Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Text("x".into()),
+                mods: Mods::default(),
+            },
+            None,
+        );
+        rt.frame(1. / 60.);
+    };
+    send(&mut rt, true, false);
+    assert_eq!(sent_keys(&old_rx).len(), 1);
+    let (mut replacement, _other_rx) = fixture();
+    let _new = framed_terminal(&mut replacement, "front", &new_tx, b"replacement");
+    rt.update(|ws, tx| {
+        let mut updated = ws.hosts[0].model.clone();
+        updated.terminals.insert(
+            "front".into(),
+            replacement.active_terminal().unwrap().connection.clone(),
+        );
+        *ws.hosts[0].connection.model.lock().unwrap() = updated;
+        ws.sync(0, tx);
+        ws.active_terminal_mut().unwrap().refresh();
+        assert!(ws.active_terminal().unwrap().status().live);
+    });
+    send(&mut rt, true, true);
+    send(&mut rt, false, false);
+    let actions = sent_keys(&new_rx)
+        .into_iter()
+        .map(|k| k["action"].clone())
+        .collect::<Vec<_>>();
+    assert!(
+        actions.is_empty(),
+        "replacement terminal received {actions:?}"
+    );
+}

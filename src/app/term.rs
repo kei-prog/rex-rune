@@ -47,6 +47,14 @@ mod typography_tests;
 /// The radius of the selection's outer corners, when they are rounded.
 const SELECTION_RADIUS: f32 = 3.;
 
+/// An in-flight size-ownership claim for a pane, scoped to one host connection epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingClaim {
+    pub epoch: u64,
+    pub sent: Instant,
+    pub answered: bool,
+}
+
 pub struct Term {
     pub connection: Connection,
     pub frame: Option<Arc<Frame>>,
@@ -56,6 +64,9 @@ pub struct Term {
     /// While this client owns a live pane, its frames stay hidden until one arrives at this
     /// grid's size.
     initial_size: InitialSize,
+    /// Unanswered size-ownership claim for this pane on its current host epoch, for
+    /// `Status::claiming`.
+    pub pending_claim: Option<PendingClaim>,
     pub selection: Option<(usize, usize)>,
     selection_anchor: Option<(usize, usize)>,
     selection_unit: SelectionUnit,
@@ -142,7 +153,7 @@ struct InitialSize {
 
 impl InitialSize {
     fn transition(&mut self, status: &Status) {
-        let live_owner = status.live && status.owner;
+        let live_owner = status.live && (status.owner || status.claiming);
         if live_owner != self.live_owner {
             self.expected = None;
             self.ready = false;
@@ -174,7 +185,7 @@ impl InitialSize {
 
     fn renders_at(&self, status: &Status, now: Instant) -> bool {
         !status.live
-            || !status.owner
+            || !(status.owner || status.claiming)
             || (self.live_owner && self.ready)
             || self.deadline().is_some_and(|deadline| now >= deadline)
     }
@@ -285,25 +296,45 @@ pub fn metrics_in(size: f32, font: &Typography, weights: &[u16]) -> Metrics {
 
 pub struct Status {
     pub live: bool,
+    /// Not live yet because the stream is still opening within `OPENING_GRACE`: nothing drawn
+    /// and nothing failed. Such a pane is blank, not reconnecting, so it shows no strip.
+    pub opening: bool,
     pub owner: bool,
+    /// This client asked to own the pane on the current connection epoch and has no answer
+    /// yet. Its first frame is held as an owner's is, since the claim and a resize follow.
+    pub claiming: bool,
+    /// The host's control connection is up, so a resize can be sent before the pane streams.
+    pub control: bool,
+    /// The server closed this terminal's stream permanently (WebSocket close code 4000).
+    pub closed_on_server: bool,
     pub status: String,
+}
+
+impl Status {
+    /// Whether the pane shows the reconnecting/error exception strip: neither live nor within
+    /// its healthy first-open grace window.
+    pub fn shows_strip(&self) -> bool {
+        !self.live && !self.opening
+    }
 }
 
 impl Term {
     pub fn new(connection: Connection) -> Self {
-        let (frame, restore_generation, copy_ended_epoch) = {
+        let (frame, restore_generation, copy_ended_epoch, seeded_size) = {
             let model = connection.model.lock().expect("terminal model");
             (
                 model.frame.clone(),
                 model.restore_generation,
                 model.copy_ended_epoch,
+                model.seeded_size,
             )
         };
         Self {
             connection,
             frame,
-            last_size: None,
+            last_size: seeded_size,
             rect: [0.; 4],
+            pending_claim: None,
             initial_size: InitialSize::default(),
             selection: None,
             selection_anchor: None,
@@ -408,7 +439,18 @@ impl Term {
     }
 
     pub fn refresh(&mut self) {
-        let (frame, generation, notice, copy_yank, copy_ended_epoch, stream_epoch, live) = {
+        let (
+            frame,
+            generation,
+            notice,
+            copy_yank,
+            copy_ended_epoch,
+            stream_epoch,
+            live,
+            owner,
+            control_connected,
+            control_epoch,
+        ) = {
             let mut model = self.connection.model.lock().expect("terminal model");
             (
                 model.frame.clone(),
@@ -418,8 +460,19 @@ impl Term {
                 model.copy_ended_epoch,
                 model.stream_epoch,
                 model.connected && model.control_connected,
+                model.owner,
+                model.control_connected,
+                model.control_epoch,
             )
         };
+        if owner
+            || !control_connected
+            || self
+                .pending_claim
+                .is_some_and(|claim| claim.answered || claim.epoch != control_epoch)
+        {
+            self.pending_claim = None;
+        }
         if notice.is_some() {
             self.notice = notice;
         }
@@ -644,14 +697,67 @@ impl Term {
     /// Stops waiting for a frame at this pane's size once the bound has passed; true the one
     /// time that changes what it draws.
     pub fn draw_anyway(&mut self, now: Instant) -> bool {
-        self.initial_size.give_up(now)
+        let changed = self.initial_size.give_up(now);
+        if changed {
+            self.pending_claim = None;
+        }
+        changed
+    }
+
+    /// When a pane opening its first stream stops staying blank and shows the exception strip.
+    pub fn opening_deadline(&self) -> Option<Instant> {
+        let m = self.connection.model.lock().expect("terminal model");
+        (!m.connected && m.control_connected && m.opening)
+            .then(|| {
+                m.opening_since
+                    .map(|since| since + rex_rune::connection::OPENING_GRACE)
+            })
+            .flatten()
+    }
+
+    /// Ends the opening grace window once `OPENING_GRACE` has elapsed; true the one time it
+    /// flips `opening` so the UI wakes once to show the exception strip.
+    pub fn expire_opening(&mut self, now: Instant) -> bool {
+        let mut m = self.connection.model.lock().expect("terminal model");
+        if !m.connected
+            && m.control_connected
+            && m.opening
+            && m.opening_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= rex_rune::connection::OPENING_GRACE
+            })
+        {
+            m.opening = false;
+            m.opening_since = None;
+            return true;
+        }
+        false
     }
 
     pub fn status(&self) -> Status {
+        self.status_at(Instant::now())
+    }
+
+    pub fn status_at(&self, now: Instant) -> Status {
         let m = self.connection.model.lock().expect("terminal model");
+        let opening = !m.connected
+            && m.control_connected
+            && m.opening
+            && m.opening_since.is_none_or(|since| {
+                now.saturating_duration_since(since) < rex_rune::connection::OPENING_GRACE
+            });
         Status {
             live: m.connected && m.control_connected,
+            opening,
             owner: m.owner,
+            claiming: !m.owner
+                && m.control_connected
+                && self.pending_claim.is_some_and(|claim| {
+                    !claim.answered
+                        && claim.epoch == m.control_epoch
+                        && now.saturating_duration_since(claim.sent) < INITIAL_SIZE_PATIENCE
+                }),
+            control: m.control_connected,
+            closed_on_server: m.closed_on_server,
             status: m.status.clone(),
         }
     }
@@ -898,7 +1004,9 @@ impl Term {
     }
 
     /// A non-owner never resizes; an owner sends its grid size whenever it changes.
-    pub fn resize_if_owner(&mut self, cell: (f32, f32)) {
+    /// Pre-stream resizes only run while `visible_focused` holds (the pane is visible in the
+    /// focused window) and never for a stream permanently closed on the server.
+    pub fn resize_if_owner(&mut self, cell: (f32, f32), visible_focused: bool) {
         let status = self.status();
         self.initial_size.transition(&status);
         if self.rect[2] <= 0. || self.rect[3] <= 0. {
@@ -910,7 +1018,12 @@ impl Term {
             (cols, rows),
             self.frame.as_ref().map(|frame| (frame.cols, frame.rows)),
         );
-        if !status.owner || !status.live {
+        // An owner sizes a visible focused pane as soon as the host is connected, before the
+        // pane streams, so the first snapshot already comes at this grid's size.
+        let may_resize = status.owner
+            && !status.closed_on_server
+            && (status.live || (status.control && visible_focused));
+        if !may_resize {
             self.last_size = None;
         } else if self.last_size != Some((cols, rows)) {
             self.last_size = Some((cols, rows));
@@ -2778,7 +2891,11 @@ mod tests {
     fn an_owner_waits_once_per_live_ownership_epoch_and_a_non_owner_never_waits() {
         let status = |live, owner| Status {
             live,
+            opening: false,
             owner,
+            claiming: false,
+            control: live,
+            closed_on_server: false,
             status: String::new(),
         };
         let mut size = InitialSize::default();
@@ -2844,7 +2961,11 @@ mod tests {
     fn a_wait_that_runs_out_ends_once_even_if_the_size_never_comes() {
         let status = Status {
             live: true,
+            opening: false,
             owner: true,
+            claiming: false,
+            control: true,
+            closed_on_server: false,
             status: String::new(),
         };
         let mut size = InitialSize::default();
@@ -2860,6 +2981,178 @@ mod tests {
         assert!(
             size.renders(&status),
             "the same ownership epoch doesn't wait again"
+        );
+    }
+
+    #[test]
+    fn a_pending_claim_holds_the_first_frame_like_ownership_and_not_a_moment_longer() {
+        let status = |owner, claiming| Status {
+            live: true,
+            opening: false,
+            owner,
+            claiming,
+            control: true,
+            closed_on_server: false,
+            status: String::new(),
+        };
+        let mut size = InitialSize::default();
+        size.transition(&status(false, true));
+        size.layout((100, 30), Some((80, 24)));
+        assert!(
+            !size.renders(&status(false, true)),
+            "a frame at the old size waits for the claim"
+        );
+        // The claim lands: still one wait, for the frame at this grid's size.
+        size.transition(&status(true, false));
+        assert!(!size.renders(&status(true, false)));
+        size.layout((100, 30), Some((100, 30)));
+        assert!(size.renders(&status(true, false)));
+        // Refused (another client keeps it): drawn as it is, at once.
+        let mut size = InitialSize::default();
+        size.transition(&status(false, true));
+        size.layout((100, 30), Some((80, 24)));
+        size.transition(&status(false, false));
+        assert!(size.renders(&status(false, false)));
+    }
+
+    #[test]
+    fn an_owner_sizes_its_pane_before_the_pane_streams() {
+        let (host, sent) = flume::unbounded();
+        let connection = rex_rune::connection::Connection {
+            model: Default::default(),
+            commands: rex_rune::connection::TerminalSender::new(host, "s".into(), "b".into()),
+            wake: flume::unbounded().1,
+        };
+        {
+            let mut m = connection.model.lock().unwrap();
+            m.owner = true;
+            m.control_connected = true;
+            m.opening = true;
+        }
+        let mut term = Term::new(connection.clone());
+        term.rect = [0., 0., 900., 360.];
+        term.resize_if_owner((9., 18.), true);
+        let resized = sent.try_iter().any(|command| {
+            matches!(command, rex_rune::connection::HostCommand::Terminal { command, .. }
+                if matches!(command, Command::Resize(100, 20, 9, 18)))
+        });
+        assert!(resized, "sized while its stream is still opening");
+        connection.model.lock().unwrap().control_connected = false;
+        term.resize_if_owner((9., 18.), true);
+        assert!(
+            sent.try_iter().next().is_none(),
+            "nothing while the host is away"
+        );
+    }
+
+    #[test]
+    fn pre_stream_resize_skips_hidden_unfocused_and_server_closed_panes() {
+        let (host, sent) = flume::unbounded();
+        let connection = rex_rune::connection::Connection {
+            model: Default::default(),
+            commands: rex_rune::connection::TerminalSender::new(host, "s".into(), "b".into()),
+            wake: flume::unbounded().1,
+        };
+        {
+            let mut m = connection.model.lock().unwrap();
+            m.owner = true;
+            m.control_connected = true;
+            m.opening = true;
+        }
+        let mut term = Term::new(connection.clone());
+        term.rect = [0., 0., 900., 360.];
+        // Hidden tab, background session, or unfocused window: no pre-stream resize.
+        term.resize_if_owner((9., 18.), false);
+        assert!(
+            sent.try_iter().next().is_none(),
+            "pre-stream resize must not fire when not visible in the focused window"
+        );
+        // Server permanently closed the terminal (4000): no resize even when visible and focused.
+        connection.model.lock().unwrap().closed_on_server = true;
+        term.resize_if_owner((9., 18.), true);
+        assert!(
+            sent.try_iter().next().is_none(),
+            "closed-on-server pane must never send Resize"
+        );
+    }
+
+    #[test]
+    fn seeded_size_skips_matching_first_resize_and_sends_when_grid_differs() {
+        let (host, sent) = flume::unbounded();
+        let connection = rex_rune::connection::Connection {
+            model: Default::default(),
+            commands: rex_rune::connection::TerminalSender::new(host, "s".into(), "b".into()),
+            wake: flume::unbounded().1,
+        };
+        {
+            let mut m = connection.model.lock().unwrap();
+            m.owner = true;
+            m.control_connected = true;
+            m.opening = true;
+            m.seeded_size = Some((100, 20));
+        }
+        let mut term = Term::new(connection);
+        term.rect = [0., 0., 900., 360.];
+        term.resize_if_owner((9., 18.), true);
+        assert!(
+            sent.try_iter().next().is_none(),
+            "matching size already sent by bring_up is not sent twice"
+        );
+        term.rect = [0., 0., 990., 360.];
+        term.resize_if_owner((9., 18.), true);
+        assert!(
+            sent.try_iter().any(|c| matches!(
+                c,
+                rex_rune::connection::HostCommand::Terminal {
+                    command: Command::Resize(110, 20, 9, 18),
+                    ..
+                }
+            )),
+            "a differing grid still sends Resize"
+        );
+    }
+
+    #[test]
+    fn pending_claim_clears_on_reconnect_within_patience_and_opening_grace_expires_once() {
+        let (host, _sent) = flume::unbounded();
+        let connection = rex_rune::connection::Connection {
+            model: Default::default(),
+            commands: rex_rune::connection::TerminalSender::new(host, "s".into(), "b".into()),
+            wake: flume::unbounded().1,
+        };
+        let now = Instant::now();
+        {
+            let mut m = connection.model.lock().unwrap();
+            m.connected = false;
+            m.control_connected = true;
+            m.control_epoch = 1;
+            m.opening = true;
+            m.opening_since = Some(now);
+        }
+        let mut term = Term::new(connection.clone());
+        term.pending_claim = Some(PendingClaim {
+            epoch: 1,
+            sent: now,
+            answered: false,
+        });
+        // Within opening grace: no strip.
+        assert!(!term.status_at(now).shows_strip());
+        assert!(term.status_at(now).claiming);
+        // After OPENING_GRACE: strip shows and expire_opening fires once.
+        let after_grace = now + rex_rune::connection::OPENING_GRACE;
+        assert!(term.status_at(after_grace).shows_strip());
+        assert!(term.expire_opening(after_grace));
+        assert!(!term.expire_opening(after_grace));
+        // Reconnect within 500 ms bumps epoch to 2: old epoch's pending claim no longer holds frame.
+        {
+            let mut m = connection.model.lock().unwrap();
+            m.connected = true;
+            m.control_epoch = 2;
+        }
+        let within_patience = now + Duration::from_millis(100);
+        assert!(
+            !term.status_at(within_patience).claiming,
+            "epoch change within 500 ms invalidates old pending claim"
         );
     }
 

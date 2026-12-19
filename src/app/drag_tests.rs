@@ -140,6 +140,42 @@ fn slots_follow_midpoints_and_never_ask_for_either_side_of_the_source() {
 }
 
 #[test]
+fn keep_tabs_in_toolbar_keeps_menus_and_drag_on_their_own_axis() {
+    let (mut s, rx) = workspace_for_drag(true, true);
+    s.settings.interface.keep_tabs_in_toolbar = true;
+    let mut rt = runtime(s);
+    settle(&mut rt);
+    for (key, label) in [
+        ("tab:split", "Move left"),
+        ("sidebar-tab:0:s:split", "Move up"),
+    ] {
+        secondary_click(&mut rt, key);
+        assert!(
+            rt.state
+                .entries()
+                .iter()
+                .any(|e| e.label == label && e.enabled)
+        );
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+    }
+    let from = visible_center(&rt, "tab:split");
+    let to = at(&rt, "tab:single", 0.25, 0.5);
+    down(&mut rt, from);
+    motion(&mut rt, to);
+    assert_eq!(element(&rt, "drag-insertion").rect[2], 2.);
+    up(&mut rt, to);
+    assert_eq!(
+        commands(&rx),
+        [(
+            EPOCH,
+            "session.move_window",
+            json!({"session_id": "s", "window_id": "split", "before_window_id": "single"})
+        )]
+    );
+}
+
+#[test]
 fn toolbar_reorders_at_minimum_size_without_selecting_or_moving_pills_locally() {
     let (s, rx) = workspace_for_drag(false, false);
     let mut rt = runtime_at(s, (640., 480.));

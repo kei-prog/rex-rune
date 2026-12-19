@@ -658,3 +658,399 @@ fn navigation_keys_and_mouse_buttons_do_not_leak_to_a_tracking_terminal() {
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
+
+/// `HostCommand::Navigate` carries `claim` and `size` only when `claim_visible` would claim:
+/// focused ordinary window, outside workspace slots, and not returning to a tab already claimed
+/// in this focus period.
+#[test]
+fn navigation_claims_only_when_focused_outside_slots_and_not_already_claimed() {
+    use rex_rune::connection::{Connection, TerminalSender};
+    let (mut ws, rx) = tabbed_workspace("single");
+    ws.hosts[0].model.connection_epoch = 7;
+    ws.hosts[0]
+        .model
+        .sessions
+        .push(rexrs::api::session::Session {
+            session_id: "other".into(),
+            label: "other".into(),
+        });
+    let mut other_view = ws.hosts[0].model.views["s"].clone();
+    other_view.session_id = Some("other".into());
+    other_view.label = Some("other".into());
+    other_view.active_window_id = Some("w2".into());
+    other_view.windows.truncate(1);
+    other_view.windows[0].window_id = Some("w2".into());
+    other_view.windows[0].focused_block_id = Some("block:o1".into());
+    other_view.windows[0].layers[0].blocks[0].block_id = Some("block:o1".into());
+    if let Some(layout) = &mut other_view.windows[0].layers[0].layout {
+        layout.block_id = Some("block:o1".into());
+    }
+    ws.hosts[0].model.views.insert("other".into(), other_view);
+    let (sender, _sent) = flume::unbounded();
+    let connection = Connection {
+        model: Default::default(),
+        commands: TerminalSender::new(sender, "s".into(), "block:a".into()),
+        wake: flume::unbounded().1,
+    };
+    let mut term = crate::app::term::Term::new(connection);
+    term.rect = [0., 0., 900., 360.];
+    ws.terminals.insert(ws.term_key("block:a"), term);
+    let mut rt = runtime(ws);
+
+    // 1. Focused ordinary window switching to an unclaimed session claims and sends single-pane size.
+    while rx.try_recv().is_ok() {}
+    rt.update(|s, tx| s.select_visit(0, "other".into(), tx));
+    let nav = rx
+        .try_iter()
+        .find_map(|c| match c {
+            HostCommand::Navigate {
+                epoch, claim, size, ..
+            } => Some((epoch, claim, size)),
+            _ => None,
+        })
+        .expect("navigate sent");
+    assert_eq!(nav.0, Some(7), "epoch captured from live host model");
+    assert!(nav.1, "focused ordinary window claims an unvisited session");
+    assert!(
+        nav.2.is_some(),
+        "single unzoomed tiled pane supplies a size hint"
+    );
+
+    // 2. Returning to a tab whose block was already claimed in this focus period must not reclaim.
+    rt.update(|s, tx| {
+        let host_id = s.hosts[0].id;
+        s.claimed.insert((host_id, "block:o1".into()));
+        s.select_visit(0, "other".into(), tx);
+    });
+    let nav = rx
+        .try_iter()
+        .find_map(|c| match c {
+            HostCommand::Navigate { claim, size, .. } => Some((claim, size)),
+            _ => None,
+        })
+        .expect("navigate sent");
+    assert_eq!(nav, (false, None), "already-claimed tab is not re-claimed");
+
+    // 3. Unfocused window never claims or sizes.
+    rt.window_focus(false);
+    rt.frame(1. / 60.);
+    assert!(!rt.state.window_focused);
+    while rx.try_recv().is_ok() {}
+    rt.update(|s, tx| {
+        s.claimed.clear();
+        s.select_visit(0, "other".into(), tx);
+    });
+    let nav = rx
+        .try_iter()
+        .find_map(|c| match c {
+            HostCommand::Navigate { claim, size, .. } => Some((claim, size)),
+            _ => None,
+        })
+        .expect("navigate sent");
+    assert_eq!(nav, (false, None), "unfocused window never claims or sizes");
+
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+/// A pane claimed by `bring_up` is recorded in `Workspace::claimed` via `bring_up_claimed`,
+/// so `claim_visible` skips a duplicate Claim in the same focus period and does not reclaim if
+/// another client takes it. Conversely, refocusing ALWAYS sends one Claim even if the cached
+/// view still reports `owner == Some(client_id)` (K4).
+#[test]
+fn switch_claimed_pane_is_recorded_in_focus_period_so_another_client_is_not_reclaimed() {
+    use rex_rune::connection::BringUpClaim;
+    let (mut ws, rx) = tabbed_workspace("single");
+    ws.hosts[0].model.connection_epoch = 3;
+    ws.hosts[0].model.client_id = "me".into();
+    ws.hosts[0].model.views.get_mut("s").unwrap().windows[0].layers[0].blocks[0].owner =
+        Some("me".into());
+    *ws.hosts[0].connection.model.lock().unwrap() = ws.hosts[0].model.clone();
+    let mut rt = runtime(ws);
+
+    // 1. Worker reports `bring_up_claimed` for this focus period: `sync` records `block:a` in
+    //    `claimed` and sends no redundant Claim.
+    while rx.try_recv().is_ok() {}
+    rt.update(|s, tx| {
+        s.claimed.clear();
+        s.claimed_tabs.clear();
+        let focus_generation = Some(s.focus_generation);
+        s.hosts[0]
+            .connection
+            .model
+            .lock()
+            .unwrap()
+            .bring_up_claimed
+            .push(BringUpClaim {
+                epoch: 3,
+                focus_generation,
+                session: "s".into(),
+                window: Some("single".into()),
+                blocks: vec!["block:a".into()],
+            });
+        s.sync(0, tx);
+    });
+    assert!(
+        !rx.try_iter()
+            .any(|c| matches!(c, HostCommand::Claim { .. })),
+        "bring_up-claimed block sends no redundant Claim"
+    );
+
+    // 2. Another client takes ownership in the same focus period: we must leave it alone (K4).
+    rt.update(|s, tx| {
+        s.hosts[0]
+            .connection
+            .model
+            .lock()
+            .unwrap()
+            .views
+            .get_mut("s")
+            .unwrap()
+            .windows[0]
+            .layers[0]
+            .blocks[0]
+            .owner = Some("other-client".into());
+        s.sync(0, tx);
+    });
+    assert!(
+        !rx.try_iter()
+            .any(|c| matches!(c, HostCommand::Claim { .. })),
+        "pane claimed in this focus period is not re-claimed when another client takes it"
+    );
+
+    // 3. Even when the cached view still says `owner == Some("me")`, refocusing starts a new
+    //    focus period and sends one Claim (another client may have taken it unseen).
+    rt.update(|s, _| {
+        s.hosts[0].model.views.get_mut("s").unwrap().windows[0].layers[0].blocks[0].owner =
+            Some("me".into());
+        s.hosts[0]
+            .connection
+            .model
+            .lock()
+            .unwrap()
+            .views
+            .get_mut("s")
+            .unwrap()
+            .windows[0]
+            .layers[0]
+            .blocks[0]
+            .owner = Some("me".into());
+    });
+    rt.window_focus(false);
+    rt.frame(1. / 60.);
+    while rx.try_recv().is_ok() {}
+    rt.window_focus(true);
+    rt.frame(1. / 60.);
+    let claims: Vec<_> = rx
+        .try_iter()
+        .filter(|c| matches!(c, HostCommand::Claim { blocks, .. } if blocks == &vec!["block:a".to_owned()]))
+        .collect();
+    assert_eq!(
+        claims.len(),
+        1,
+        "refocus sends one Claim even if cached view says owner == us"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+/// A tab claimed in this focus period is remembered in `Workspace::claimed_tabs` even if a
+/// reconnect drops `HostModel::views`, so navigating back to it does not pipeline `claim: true`.
+#[test]
+fn navigation_does_not_reclaim_tab_whose_view_was_dropped_by_reconnect() {
+    let (mut ws, rx) = tabbed_workspace("single");
+    ws.hosts[0]
+        .model
+        .sessions
+        .push(rexrs::api::session::Session {
+            session_id: "other".into(),
+            label: "other".into(),
+        });
+    let mut rt = runtime(ws);
+
+    // Record tab `w2` in session `other` as claimed in this focus period, then drop cached views
+    // (as a reconnect does while the window remains focused).
+    rt.update(|s, _| {
+        let host_id = s.hosts[0].id;
+        s.claimed_tabs
+            .insert((host_id, "other".into(), "w2".into()));
+        s.hosts[0].model.views.clear();
+    });
+    while rx.try_recv().is_ok() {}
+    rt.update(|s, tx| {
+        s.navigate_to(
+            Visit {
+                host: s.hosts[0].id,
+                session: "other".into(),
+                window: Some("w2".into()),
+            },
+            tx,
+        );
+    });
+    let nav = rx
+        .try_iter()
+        .find_map(|c| match c {
+            HostCommand::Navigate { claim, size, .. } => Some((claim, size)),
+            _ => None,
+        })
+        .expect("navigate sent");
+    assert_eq!(
+        nav,
+        (false, None),
+        "named tab already claimed in this focus period is not re-claimed after views drop"
+    );
+
+    // Session-only switch (`window: None`) with uncached views also refrains from claiming.
+    rt.update(|s, tx| s.select_visit(0, "other".into(), tx));
+    let nav = rx
+        .try_iter()
+        .find_map(|c| match c {
+            HostCommand::Navigate { claim, size, .. } => Some((claim, size)),
+            _ => None,
+        })
+        .expect("navigate sent");
+    assert_eq!(
+        nav,
+        (false, None),
+        "uncached session with a claimed tab in this focus period does not pipeline claim"
+    );
+
+    // Blur + refocus clears `claimed_tabs`, so a new focus period claims again.
+    rt.window_focus(false);
+    rt.frame(1. / 60.);
+    rt.window_focus(true);
+    rt.frame(1. / 60.);
+    while rx.try_recv().is_ok() {}
+    rt.update(|s, tx| s.select_visit(0, "other".into(), tx));
+    let claim = rx
+        .try_iter()
+        .find_map(|c| match c {
+            HostCommand::Navigate { claim, .. } => Some(claim),
+            _ => None,
+        })
+        .expect("navigate sent");
+    assert!(claim, "new focus period claims again");
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+/// Hidden tabs, background sessions, and unfocused windows never send pre-stream `Resize` on
+/// sync, terminal wake, or font change; a refused claim clears `Status::claiming` at once so
+/// the first frame draws immediately.
+#[test]
+fn pre_stream_resize_and_refused_claim_behave_accurately_in_workspace() {
+    use rex_rune::connection::{ClaimOutcome, ClaimResult, Command, Connection, TerminalSender};
+    let (mut ws, _rx) = tabbed_workspace("single");
+    ws.hosts[0].model.connection_epoch = 4;
+    let (sender, sent) = flume::unbounded();
+    // Create an owned pre-stream pane belonging to a hidden tab ("block:hidden") and one on the
+    // active tab ("block:a").
+    let mk_conn = |block: &str, owner: bool| {
+        let conn = Connection {
+            model: Default::default(),
+            commands: TerminalSender::new(sender.clone(), "s".into(), block.into()),
+            wake: flume::unbounded().1,
+        };
+        {
+            let mut m = conn.model.lock().unwrap();
+            m.owner = owner;
+            m.control_connected = true;
+            m.control_epoch = 4;
+            m.opening = true;
+            m.opening_since = Some(Instant::now());
+        }
+        conn
+    };
+    let hidden_conn = mk_conn("block:hidden", true);
+    let active_conn = mk_conn("block:a", false);
+    ws.hosts[0]
+        .model
+        .terminals
+        .insert("block:hidden".into(), hidden_conn.clone());
+    ws.hosts[0]
+        .model
+        .terminals
+        .insert("block:a".into(), active_conn.clone());
+    *ws.hosts[0].connection.model.lock().unwrap() = ws.hosts[0].model.clone();
+    let mut hidden_term = crate::app::term::Term::new(hidden_conn);
+    hidden_term.rect = [0., 0., 900., 360.];
+    ws.terminals
+        .insert(ws.term_key("block:hidden"), hidden_term);
+    let mut active_term = crate::app::term::Term::new(active_conn.clone());
+    active_term.rect = [0., 0., 900., 360.];
+    active_term.pending_claim = Some(crate::app::term::PendingClaim {
+        epoch: 4,
+        sent: Instant::now(),
+        answered: false,
+    });
+    ws.terminals.insert(ws.term_key("block:a"), active_term);
+    let mut rt = runtime(ws);
+
+    // 1. Hidden-tab owned pre-stream pane must not resize on sync, wake, or font change.
+    while sent.try_recv().is_ok() {}
+    rt.update(|s, tx| {
+        let hidden_key = s.term_key("block:hidden");
+        s.sync(0, tx);
+        s.refresh_terminal(&hidden_key);
+        s.resize_terminals();
+    });
+    assert!(
+        !sent.try_iter().any(|c| matches!(
+            c,
+            HostCommand::Terminal {
+                block,
+                command: Command::Resize(..),
+                ..
+            } if block == "block:hidden"
+        )),
+        "hidden tab must not send pre-stream Resize"
+    );
+
+    // 2. Unfocused window must not send pre-stream Resize even for the active tab.
+    rt.window_focus(false);
+    rt.frame(1. / 60.);
+    active_conn.model.lock().unwrap().owner = true;
+    while sent.try_recv().is_ok() {}
+    rt.update(|s, tx| {
+        s.sync(0, tx);
+        s.resize_terminals();
+    });
+    assert!(
+        !sent.try_iter().any(|c| matches!(
+            c,
+            HostCommand::Terminal {
+                block,
+                command: Command::Resize(..),
+                ..
+            } if block == "block:a"
+        )),
+        "unfocused window must not send pre-stream Resize"
+    );
+
+    // 3. Refused claim clears `Status::claiming` immediately so first frame renders at once.
+    active_conn.model.lock().unwrap().owner = false;
+    active_conn.model.lock().unwrap().connected = true;
+    rt.update(|s, tx| {
+        let key = s.term_key("block:a");
+        s.terminals.get_mut(&key).unwrap().pending_claim = Some(crate::app::term::PendingClaim {
+            epoch: 4,
+            sent: Instant::now(),
+            answered: false,
+        });
+        assert!(s.terminals[&key].status().claiming);
+        s.hosts[0]
+            .connection
+            .model
+            .lock()
+            .unwrap()
+            .claim_results
+            .push(ClaimResult {
+                epoch: 4,
+                blocks: vec!["block:a".into()],
+                outcome: ClaimOutcome::Refused,
+            });
+        s.sync(0, tx);
+        assert!(
+            !s.terminals[&key].status().claiming,
+            "refused claim immediately clears Status::claiming"
+        );
+    });
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}

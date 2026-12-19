@@ -46,7 +46,7 @@ pub(super) fn merged(s: &Workspace) -> bool {
 pub(super) fn has_strip(s: &Workspace) -> bool {
     s.focused_key()
         .and_then(|key| s.terminals.get(&key))
-        .is_some_and(|t| !t.status().live)
+        .is_some_and(|t| t.status().shows_strip())
 }
 
 /// Whether `title` ends with the whole of `path`, not only its last letters.

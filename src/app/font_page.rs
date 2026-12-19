@@ -445,12 +445,16 @@ impl Workspace {
     /// terminal this client sizes is told the rows and columns it now has.
     pub fn resize_terminals(&mut self) {
         let cell = self.metrics().cell;
-        for term in self.terminals.values_mut() {
-            term.last_size = None;
-            term.resize_if_owner(cell);
+        let keys: Vec<_> = self.terminals.keys().cloned().collect();
+        for key in &keys {
+            let visible_focused = self.pane_visible_in_focused_window(key);
+            if let Some(term) = self.terminals.get_mut(key) {
+                term.last_size = None;
+                term.resize_if_owner(cell, visible_focused);
+            }
         }
         // Find also uses cell boundaries; unowned panes receive no resize reply to wake it.
-        for key in self.terminals.keys().cloned().collect::<Vec<_>>() {
+        for key in keys {
             self.place_find(&key);
         }
     }

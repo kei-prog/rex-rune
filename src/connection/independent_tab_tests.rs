@@ -56,6 +56,10 @@ struct Fake {
     focus_undone: bool,
     /// Another client focuses this tab while a `session.move_block` is handled.
     switch_on_move: Option<String>,
+    /// Destroy the session right after `session.focus_block` succeeds, before the view read.
+    destroy_after_focus_block: bool,
+    /// Return this API error on the next `session.attach` / `session.view` read.
+    fail_view_read: Option<&'static str>,
 }
 
 fn tab(id: &str, blocks: &[&str]) -> Tab {
@@ -227,6 +231,9 @@ impl Fake {
                 (Ok(boot), vec![])
             }
             "session.attach_all" => (Ok(json!({"sessions": self.listed()})), vec![]),
+            "session.attach" | "session.view" if self.fail_view_read.is_some() => {
+                (Err(self.fail_view_read.take().unwrap()), vec![])
+            }
             "session.attach" | "session.view" if !exists => (Err("session_not_found"), vec![]),
             "session.attach" => (
                 Ok(json!({"client_id": "client:test", "view": self.view(&session)})),
@@ -317,7 +324,12 @@ impl Fake {
                 let s = self.session(&session).unwrap();
                 let window = s.tabs.iter().find(|t| t.blocks.iter().any(|b| b == block));
                 s.active = window.map(|t| t.id.clone());
-                (Ok(json!({})), vec![self.changed(&session)])
+                let events = vec![self.changed(&session)];
+                if self.destroy_after_focus_block {
+                    self.destroy_after_focus_block = false;
+                    self.sessions.retain(|s| s.id != session);
+                }
+                (Ok(json!({})), events)
             }
             // The moved block goes beside its anchor. Moving the active tab's focused pane
             // takes the active tab with it; any other pane leaves it.
@@ -501,9 +513,13 @@ async fn navigated(host: &HostConnection, id: u64, session: &str, window: Option
     host.commands
         .send(HostCommand::Navigate {
             id,
+            epoch: None,
             deadline: Instant::now() + Duration::from_secs(8),
             session: session.into(),
             window: window.map(str::to_owned),
+            claim: false,
+            focus_generation: None,
+            size: None,
         })
         .unwrap();
     until(host, |m| m.navigation_result == Some((id, true))).await;
@@ -550,6 +566,1088 @@ fn navigation_rpcs(server: &Server, from: usize, session: &str) -> Vec<String> {
         .filter(|s| s.payload["session_id"] == session)
         .map(|s| s.method)
         .collect()
+}
+
+/// A switch opens its panes in one round trip after the attach: it takes them (as the UI would
+/// right after), sizes a lone pane to the grid the UI gives it, then fetches their tickets, so
+/// the first snapshot comes at that size.
+#[tokio::test]
+async fn a_switch_claims_sizes_and_fetches_tickets_for_its_panes_in_one_go() {
+    for (claim, size) in [(true, Some((100, 30, 9, 18))), (false, None)] {
+        let server = Server::start(Fake::with(vec![
+            (S, vec![tab("t", &[])], "t"),
+            (R, vec![tab("r", &["block:r1"])], "r"),
+        ]))
+        .await;
+        let host = server.spawn(false);
+        connected(&host).await;
+        let from = log_len(&server);
+        host.commands
+            .send(HostCommand::Navigate {
+                id: 1,
+                epoch: Some(host.model.lock().unwrap().connection_epoch),
+                deadline: Instant::now() + Duration::from_secs(8),
+                session: R.into(),
+                window: None,
+                claim,
+                focus_generation: None,
+                size,
+            })
+            .unwrap();
+        until(&host, |m| m.navigation_result == Some((1, true))).await;
+        let seen = sent_after(&server, from);
+        let methods = navigation_rpcs(&server, from, R);
+        let at = |method: &str| methods.iter().position(|m| m == method);
+        assert!(at("session.attach") < at("data.connect"), "{methods:?}");
+        let ticket = seen.iter().find(|s| s.method == "data.connect").unwrap();
+        assert_eq!(ticket.payload["block_id"], "block:r1");
+        if !claim {
+            assert_eq!(at("session.own_block"), None, "{methods:?}");
+            assert_eq!(at("com.superlogical.terminal.resize"), None, "{methods:?}");
+            continue;
+        }
+        let own = seen
+            .iter()
+            .find(|s| s.method == "session.own_block")
+            .unwrap();
+        assert_eq!(own.payload["block_ids"], json!(["block:r1"]));
+        assert_eq!(own.payload["mode"], "take");
+        let resize = seen
+            .iter()
+            .find(|s| s.method == "com.superlogical.terminal.resize")
+            .unwrap();
+        assert_eq!(resize.payload["block_id"], "block:r1");
+        assert_eq!(
+            (
+                &resize.payload["args"]["columns"],
+                &resize.payload["args"]["rows"]
+            ),
+            (&json!(100), &json!(30))
+        );
+        assert!(
+            at("session.attach") < at("session.own_block"),
+            "{methods:?}"
+        );
+        assert!(at("session.own_block") < at("com.superlogical.terminal.resize"));
+        assert!(at("com.superlogical.terminal.resize") < at("data.connect"));
+    }
+}
+
+/// A `Navigate` carrying an older connection epoch is rejected before `attach`, `predial`, or
+/// any pipelined `bring_up` request can run on the new connection.
+#[tokio::test]
+async fn stale_epoch_navigation_is_rejected_without_pipelined_requests() {
+    let server = Server::start(Fake::with(vec![
+        (S, vec![tab("t", &[])], "t"),
+        (R, vec![tab("r", &["block:r1"])], "r"),
+    ]))
+    .await;
+    let host = server.spawn(false);
+    connected(&host).await;
+    let live_epoch = host.model.lock().unwrap().connection_epoch;
+    let from = log_len(&server);
+    host.commands
+        .send(HostCommand::Navigate {
+            id: 1,
+            epoch: Some(live_epoch.saturating_sub(1)),
+            deadline: Instant::now() + Duration::from_secs(8),
+            session: R.into(),
+            window: None,
+            claim: true,
+            focus_generation: None,
+            size: Some((100, 30, 9, 18)),
+        })
+        .unwrap();
+    until(&host, |m| m.navigation_result == Some((1, false))).await;
+    let methods = navigation_rpcs(&server, from, R);
+    for forbidden in [
+        "session.attach",
+        "session.own_block",
+        "com.superlogical.terminal.resize",
+        "data.connect",
+    ] {
+        assert!(
+            !methods.iter().any(|m| m == forbidden),
+            "stale epoch Navigate must not send {forbidden}: {methods:?}"
+        );
+    }
+    assert_eq!(host.model.lock().unwrap().selected.as_deref(), Some(S));
+}
+
+/// `bring_up` never resizes a multi-pane split or claims in workspace-slot mode, and a
+/// background prefetch/view fetch never claims, resizes, or opens data tickets.
+#[tokio::test]
+async fn bring_up_never_resizes_split_or_workspace_slot_and_prefetch_never_claims() {
+    // 1. Multi-pane split: claims both panes and fetches both tickets, sends zero resize.
+    let server = Server::start(Fake::with(vec![
+        (S, vec![tab("t", &[])], "t"),
+        (R, vec![tab("r", &["block:r1", "block:r2"])], "r"),
+    ]))
+    .await;
+    let host = server.spawn(false);
+    connected(&host).await;
+    let from = log_len(&server);
+    host.commands
+        .send(HostCommand::Navigate {
+            id: 1,
+            epoch: Some(host.model.lock().unwrap().connection_epoch),
+            deadline: Instant::now() + Duration::from_secs(8),
+            session: R.into(),
+            window: None,
+            claim: true,
+            focus_generation: None,
+            size: Some((100, 30, 9, 18)),
+        })
+        .unwrap();
+    until(&host, |m| m.navigation_result == Some((1, true))).await;
+    let methods = navigation_rpcs(&server, from, R);
+    assert!(methods.iter().any(|m| m == "session.own_block"));
+    assert!(
+        !methods
+            .iter()
+            .any(|m| m == "com.superlogical.terminal.resize"),
+        "a split tab must not receive the single-pane size guess: {methods:?}"
+    );
+    drop(host);
+
+    // 2. Workspace slot mode (`VisibleWindows` active): `bring_up` refuses `claim: true` and `size`.
+    let server = Server::start(Fake::with(vec![
+        (S, vec![tab("t", &[])], "t"),
+        (R, vec![tab("r", &["block:r1"])], "r"),
+    ]))
+    .await;
+    let host = server.spawn(false);
+    connected(&host).await;
+    host.commands
+        .send(HostCommand::VisibleWindows(Visible::Windows(vec![
+            VisibleWindow {
+                session: S.into(),
+                window: Some("t".into()),
+            },
+        ])))
+        .unwrap();
+    until(&host, |m| !m.visible_windows.is_empty()).await;
+    let from = log_len(&server);
+    host.commands
+        .send(HostCommand::Navigate {
+            id: 2,
+            epoch: Some(host.model.lock().unwrap().connection_epoch),
+            deadline: Instant::now() + Duration::from_secs(8),
+            session: R.into(),
+            window: None,
+            claim: true,
+            focus_generation: None,
+            size: Some((100, 30, 9, 18)),
+        })
+        .unwrap();
+    until(&host, |m| m.navigation_result == Some((2, true))).await;
+    let methods = navigation_rpcs(&server, from, R);
+    assert!(
+        !methods.iter().any(|m| m == "session.own_block"),
+        "workspace slots must never take ownership in bring_up: {methods:?}"
+    );
+    assert!(
+        !methods
+            .iter()
+            .any(|m| m == "com.superlogical.terminal.resize"),
+        "workspace slots must never resize in bring_up: {methods:?}"
+    );
+    drop(host);
+
+    // 3. Background `FetchView` / `PrefetchViews` never claims, resizes, or fetches tickets.
+    let server = Server::start(Fake::with(vec![
+        (S, vec![tab("t", &[])], "t"),
+        (R, vec![tab("r", &["block:r1"])], "r"),
+    ]))
+    .await;
+    let host = server.spawn(false);
+    connected(&host).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    host.commands
+        .send(HostCommand::FetchView {
+            id: 9,
+            epoch,
+            deadline: Instant::now() + Duration::from_secs(8),
+            session: R.into(),
+        })
+        .unwrap();
+    until(&host, |m| m.views.contains_key(R)).await;
+    let methods = navigation_rpcs(&server, 0, R);
+    assert!(
+        methods.iter().any(|m| m == "session.view"),
+        "background view read uses session.view: {methods:?}"
+    );
+    for forbidden in [
+        "session.attach",
+        "session.own_block",
+        "com.superlogical.terminal.resize",
+        "data.connect",
+    ] {
+        assert!(
+            !methods.iter().any(|m| m == forbidden),
+            "background view fetch must never send {forbidden}: {methods:?}"
+        );
+    }
+}
+
+/// When earlier detached replies in `bring_up` error or arrive after the final awaited
+/// `data.connect`, the switch still completes and each missed step falls back to the normal path:
+/// owner stays un-updated (for `claim_visible`), missing tickets fall back to `HostCommand::Ticket`,
+/// and failed theme declarations fall back to `declare_themes`.
+#[tokio::test]
+async fn bring_up_falls_back_when_detached_replies_error_or_arrive_late() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let fallback_ticket_seen = Arc::new(tokio::sync::Notify::new());
+    let fallback_theme_seen = Arc::new(tokio::sync::Notify::new());
+    let ticket_notify = fallback_ticket_seen.clone();
+    let theme_notify = fallback_theme_seen.clone();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 37).await;
+        let mut seq = 1u64;
+        let mut held_r1_ticket: Option<Value> = None;
+        let mut r1_ticket_requests = 0usize;
+        let mut theme_requests = 0usize;
+        let r_view = || {
+            json!({
+                "session_id": R,
+                "label": R,
+                "revision": 1,
+                "active_window_id": "r",
+                "windows": [{
+                    "window_id": "r",
+                    "label": "r",
+                    "focused_block_id": "block:r1",
+                    "layers": [{
+                        "kind": "tiled",
+                        "bounds": [0, 0, 1, 1],
+                        "layout": {"type": "split", "direction": "horizontal", "ratio": 0.5,
+                            "first": {"type": "leaf", "block_id": "block:r1"},
+                            "second": {"type": "leaf", "block_id": "block:r2"}},
+                        "blocks": [
+                            {"block_id": "block:r1", "creator_name": activity::TERMINAL, "owner": "other"},
+                            {"block_id": "block:r2", "creator_name": activity::TERMINAL},
+                        ]
+                    }]
+                }]
+            })
+        };
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let method = req["method"].as_str().unwrap_or_default();
+            seq += 1;
+            match method {
+                "session.bootstrap" => {
+                    let mut b = serde_json::to_value(boot()).unwrap();
+                    b["attach_all"]["sessions"] = json!([
+                        {"session_id": S, "label": S},
+                        {"session_id": R, "label": R},
+                    ]);
+                    reply(&mut ws, &req, seq, b).await;
+                }
+                "session.attach" if req["payload"]["session_id"] == R => {
+                    reply(
+                        &mut ws,
+                        &req,
+                        seq,
+                        json!({"client_id": "client:test", "view": r_view()}),
+                    )
+                    .await;
+                }
+                "session.view" => {
+                    reply(&mut ws, &req, seq, r_view()).await;
+                }
+                "session.own_block" => {
+                    send(
+                        &mut ws,
+                        json!({"type": "response", "id": req["id"], "seq": seq,
+                            "error": {"code": "conflict", "status": 409, "message": "busy"}}),
+                    )
+                    .await;
+                }
+                "com.superlogical.terminal.set_theme" => {
+                    theme_requests += 1;
+                    if theme_requests == 1 {
+                        // First (pipelined) attempt fails with an API error.
+                        send(
+                            &mut ws,
+                            json!({"type": "response", "id": req["id"], "seq": seq,
+                                "error": {"code": "conflict", "status": 409, "message": "try again"}}),
+                        )
+                        .await;
+                    } else {
+                        // Fallback `declare_themes` retries and succeeds.
+                        reply(&mut ws, &req, seq, json!({})).await;
+                        theme_notify.notify_one();
+                    }
+                }
+                "data.connect" if req["payload"]["block_id"] == "block:r1" => {
+                    r1_ticket_requests += 1;
+                    if r1_ticket_requests == 1 {
+                        // Hold the detached reply until after `block:r2`'s awaited reply so
+                        // `bring_up`'s `try_recv()` sees it missing.
+                        held_r1_ticket = Some(req);
+                    } else {
+                        reply(
+                            &mut ws,
+                            &req,
+                            seq,
+                            json!({"ticket": "fallback-r1", "expires_in_ms": 30_000}),
+                        )
+                        .await;
+                        ticket_notify.notify_one();
+                    }
+                }
+                "data.connect" if req["payload"]["block_id"] == "block:r2" => {
+                    reply(
+                        &mut ws,
+                        &req,
+                        seq,
+                        json!({"ticket": "early-r2", "expires_in_ms": 30_000}),
+                    )
+                    .await;
+                    if let Some(late) = held_r1_ticket.take() {
+                        seq += 1;
+                        reply(
+                            &mut ws,
+                            &late,
+                            seq,
+                            json!({"ticket": "late-r1", "expires_in_ms": 30_000}),
+                        )
+                        .await;
+                    }
+                }
+                _ => reply(&mut ws, &req, seq, json!({})).await,
+            }
+        }
+    });
+
+    let mut theme = SetTheme::new();
+    theme.background = Some("#001528".into());
+    let host = HostConnection::spawn(endpoint, None, None, None, true, Some(theme));
+    connected(&host).await;
+    // Plant an already-expired early ticket to confirm `bring_up` prunes expired entries before extend.
+    host.model.lock().unwrap().early_tickets.insert(
+        "block:expired".into(),
+        (
+            "old".into(),
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        ),
+    );
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    host.commands
+        .send(HostCommand::Navigate {
+            id: 1,
+            epoch: Some(epoch),
+            deadline: Instant::now() + Duration::from_secs(8),
+            session: R.into(),
+            window: None,
+            claim: true,
+            focus_generation: None,
+            size: None,
+        })
+        .unwrap();
+    until(&host, |m| m.navigation_result == Some((1, true))).await;
+
+    // 1. Failed `own_block` left `block:r1`'s owner as "other" and `block:r2` unowned, exposed
+    //    `ClaimOutcome::Refused` and `bring_up_claimed`, pruned expired tickets, and left `early_sizes` empty.
+    {
+        let m = host.model.lock().unwrap();
+        let blocks = &m.views[R].windows[0].layers[0].blocks;
+        assert_eq!(blocks[0].owner.as_deref(), Some("other"));
+        assert_eq!(blocks[1].owner.as_deref(), None);
+        assert!(
+            !m.early_tickets.contains_key("block:expired"),
+            "expired early_tickets entry must be pruned before extend"
+        );
+        assert!(m.early_sizes.is_empty());
+        assert!(m.claim_results.iter().any(|r| {
+            r.epoch == epoch
+                && r.outcome == ClaimOutcome::Refused
+                && r.blocks == vec!["block:r1", "block:r2"]
+        }));
+        assert!(m.bring_up_claimed.iter().any(|c| {
+            c.epoch == epoch
+                && c.session == R
+                && c.window.as_deref() == Some("r")
+                && c.blocks == vec!["block:r1", "block:r2"]
+        }));
+    }
+
+    // 2. Missing detached `data.connect` for `block:r1` fell back to `HostCommand::Ticket`.
+    tokio::time::timeout(Duration::from_secs(5), fallback_ticket_seen.notified())
+        .await
+        .expect("block:r1 should fall back to asking for its own data.connect ticket");
+
+    // 3. Failed pipelined `SetTheme` was not recorded in `state.themed`, so `declare_themes`
+    //    fell back and declared the theme on the unowned block.
+    tokio::time::timeout(Duration::from_secs(5), fallback_theme_seen.notified())
+        .await
+        .expect("failed pipelined SetTheme should fall back to declare_themes");
+    until(&host, |m| m.theme_declared).await;
+    drop(host);
+    server.abort();
+}
+
+/// If the control connection drops during `bring_up`'s awaited `data.connect`, navigation fails
+/// instead of reporting success on a dead socket, and `early_tickets` are cleared.
+#[tokio::test]
+async fn bring_up_propagates_transport_drop_instead_of_reporting_success() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let dropped_on_connect = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dropped_flag = dropped_on_connect.clone();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 37).await;
+        let mut seq = 1u64;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let method = req["method"].as_str().unwrap_or_default();
+            seq += 1;
+            match method {
+                "session.bootstrap" => {
+                    let mut b = serde_json::to_value(boot()).unwrap();
+                    b["attach_all"]["sessions"] = json!([
+                        {"session_id": S, "label": S},
+                        {"session_id": R, "label": R},
+                    ]);
+                    reply(&mut ws, &req, seq, b).await;
+                }
+                "session.attach" if req["payload"]["session_id"] == R => {
+                    reply(
+                        &mut ws,
+                        &req,
+                        seq,
+                        json!({"client_id": "client:test", "view": {
+                            "session_id": R,
+                            "label": R,
+                            "revision": 1,
+                            "active_window_id": "r",
+                            "windows": [{
+                                "window_id": "r",
+                                "label": "r",
+                                "focused_block_id": "block:r1",
+                                "layers": [{
+                                    "kind": "tiled",
+                                    "bounds": [0, 0, 1, 1],
+                                    "layout": {"type": "leaf", "block_id": "block:r1"},
+                                    "blocks": [{"block_id": "block:r1", "creator_name": activity::TERMINAL}]
+                                }]
+                            }]
+                        }}),
+                    )
+                    .await;
+                }
+                "data.connect" => {
+                    // Drop the control socket mid-`bring_up`.
+                    dropped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    drop(ws);
+                    return;
+                }
+                _ => reply(&mut ws, &req, seq, json!({})).await,
+            }
+        }
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    host.commands
+        .send(HostCommand::Navigate {
+            id: 1,
+            epoch: Some(epoch),
+            deadline: Instant::now() + Duration::from_secs(8),
+            session: R.into(),
+            window: None,
+            claim: true,
+            focus_generation: None,
+            size: Some((100, 30, 9, 18)),
+        })
+        .unwrap();
+    until(&host, |m| m.navigation_result == Some((1, false))).await;
+    assert!(
+        dropped_on_connect.load(std::sync::atomic::Ordering::SeqCst),
+        "failure must come from transport drop during bring_up's data.connect"
+    );
+    {
+        let m = host.model.lock().unwrap();
+        assert_eq!(m.selected.as_deref(), Some(S));
+        assert!(m.early_tickets.is_empty());
+        assert!(m.early_sizes.is_empty());
+    }
+    drop(host);
+    let _ = server.await;
+}
+
+/// A queued `Navigate` blocked behind an earlier request must not send `session.own_block` or
+/// `com.superlogical.terminal.resize` if the window loses focus before `bring_up` runs.
+#[tokio::test]
+async fn queued_navigate_skips_claim_and_resize_after_window_loses_focus() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (claim_seen_tx, claim_seen_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let seen_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let methods_log = seen_methods.clone();
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 37).await;
+        let mut seq = 1u64;
+        let mut claim_seen = Some(claim_seen_tx);
+        let mut release = Some(release_rx);
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let method = req["method"].as_str().unwrap_or_default().to_owned();
+            seq += 1;
+            if req["payload"]["session_id"] == R {
+                methods_log.lock().unwrap().push(method.clone());
+            }
+            match method.as_str() {
+                "session.bootstrap" => {
+                    let mut b = serde_json::to_value(boot()).unwrap();
+                    b["attach_all"]["sessions"] = json!([
+                        {"session_id": S, "label": S},
+                        {"session_id": R, "label": R},
+                    ]);
+                    reply(&mut ws, &req, seq, b).await;
+                }
+                "session.own_block" if req["payload"]["session_id"] == S => {
+                    if let Some(tx) = claim_seen.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.take() {
+                        let _ = rx.await;
+                    }
+                    reply(&mut ws, &req, seq, json!({"blocks": []})).await;
+                }
+                "session.attach" if req["payload"]["session_id"] == R => {
+                    reply(
+                        &mut ws,
+                        &req,
+                        seq,
+                        json!({"client_id": "client:test", "view": {
+                            "session_id": R,
+                            "label": R,
+                            "revision": 1,
+                            "active_window_id": "r",
+                            "windows": [{
+                                "window_id": "r",
+                                "label": "r",
+                                "focused_block_id": "block:r1",
+                                "layers": [{
+                                    "kind": "tiled",
+                                    "bounds": [0, 0, 1, 1],
+                                    "layout": {"type": "leaf", "block_id": "block:r1"},
+                                    "blocks": [{"block_id": "block:r1", "creator_name": activity::TERMINAL}]
+                                }]
+                            }]
+                        }}),
+                    )
+                    .await;
+                }
+                "data.connect" => {
+                    reply(
+                        &mut ws,
+                        &req,
+                        seq,
+                        json!({"ticket": "tok", "expires_in_ms": 30_000}),
+                    )
+                    .await;
+                }
+                _ => reply(&mut ws, &req, seq, json!({})).await,
+            }
+        }
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    host.set_window_focus(true, 1);
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    // Block the worker queue behind an earlier command.
+    host.commands
+        .send(HostCommand::Claim {
+            session: S.into(),
+            blocks: vec!["block:hold".into()],
+            mode: OwnMode::Take,
+        })
+        .unwrap();
+    claim_seen_rx.await.unwrap();
+    // Queue a focused Navigate while the worker is busy.
+    host.commands
+        .send(HostCommand::Navigate {
+            id: 1,
+            epoch: Some(epoch),
+            deadline: Instant::now() + Duration::from_secs(8),
+            session: R.into(),
+            window: None,
+            claim: true,
+            focus_generation: Some(1),
+            size: Some((100, 30, 9, 18)),
+        })
+        .unwrap();
+    // Window blurs before Navigate runs.
+    host.set_window_focus(false, 2);
+    release_tx.send(()).unwrap();
+    until(&host, |m| m.navigation_result == Some((1, true))).await;
+    let methods = seen_methods.lock().unwrap().clone();
+    assert!(
+        methods.iter().any(|m| m == "session.attach"),
+        "switch still completed: {methods:?}"
+    );
+    assert!(
+        !methods.iter().any(|m| m == "session.own_block"),
+        "blurred window must not send own_block: {methods:?}"
+    );
+    assert!(
+        !methods
+            .iter()
+            .any(|m| m == "com.superlogical.terminal.resize"),
+        "blurred window must not send resize: {methods:?}"
+    );
+    drop(host);
+    server.abort();
+}
+
+/// When `reselect_recorded`'s detached `session.view` returns `Conflict`/`NotFound`, the
+/// worker follows up with `refresh`, matching `reselect`.
+#[tokio::test]
+async fn reselect_recorded_refreshes_when_detached_view_returns_conflict() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 37).await;
+        let mut seq = 1u64;
+        let mut attached_r = false;
+        let mut post_attach_views = 0usize;
+        let make_view = |rev: u64| {
+            json!({
+                "session_id": R,
+                "label": R,
+                "revision": rev,
+                "active_window_id": "r",
+                "windows": [{
+                    "window_id": "r",
+                    "label": "r",
+                    "focused_block_id": "block:r1",
+                    "layers": [{
+                        "kind": "tiled",
+                        "bounds": [0, 0, 1, 1],
+                        "layout": {"type": "leaf", "block_id": "block:r1"},
+                        "blocks": [{"block_id": "block:r1", "creator_name": activity::TERMINAL}]
+                    }]
+                }]
+            })
+        };
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let method = req["method"].as_str().unwrap_or_default();
+            seq += 1;
+            match method {
+                "session.bootstrap" => {
+                    let mut b = serde_json::to_value(boot()).unwrap();
+                    b["attach_all"]["sessions"] = json!([
+                        {"session_id": S, "label": S},
+                        {"session_id": R, "label": R},
+                    ]);
+                    reply(&mut ws, &req, seq, b).await;
+                }
+                "session.attach" if req["payload"]["session_id"] == R => {
+                    attached_r = true;
+                    reply(
+                        &mut ws,
+                        &req,
+                        seq,
+                        json!({"client_id": "client:test", "view": make_view(1)}),
+                    )
+                    .await;
+                }
+                "session.view" if req["payload"]["session_id"] == R => {
+                    if !attached_r {
+                        // Background status_sweep view read before Navigate.
+                        reply(&mut ws, &req, seq, make_view(1)).await;
+                        continue;
+                    }
+                    post_attach_views += 1;
+                    if post_attach_views == 1 {
+                        // The detached `reselect_recorded` read fails with `conflict`.
+                        send(
+                            &mut ws,
+                            json!({"type": "response", "id": req["id"], "seq": seq,
+                                "error": {"code": "conflict", "status": 409, "message": "tab moved"}}),
+                        )
+                        .await;
+                    } else {
+                        // Follow-up `refresh` delivers revision 2.
+                        reply(&mut ws, &req, seq, make_view(2)).await;
+                    }
+                }
+                "data.connect" => {
+                    reply(
+                        &mut ws,
+                        &req,
+                        seq,
+                        json!({"ticket": "tok", "expires_in_ms": 30_000}),
+                    )
+                    .await;
+                }
+                _ => reply(&mut ws, &req, seq, json!({})).await,
+            }
+        }
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    host.commands
+        .send(HostCommand::Navigate {
+            id: 1,
+            epoch: Some(epoch),
+            deadline: Instant::now() + Duration::from_secs(8),
+            session: R.into(),
+            window: None,
+            claim: false,
+            focus_generation: None,
+            size: None,
+        })
+        .unwrap();
+    until(&host, |m| m.navigation_result == Some((1, true))).await;
+    assert_eq!(
+        host.model.lock().unwrap().views[R].revision,
+        2,
+        "Conflict on detached session.view must trigger follow-up refresh"
+    );
+    drop(host);
+    server.abort();
+}
+
+/// If the control connection drops mid-switch and reconnects on epoch 2, none of the
+/// interrupted switch's pipelined `own_block`, `resize`, or `data.connect` requests are replayed.
+#[tokio::test]
+async fn mid_switch_reconnect_never_replays_bring_up_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let epoch2_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let epoch2_log = epoch2_methods.clone();
+    let server = tokio::spawn(async move {
+        // Epoch 1: accept bootstrap and session.attach for R, then drop mid-bring_up.
+        {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, 37).await;
+            let mut seq = 1u64;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let method = req["method"].as_str().unwrap_or_default();
+                seq += 1;
+                match method {
+                    "session.bootstrap" => {
+                        let mut b = serde_json::to_value(boot()).unwrap();
+                        b["attach_all"]["sessions"] = json!([
+                            {"session_id": S, "label": S},
+                            {"session_id": R, "label": R},
+                        ]);
+                        reply(&mut ws, &req, seq, b).await;
+                    }
+                    "session.attach" if req["payload"]["session_id"] == R => {
+                        reply(
+                            &mut ws,
+                            &req,
+                            seq,
+                            json!({"client_id": "client:test", "view": {
+                                "session_id": R,
+                                "label": R,
+                                "revision": 1,
+                                "active_window_id": "r",
+                                "windows": [{
+                                    "window_id": "r",
+                                    "label": "r",
+                                    "focused_block_id": "block:r1",
+                                    "layers": [{
+                                        "kind": "tiled",
+                                        "bounds": [0, 0, 1, 1],
+                                        "layout": {"type": "leaf", "block_id": "block:r1"},
+                                        "blocks": [{"block_id": "block:r1", "creator_name": activity::TERMINAL}]
+                                    }]
+                                }]
+                            }}),
+                        )
+                        .await;
+                    }
+                    "data.connect" => {
+                        drop(ws);
+                        break;
+                    }
+                    _ => reply(&mut ws, &req, seq, json!({})).await,
+                }
+            }
+        }
+        // Epoch 2: skip any aborted pre-dialed `/api/data` socket from epoch 1 and accept
+        // epoch 2's `/api/control` connection.
+        #[allow(clippy::result_large_err)]
+        let mut ws = loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut is_control = false;
+            let upgraded = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut res: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    if req.uri().path() == "/api/control" {
+                        is_control = true;
+                        res.headers_mut()
+                            .insert("Sec-WebSocket-Protocol", "rex.control.v1".parse().unwrap());
+                    }
+                    Ok(res)
+                },
+            )
+            .await;
+            if let Ok(ws) = upgraded
+                && is_control
+            {
+                break ws;
+            }
+        };
+        welcome(&mut ws, 37).await;
+        let mut seq = 1u64;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let method = req["method"].as_str().unwrap_or_default().to_owned();
+            seq += 1;
+            epoch2_log.lock().unwrap().push(method.clone());
+            match method.as_str() {
+                "session.bootstrap" => {
+                    let mut b = serde_json::to_value(boot()).unwrap();
+                    b["attach_all"]["sessions"] = json!([
+                        {"session_id": S, "label": S},
+                        {"session_id": R, "label": R},
+                    ]);
+                    reply(&mut ws, &req, seq, b).await;
+                }
+                _ => reply(&mut ws, &req, seq, json!({})).await,
+            }
+        }
+    });
+
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    connected(&host).await;
+    let epoch1 = host.model.lock().unwrap().connection_epoch;
+    host.commands
+        .send(HostCommand::Navigate {
+            id: 1,
+            epoch: Some(epoch1),
+            deadline: Instant::now() + Duration::from_secs(8),
+            session: R.into(),
+            window: None,
+            claim: true,
+            focus_generation: None,
+            size: Some((100, 30, 9, 18)),
+        })
+        .unwrap();
+    until(&host, |m| m.navigation_result == Some((1, false))).await;
+    // Wait for epoch 2 to connect cleanly.
+    until(&host, |m| m.connected && m.connection_epoch > epoch1).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let seen = epoch2_methods.lock().unwrap().clone();
+    for forbidden in [
+        "session.own_block",
+        "com.superlogical.terminal.resize",
+        "data.connect",
+    ] {
+        assert!(
+            !seen.iter().any(|m| m == forbidden),
+            "interrupted switch must never replay {forbidden} on epoch 2: {seen:?}"
+        );
+    }
+    {
+        let m = host.model.lock().unwrap();
+        assert_eq!(m.selected.as_deref(), Some(S));
+        assert!(m.early_tickets.is_empty());
+        assert!(m.early_sizes.is_empty());
+    }
+    drop(host);
+    server.abort();
+}
+
+/// Worker-level check of `Model::opening` through real `run_data` execution: a failed first
+/// open clears `opening` and `early_ticket` via `PaneShared::failed`, and an explicit
+/// `DataCommand::Reconnect` also clears `opening` so the reconnecting strip shows.
+#[tokio::test]
+async fn pane_worker_clears_opening_on_failed_first_open_and_on_reconnect_command() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // 1. Failed first open: ticket request rejected -> `PaneShared::failed` clears opening.
+            let (host_tx, host_rx) = flume::unbounded();
+            let (cmd_tx, cmd_rx) = flume::unbounded();
+            let (wake_tx, _wake_rx) = flume::bounded(1);
+            let (host_wake_tx, _host_wake_rx) = flume::bounded(1);
+            let model = Arc::new(Mutex::new(Model {
+                session: S.into(),
+                block: "block:a".into(),
+                status: "Restoring terminal…".into(),
+                control_connected: true,
+                opening: true,
+                opening_since: Some(Instant::now()),
+                early_ticket: Some(("expired".into(), Instant::now())),
+                ..Default::default()
+            }));
+            let pane = PaneShared {
+                model: model.clone(),
+                wake: wake_tx,
+                host_wake: title_wake::HostWake::new(host_wake_tx),
+                dial: transport::DialContext::direct(),
+            };
+            let task = tokio::task::spawn_local(run_data(
+                "http://127.0.0.1:1".into(),
+                S.into(),
+                "block:a".into(),
+                host_tx,
+                cmd_rx,
+                pane,
+            ));
+            // Answer the pane's ticket request with an error so `open_data` fails via `PaneShared::failed`.
+            if let Ok(HostCommand::Ticket { reply, .. }) =
+                tokio::time::timeout(Duration::from_secs(2), host_rx.recv_async())
+                    .await
+                    .unwrap()
+            {
+                let _ = reply.send(Err("refused".into()));
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while model.lock().unwrap().opening {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("failed first open must clear Model::opening");
+            {
+                let m = model.lock().unwrap();
+                assert!(!m.connected);
+                assert!(!m.opening);
+                assert!(m.opening_since.is_none());
+                assert!(m.early_ticket.is_none());
+                assert!(m.status.contains("Reconnecting"), "{}", m.status);
+            }
+            let _ = cmd_tx.send(DataCommand::Stop);
+            task.abort();
+
+            // 2. Real `run_data` handshake (WELCOME without snapshot yet -> still opening), then
+            //    explicit `DataCommand::Reconnect` clears `opening` and shows "Reconnecting terminal…".
+            //    Then a second stream delivers a real snapshot (live), and dropping that stream
+            //    shows the reconnecting strip via `PaneShared::failed`.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let data_endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let mut source = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+                cols: 40,
+                rows: 4,
+                ..Default::default()
+            })
+            .unwrap();
+            source.vt_write(b"$ ready");
+            let snapshot = ghostty_vt::snapshot::encode(&source).unwrap().to_vec();
+            drop(source);
+
+            let data_server = tokio::spawn(async move {
+                // First stream: send WELCOME only (no snapshot), keep socket open until client reconnects.
+                let mut ws1 = accept(&listener, wire::PROTOCOL).await;
+                let _ = ws1.next().await;
+                let mut welcome1 = vec![0u8; 32];
+                welcome1[0] = 0x81;
+                welcome1[24] = 1;
+                ws1.send(Message::Binary(welcome1.into())).await.unwrap();
+                // Second stream (after DataCommand::Reconnect): send WELCOME + snapshot, then drop.
+                let mut ws2 = accept(&listener, wire::PROTOCOL).await;
+                let _ = ws2.next().await;
+                let mut welcome2 = vec![0u8; 32];
+                welcome2[0] = 0x81;
+                welcome2[24] = 1;
+                ws2.send(Message::Binary(welcome2.into())).await.unwrap();
+                ws2.send(Message::Binary(snapshot.into())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                drop(ws2);
+                drop(ws1);
+            });
+
+            let (host_tx2, host_rx2) = flume::unbounded();
+            let ticket_task = tokio::spawn(async move {
+                while let Ok(cmd) = host_rx2.recv_async().await {
+                    if let HostCommand::Ticket { reply, .. } = cmd {
+                        let _ = reply.send(Ok(TerminalTicket {
+                            token: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                            bundled: false,
+                        }));
+                    }
+                }
+            });
+            let (cmd_tx2, cmd_rx2) = flume::unbounded();
+            let (wake_tx2, _wake_rx2) = flume::bounded(1);
+            let (host_wake_tx2, _host_wake_rx2) = flume::bounded(1);
+            let model2 = Arc::new(Mutex::new(Model {
+                session: S.into(),
+                block: "block:b".into(),
+                status: "Restoring terminal…".into(),
+                control_connected: true,
+                opening: true,
+                opening_since: Some(Instant::now()),
+                ..Default::default()
+            }));
+            let pane2 = PaneShared {
+                model: model2.clone(),
+                wake: wake_tx2,
+                host_wake: title_wake::HostWake::new(host_wake_tx2),
+                dial: transport::DialContext::direct(),
+            };
+            let task2 = tokio::task::spawn_local(run_data(
+                data_endpoint,
+                S.into(),
+                "block:b".into(),
+                host_tx2,
+                cmd_rx2,
+                pane2,
+            ));
+            // Give the first stream a moment to finish WELCOME (still opening, no snapshot yet).
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(model2.lock().unwrap().opening);
+            cmd_tx2.send(DataCommand::Reconnect).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while model2.lock().unwrap().opening {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("DataCommand::Reconnect must clear opening");
+            // Second stream delivers snapshot -> pane goes live.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !model2.lock().unwrap().connected {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("second stream should deliver snapshot and go live");
+            // Server drops the live stream -> connected becomes false, opening stays false -> strip shown.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while model2.lock().unwrap().connected {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("later stream drop must flip connected to false");
+            {
+                let m2 = model2.lock().unwrap();
+                assert!(!m2.connected);
+                assert!(!m2.opening);
+                assert!(m2.opening_since.is_none());
+                assert!(m2.status.contains("Reconnecting"), "{}", m2.status);
+            }
+            let _ = cmd_tx2.send(DataCommand::Stop);
+            task2.abort();
+            ticket_task.abort();
+            let _ = data_server.await;
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -1415,4 +2513,113 @@ async fn a_startup_block_shows_its_tab() {
     let m = host.model.lock().unwrap();
     assert_eq!(tab_of(&m, S).as_deref(), Some("t2"));
     assert_eq!(m.focused(), Some("block:b"));
+}
+
+#[tokio::test]
+async fn activity_focus_expires_in_the_worker_and_only_confirms_a_fresh_view() {
+    let server = Server::start(Fake::with(vec![(
+        S,
+        vec![tab("t1", &["block:a"]), tab("t2", &["block:b", "block:c"])],
+        "t1",
+    )]))
+    .await;
+    let host = server.spawn(false);
+    until(&host, |m| {
+        m.connected && tab_of(m, S).as_deref() == Some("t1")
+    })
+    .await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+    let before = revision(&server, S);
+    // The fake acknowledges a request for c but leaves b focused in the view.
+    for (id, block, sent, confirmed) in [
+        (1, "block:b", 0, false), // expired
+        (2, "block:b", 0, false), // reconnected
+        (3, "block:b", 0, false), // wrong window
+        (4, "block:c", 1, false), // stale focus
+        (5, "block:b", 2, true),
+    ] {
+        let now = Instant::now();
+        host.commands
+            .send(HostCommand::FocusActivityPane(PaneFocus {
+                id,
+                epoch: if id == 2 { epoch + 1 } else { epoch },
+                deadline: if id == 1 {
+                    now
+                } else {
+                    now + Duration::from_secs(5)
+                },
+                session: S.into(),
+                window: if id == 3 { "t1" } else { "t2" }.into(),
+                block: block.into(),
+            }))
+            .unwrap();
+        until(&host, |m| {
+            m.pane_focus_result
+                .is_some_and(|(request, _)| request == id)
+        })
+        .await;
+        let result = host.model.lock().unwrap().pane_focus_result;
+        assert_eq!(result, Some((id, confirmed)));
+        assert_eq!(server.with(|f| f.count("session.focus_block")), sent);
+    }
+    let model = host.model.lock().unwrap();
+    assert!(model.views[S].revision > before);
+    assert_eq!(tab_of(&model, S).as_deref(), Some("t2"));
+}
+
+#[tokio::test]
+async fn activity_focus_api_error_on_confirm_read_rejects_without_disconnecting() {
+    let server = Server::start(Fake::with(vec![
+        (
+            S,
+            vec![tab("t1", &["block:a"]), tab("t2", &["block:b", "block:c"])],
+            "t1",
+        ),
+        (R, vec![tab("r1", &["block:r1", "block:r2"])], "r1"),
+    ]))
+    .await;
+    let host = server.spawn(false);
+    until(&host, |m| {
+        m.connected && tab_of(m, S).as_deref() == Some("t1") && m.views.contains_key(R)
+    })
+    .await;
+    let epoch = host.model.lock().unwrap().connection_epoch;
+
+    // 1. Generic API error (`conflict`) on the confirming view read keeps the connection live.
+    server.with(|f| f.fail_view_read = Some("conflict"));
+    host.commands
+        .send(HostCommand::FocusActivityPane(PaneFocus {
+            id: 10,
+            epoch,
+            deadline: Instant::now() + Duration::from_secs(5),
+            session: S.into(),
+            window: "t2".into(),
+            block: "block:b".into(),
+        }))
+        .unwrap();
+    until(&host, |m| m.pane_focus_result == Some((10, false))).await;
+    {
+        let m = host.model.lock().unwrap();
+        assert!(m.connected);
+        assert_eq!(m.connection_epoch, epoch);
+    }
+
+    // 2. Session `R` destroyed between `session.focus_block` and the confirming read also
+    // rejects cleanly without disconnecting.
+    server.with(|f| f.destroy_after_focus_block = true);
+    host.commands
+        .send(HostCommand::FocusActivityPane(PaneFocus {
+            id: 11,
+            epoch,
+            deadline: Instant::now() + Duration::from_secs(5),
+            session: R.into(),
+            window: "r1".into(),
+            block: "block:r1".into(),
+        }))
+        .unwrap();
+    until(&host, |m| m.pane_focus_result == Some((11, false))).await;
+    let m = host.model.lock().unwrap();
+    assert!(m.connected);
+    assert_eq!(m.connection_epoch, epoch);
+    assert!(!m.views.contains_key(R));
 }

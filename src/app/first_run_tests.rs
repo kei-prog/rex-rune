@@ -161,6 +161,22 @@ fn the_setup_view_fits_the_smallest_window() {
 }
 
 #[test]
+fn activity_sidebar_shows_no_failure_words_on_first_run_and_coverage_after_setup() {
+    let mut ws = first_launch(&["rex-rune"], None);
+    let _rx = capture_host(&mut ws, 0);
+    ws.settings.set_tab_position(TabPosition::ByState);
+    ws.settings.interface.sidebar_activity = true;
+    ws.sidebar.set_open(true);
+    let mut rt = runtime_at(ws, (1440., 900.));
+    assert!(rt.state.activity_sidebar());
+    assert!(!has(&rt, "terminal-coverage"));
+    assert_eq!(failure_words(&rt), Vec::<String>::new());
+    click(&mut rt, "first-run-use-this-computer");
+    rt.frame(1. / 60.);
+    assert!(has(&rt, "terminal-coverage"));
+}
+
+#[test]
 fn use_this_computer_asks_to_connect_and_a_failure_shows_after() {
     let mut ws = first_launch(&["rex-rune"], None);
     let rx = capture_host(&mut ws, 0);

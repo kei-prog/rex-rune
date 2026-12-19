@@ -12,7 +12,7 @@ use super::{
 use rex_rune::{
     connection::{
         DEFAULT_TAB_LABEL, HostCommand, HumanClose, LayoutDrop, TRANSFER_WINDOW_MIN_API_REVISION,
-        quiet_close::Closing,
+        perform::sanitize_text, quiet_close::Closing,
     },
     settings::MutedTab,
 };
@@ -23,6 +23,9 @@ use serde_json::{Value, json};
 /// Muted tabs are remembered until they close; a server that is never visited again can't
 /// grow the list without end.
 const MUTED_LIMIT: usize = 256;
+
+/// Primary selection and optional second copy in the toolbar, each with its list position.
+pub(super) type TabPlaces = [Option<(String, usize)>; 2];
 
 /// The tab a tab menu, its rename form or its close confirmations act on: any host's and any
 /// session's, not only the one on screen, so every request names it explicitly.
@@ -220,6 +223,26 @@ impl Workspace {
     /// Reveal the tab on screen after navigation. In By state the full identity
     /// matters: two machines can have tabs with the same window ID.
     pub fn active_tab_place(&self) -> Option<(String, usize)> {
+        if self.activity_sidebar() {
+            return self.active_activity_place();
+        }
+        self.session_tab_place(self.sidebar_tabs())
+    }
+
+    /// A filtered sidebar can omit the selected tab. Reveal the toolbar independently.
+    pub(super) fn active_tab_places(&self) -> TabPlaces {
+        let toolbar = if self.sidebar_tabs()
+            && (super::toolbar::ordinary_tabs(self)
+                || !self.shown_pins().is_empty() && self.by_state())
+        {
+            self.session_tab_place(false)
+        } else {
+            None
+        };
+        [self.active_tab_place(), toolbar]
+    }
+
+    fn session_tab_place(&self, sidebar: bool) -> Option<(String, usize)> {
         let model = self.model();
         let view = model.view()?;
         let session = model.selected.as_deref()?;
@@ -228,19 +251,24 @@ impl Workspace {
         } else {
             model.active_window_id(session)?.to_owned()
         };
-        if self.by_state() {
+        if sidebar && self.by_state() {
             let key = super::terminals::terminal_key(self.hosts[self.active].id, session, &id);
             return Some((key, 0));
         }
-        if let Some(position) = self.shown_pin_index(self.active, session, &id) {
+        if !(sidebar && super::toolbar::ordinary_tabs(self))
+            && let Some(position) = self.shown_pin_index(self.active, session, &id)
+        {
             return Some((format!("pinned-tab:{position}"), position));
+        }
+        if !sidebar && self.sidebar_tabs() && !super::toolbar::ordinary_tabs(self) {
+            return None;
         }
         let place = view
             .windows
             .iter()
             .position(|w| w.window_id.as_ref() == Some(&id))
             .unwrap_or(0);
-        if self.sidebar_tabs() {
+        if sidebar {
             return Some((format!("sidebar-tab:{}:{session}:{id}", self.active), place));
         }
         (!self.slots.in_workspace()).then(|| (format!("tab:{id}"), place))
@@ -328,13 +356,14 @@ impl Workspace {
 
     fn session_label(&self, host: usize, session: &str) -> String {
         let model = &self.hosts[host].model;
-        model
+        let label = model
             .sessions
             .iter()
             .find(|s| s.session_id == session)
-            .map(|s| s.label.clone())
-            .or_else(|| model.views.get(session).and_then(|v| v.label.clone()))
-            .unwrap_or_else(|| "Session".into())
+            .map(|s| s.label.as_str())
+            .or_else(|| model.views.get(session)?.label.as_deref())
+            .unwrap_or("Session");
+        sanitize_text(label, 160)
     }
 
     /// Whether this client keeps `window` on host `host` quiet.
@@ -447,13 +476,13 @@ impl Workspace {
     /// right or down; Move left and right within its session, disabled at the ends; New tab;
     /// then Close other tabs and Close, last. Mute is local, so it stays available on an
     /// offline host.
-    pub fn tab_entries(&self, target: &TabTarget) -> Vec<Entry> {
+    pub fn tab_entries(&self, target: &TabTarget, vertical: bool) -> Vec<Entry> {
         let connected = self.hosts[target.host].model.connected;
         let (place, count) = self
             .tab_order(target)
             .map_or((0, 0), |(place, order)| (place, order.len()));
         // The menu is the tab's own, so its rows needn't say "tab" to fit their shortcuts.
-        let (left, right) = if self.sidebar_tabs() && !self.by_state() {
+        let (left, right) = if vertical {
             ("Move up", "Move down")
         } else {
             ("Move left", "Move right")
@@ -575,6 +604,17 @@ impl Workspace {
     /// A tab's right-click menu, at the pointer (window points): on its toolbar pill or on
     /// its sidebar row.
     pub fn tab_menu(&mut self, host: usize, session: &str, window: &str, anchor: (f32, f32)) {
+        self.open_tab_menu(host, session, window, anchor, false);
+    }
+
+    pub(super) fn open_tab_menu(
+        &mut self,
+        host: usize,
+        session: &str,
+        window: &str,
+        anchor: (f32, f32),
+        vertical: bool,
+    ) {
         let Some(target) = self.tab_target(host, session, window) else {
             return;
         };
@@ -592,6 +632,7 @@ impl Workspace {
         let panel = self.panel.as_mut().unwrap();
         panel.target = None;
         panel.tab = Some(target);
+        panel.vertical_tab_menu = vertical;
         panel.anchor = Some((anchor.0 / scale, anchor.1 / scale));
         if let Some(first) = self.entries().iter().position(|e| e.enabled) {
             self.panel.as_mut().unwrap().selected = first;
@@ -637,7 +678,7 @@ impl Workspace {
             self.warn("That tab is no longer available.");
             return;
         };
-        let host = self.settings.hosts[target.host].label.clone();
+        let host = sanitize_text(&self.settings.hosts[target.host].label, 160);
         match action {
             TabAction::Rename => {
                 // The display title may be generated or program-owned. Saving an untouched

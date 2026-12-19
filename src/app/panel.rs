@@ -46,6 +46,7 @@ pub enum Intent {
     RetryHost(usize),
     /// Open the sidebar host filter list.
     OpenHostFilter,
+    SidebarFilter(super::sidebar::Filter),
     /// Show every saved host in the sidebar, and close the filter list.
     HostFilterAll,
     /// Show only connected hosts in the sidebar, and close the filter list.
@@ -608,6 +609,8 @@ pub struct Panel {
     pub resume_row: bool,
     /// The tab a tab menu, its rename form or its close confirmations act on.
     pub tab: Option<TabTarget>,
+    /// With both tab lists visible, the menu follows the list that opened it.
+    pub vertical_tab_menu: bool,
     pub back: Option<Box<Panel>>,
     pub anchor: Option<(f32, f32)>,
     /// The trigger to return focus to. A list also uses it as the anchor
@@ -665,6 +668,7 @@ impl Panel {
             layer_invalid: false,
             resume_row: false,
             tab: None,
+            vertical_tab_menu: false,
             back: None,
             anchor: None,
             anchor_to: None,
@@ -963,7 +967,7 @@ impl Workspace {
     /// The sidebar's host filter list: whether every host, only online hosts, or chosen hosts
     /// are listed, then one checkbox row per saved host. A host row's body selects that host
     /// alone; its checkbox toggles the host without closing the list.
-    fn host_filter_entries(&self) -> Vec<Entry> {
+    pub(super) fn host_filter_entries(&self) -> Vec<Entry> {
         use rex_rune::settings::HostFilter;
         let filter = &self.settings.sidebar_host_filter;
         let online = self
@@ -1193,7 +1197,7 @@ impl Workspace {
             return self.program_resume_entries(target, &lower);
         }
         if matches!(panel.kind, PanelKind::HostFilter) {
-            return self.host_filter_entries();
+            return self.sidebar_filter_entries();
         }
         if let PanelKind::Fonts(pick) = panel.kind {
             return self.font_entries(pick);
@@ -1325,7 +1329,7 @@ impl Workspace {
             return self.host_entries(host);
         }
         if let (PanelKind::Window, Some(target)) = (&panel.kind, &panel.tab) {
-            let mut entries = self.tab_entries(target);
+            let mut entries = self.tab_entries(target, panel.vertical_tab_menu);
             // The shortcuts act on the session on screen; another session's tab shows none.
             if self.tab_on_screen(target) {
                 self.shortcut_details(&mut entries);

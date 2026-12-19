@@ -17,6 +17,7 @@ pub struct Visit {
 
 pub struct Pending {
     pub visit: Visit,
+    pub(super) pane: Option<super::activity_sidebar::Target>,
     pub id: u64,
     pub deadline: Instant,
     pub dispatch_at: Option<Instant>,
@@ -34,7 +35,12 @@ pub struct History {
     entries: Vec<Visit>,
     cursor: usize,
     pub pending: Option<Pending>,
-    serial: u64,
+    pub(super) serial: u64,
+    /// An existing workspace slot can switch and acknowledge results inside dispatch,
+    /// before we know whether the tab switch will need a server round trip.
+    pub(super) selecting_pane: bool,
+    /// The tab is selected, but the server has yet to confirm focus on its split.
+    pub(super) pane_focus: Option<super::activity_sidebar::PendingFocus>,
 }
 impl History {
     pub fn recent(&self) -> impl Iterator<Item = &Visit> {
@@ -63,6 +69,12 @@ impl History {
 
     fn origin(&self) -> usize {
         self.pending.as_ref().map_or(self.cursor, |p| p.origin)
+    }
+
+    pub(super) fn awaiting_pane(&self) -> bool {
+        self.selecting_pane
+            || self.pane_focus.is_some()
+            || self.pending.as_ref().is_some_and(|p| p.pane.is_some())
     }
 
     pub fn cancel(&mut self) {
@@ -132,11 +144,17 @@ impl Workspace {
                 // The worker has applied the visit. Even if focus moved meanwhile,
                 // this request is finished, not waiting to time out.
                 Some((_, true)) => {
-                    self.navigation.pending = None;
+                    let pane = self.navigation.pending.take().and_then(|p| p.pane);
                     self.link_navigation_ended(host, id, true);
+                    if let Some(target) = pane {
+                        self.focus_activity_pane(target);
+                    }
                 }
                 None if target.is_none_or(|h| {
-                    !h.model
+                    pending.pane.as_ref().is_some_and(|pane| {
+                        !h.model.connected || pane.epoch != h.model.activity_epoch
+                    }) || !h
+                        .model
                         .sessions
                         .iter()
                         .any(|s| s.session_id == pending.visit.session)
@@ -164,6 +182,7 @@ impl Workspace {
                     })
             })
         });
+        self.observe_activity_focus();
         if self.navigation.pending.is_none()
             && let Some(visit) = self.current_visit()
         {
@@ -171,12 +190,29 @@ impl Workspace {
         }
     }
 
-    /// Poll just the two deadlines; no per-frame server requests or background prefetch.
+    /// Poll navigation deadlines without per-frame server requests or background prefetch.
     pub fn poll_navigation(&mut self, now: Instant, tx: &mut Tx) -> bool {
+        let mut delayed = false;
+        if let Some(focus) = &mut self.navigation.pane_focus
+            && let Some(deadline) = focus.deadline
+        {
+            if now >= deadline {
+                focus.deadline = None;
+                self.inform("Still waiting for pane focus. Input is paused.");
+                delayed = true;
+            } else {
+                tx.wake_after(deadline - now);
+            }
+        }
         let Some(pending) = &self.navigation.pending else {
-            return false;
+            return delayed;
         };
         if now >= pending.deadline {
+            // Only the worker can expire a queued visit. A UI timeout cannot
+            // cancel a tab change on the wire or safely resume keyboard input.
+            if pending.pane.is_some() {
+                return delayed;
+            }
             self.cancel_navigation();
             self.update_title(tx);
             self.inform("Navigation timed out. Try again.");
@@ -192,7 +228,7 @@ impl Workspace {
         } else {
             tx.wake_after(pending.deadline - now);
         }
-        false
+        delayed
     }
 
     fn cancel_navigation(&mut self) {
@@ -266,6 +302,7 @@ impl Workspace {
         );
         self.navigation.pending = Some(Pending {
             visit,
+            pane: None,
             id: self.navigation.serial,
             deadline: now + timeout,
             dispatch_at: defer.then_some(now + SETTLE),
@@ -357,14 +394,22 @@ impl Workspace {
             self.update_title(tx);
             return;
         }
+        let claim = self.navigation_should_claim(host, &visit.session, visit.window.as_deref());
+        let epoch = Some(self.hosts[host].model.connection_epoch);
+        let focus_generation = claim.then_some(self.focus_generation);
+        let size = claim.then(|| self.single_pane_grid(host)).flatten();
         if self.hosts[host]
             .connection
             .commands
             .send(HostCommand::Navigate {
                 id,
+                epoch,
                 deadline,
                 session: visit.session,
                 window: visit.window,
+                claim,
+                focus_generation,
+                size,
             })
             .is_err()
         {
@@ -381,13 +426,13 @@ impl Workspace {
             return;
         }
         let host = &self.hosts[index];
-        let Some(pending) = self.navigation.pending.as_ref().filter(|p| {
+        let Some(pending) = self.navigation.pending.take_if(|p| {
             host.id == p.visit.host && host.model.navigation_result == Some((p.id, true))
         }) else {
             return;
         };
-        let visit = pending.visit.clone();
-        self.navigation.pending = None;
+        let visit = pending.visit;
+        let pane = pending.pane;
         // A reply may be late. A server never changes which host a slot belongs to.
         if self
             .slots
@@ -396,6 +441,9 @@ impl Workspace {
             && self.slot_collision(self.slots.focused, &visit).is_none()
         {
             self.visit_slot(self.slots.focused, visit, tx);
+            if let Some(target) = pane {
+                self.focus_activity_pane(target);
+            }
         }
     }
 
@@ -511,6 +559,14 @@ impl Workspace {
             });
         let mut tabs = Vec::new();
         let listing = self.sidebar_tabs();
+        let activity = self.activity_sidebar();
+        let filtered = (self.by_state()
+            && !activity
+            && self
+                .hosts
+                .iter()
+                .any(|host| !host.model.background_views.is_empty()))
+        .then(|| super::terminal_list::listed_tabs(self));
         for (index, host) in self
             .hosts
             .iter()
@@ -520,23 +576,39 @@ impl Workspace {
             // A layout read in the background for activity is not a session the person
             // opened: it stays one stop unless its tabs are listed in the sidebar, so
             // stepping never changes the active tab of a session they have not been in.
-            let listed = listing && (self.by_state() || !self.settings.hosts[index].collapsed);
+            let listed =
+                activity || (listing && (self.by_state() || !self.settings.hosts[index].collapsed));
             for session in &host.model.sessions {
-                let stepped = listed || !host.model.background_views.contains(&session.session_id);
-                if let Some(view) = host
-                    .model
-                    .views
-                    .get(&session.session_id)
-                    .filter(|_| stepped)
+                let background = host.model.background_views.contains(&session.session_id);
+                let before = tabs.len();
+                if let Some(view) = host.model.views.get(&session.session_id)
+                    && (!background || listed)
                 {
-                    tabs.extend(view.windows.iter().filter_map(|window| {
-                        Some(Visit {
+                    for window in &view.windows {
+                        let Some(id) = window.window_id.as_deref() else {
+                            continue;
+                        };
+                        if background {
+                            if activity
+                                && !super::activity::blocks(window)
+                                    .any(|block| self.visible_report(&host.model, block).is_some())
+                            {
+                                continue;
+                            }
+                            if filtered.as_ref().is_some_and(|tabs| {
+                                !tabs.contains(&(index, session.session_id.as_str(), id))
+                            }) {
+                                continue;
+                            }
+                        }
+                        tabs.push(Visit {
                             host: host.id,
                             session: session.session_id.clone(),
-                            window: Some(window.window_id.clone()?),
-                        })
-                    }));
-                } else {
+                            window: Some(id.into()),
+                        });
+                    }
+                }
+                if tabs.len() == before {
                     // Unopened sessions are one stop; landing there loads or shows the view.
                     tabs.push(Visit {
                         host: host.id,
@@ -601,6 +673,7 @@ mod tests {
         assert_eq!(h.step(-1), Some(visit("b")));
         h.pending = Some(Pending {
             visit: visit("b"),
+            pane: None,
             id: 1,
             deadline: Instant::now() + TIMEOUT,
             dispatch_at: None,
@@ -646,6 +719,7 @@ mod tests {
                 h.cursor = cursor;
                 h.pending = Some(Pending {
                     visit: visit("c"),
+                    pane: None,
                     id: 1,
                     deadline: Instant::now() + TIMEOUT,
                     dispatch_at: None,

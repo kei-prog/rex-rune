@@ -6,7 +6,7 @@ use rex_rune::{
     upload::File,
 };
 use rune::Tx;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 impl Workspace {
     /// Text into a captured pane as a paste, the event clipboard text is sent as: for Insert
@@ -76,7 +76,9 @@ impl Workspace {
     /// Ctrl+Shift+V: copied files upload, else text pastes, else an image uploads. The read
     /// answers later and goes only to the pane that asked, if it is still focused by then.
     pub fn paste_clipboard(&mut self, tx: &mut Tx) {
-        if let Some(block) = self.focused_block() {
+        if !self.input_waits_for_pane()
+            && let Some(block) = self.input_block()
+        {
             self.paste_into(&block, true, tx);
         }
     }
@@ -89,12 +91,23 @@ impl Workspace {
             return;
         }
         let asked = self.term_key(block);
-        if !self.terminals.get(&asked).is_some_and(|t| t.status().live) {
+        let Some(term) = self.terminals.get(&asked).filter(|t| t.status().live) else {
             return;
-        }
+        };
+        // Clipboard replies can arrive after an undo restores the same block ID.
+        // Neither the first reply nor an image fallback may follow it to a new terminal.
+        let original = Arc::downgrade(&term.connection.model);
+        let epoch = self.model().connection_epoch;
         let session = self.model().selected.clone();
+        let still_wanted = move |s: &Workspace, key: &(HostId, String)| {
+            s.model().connection_epoch == epoch
+                && s.terminals.get(key).is_some_and(|term| {
+                    original.ptr_eq(&Arc::downgrade(&term.connection.model)) && term.status().live
+                })
+                && s.paste_still_wanted(key, while_focused, &session)
+        };
         tx.read_clipboard(move |s: &mut Workspace, content, tx| {
-            if !s.paste_still_wanted(&asked, while_focused, &session) {
+            if !still_wanted(s, &asked) {
                 return;
             }
             if !content.files().is_empty() {
@@ -116,7 +129,7 @@ impl Workspace {
                 // is intentionally excluded here so a malformed PNG Rune rejected never
                 // bypasses validation or shadows a valid secondary format.
                 tx.read_clipboard_format(mime.to_owned(), move |s: &mut Workspace, bytes, _| {
-                    if !s.paste_still_wanted(&asked, while_focused, &session) {
+                    if !still_wanted(s, &asked) {
                         return;
                     }
                     if let Some(bytes) =
@@ -142,7 +155,7 @@ impl Workspace {
         let still = self.hosts[self.active].id == asked.0
             && &self.model().selected == session
             && if while_focused {
-                self.focused_block()
+                self.input_block()
                     .map(|block| self.term_key(&block))
                     .as_ref()
                     == Some(asked)

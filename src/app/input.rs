@@ -174,7 +174,8 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                 return false;
             }
             let binding = binding.clone();
-            let mut once = false;
+            // A shortcut rejected during pane selection must require a fresh press.
+            let mut suppress_repeat = sequence || s.navigation.awaiting_pane();
             if let Some(mode) = binding.mode.as_deref()
                 && !matches!(
                     binding.action.as_str(),
@@ -188,7 +189,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                     .filter(|index| s.bindings.modes[*index].1)
             {
                 s.bindings.modes.remove(index);
-                once = true;
+                suppress_repeat = true;
             }
             match actions::classify_in(&binding, scope) {
                 actions::Kind::Local(spec) => {
@@ -198,7 +199,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                     }
                     s.bindings
                         .consumed
-                        .insert(identity, sequence || once || !spec.repeats());
+                        .insert(identity, suppress_repeat || !spec.repeats());
                     actions::run(
                         s,
                         &binding.action,
@@ -208,7 +209,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                 }
                 actions::Kind::Forward => {
                     s.clear_focus_history_walk();
-                    if sequence || once {
+                    if suppress_repeat {
                         // Suppress held-tail repeats after completing the sequence.
                         // forward() still records the press in forwarded, so its release
                         // reaches client.key even though this identity is consumed.
@@ -221,29 +222,17 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                     s.clear_focus_history_walk();
                     s.bindings
                         .consumed
-                        .insert(identity, sequence || once || !repeats);
+                        .insert(identity, suppress_repeat || !repeats);
                     let mut request = rexrs::api::client::Action::new(binding.action).origin("key");
                     request.args = binding.args;
-                    request.session_id = s.model().selected.clone();
-                    if request.session_id.is_some() {
-                        request.block_id = s.focused_block();
-                    }
-                    let window = s.focused_action_window();
-                    s.send(
-                        s.active,
-                        rex_rune::connection::HostCommand::Action {
-                            generation: s.keymap_generation,
-                            request: Box::new(request),
-                            window,
-                        },
-                    );
+                    s.run_server_action(request);
                     true
                 }
                 actions::Kind::Home { repeats } => {
                     s.clear_focus_history_walk();
                     s.bindings
                         .consumed
-                        .insert(identity, sequence || once || !repeats);
+                        .insert(identity, suppress_repeat || !repeats);
                     s.run_home_action(binding.action, binding.args, "key");
                     true
                 }
@@ -378,12 +367,21 @@ pub fn list_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         .position(|entry| entry.id.as_deref() == Some(row.as_str())),
                     _ => Some(selected),
                 };
-                if let Some(Intent::HostFilterSolo(host)) =
-                    index.and_then(|i| entries.get(i)).map(|e| e.action.clone())
+                use super::sidebar::Filter;
+                match index
+                    .and_then(|i| entries.get(i))
+                    .filter(|e| e.enabled)
+                    .map(|e| &e.action)
                 {
-                    s.perform(Intent::HostFilterToggle(host), tx);
-                    tx.instant();
+                    Some(Intent::HostFilterSolo(host)) => {
+                        s.perform(Intent::HostFilterToggle(*host), tx)
+                    }
+                    Some(Intent::SidebarFilter(
+                        filter @ (Filter::ShowIdleActivity | Filter::ShowIdleTabs),
+                    )) => filter.apply(s),
+                    _ => return true,
                 }
+                tx.instant();
             }
         }
         _ => return false,
@@ -548,9 +546,10 @@ fn lock_key_reaches_terminal(s: &Workspace, tx: &Tx) -> bool {
 pub struct Forwarded {
     /// Option composed the press.
     pub composed: bool,
-    /// A lock press: its logical key and the pane it went to, which alone gets its repeats
-    /// and release, under the press's name even if the layout switched mid-hold.
-    pub lock: Option<(Key, (HostId, String))>,
+    /// Only the pane that took the press may receive repeats and the release.
+    pub(super) pane: (HostId, String),
+    /// Keep a lock key's logical name even if the layout switched mid-hold.
+    lock: Option<Key>,
 }
 
 /// Send a Caps Lock or Num Lock press or repeat to the focused live terminal, named after
@@ -567,13 +566,14 @@ fn forward_lock_key(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
         ..Input::from_tx(ev, tx)
     }
     .identity();
-    let Some(target) = s.focused_block().map(|block| s.term_key(&block)) else {
+    let Some(target) = s.input_block().map(|block| s.term_key(&block)) else {
         return false;
     };
     if repeat
-        && !s.forwarded.get(&identity).is_some_and(
-            |held| matches!(&held.lock, Some((key, pane)) if *key == ev.key && *pane == target),
-        )
+        && !s
+            .forwarded
+            .get(&identity)
+            .is_some_and(|held| held.lock.as_ref() == Some(&ev.key) && held.pane == target)
     {
         return false;
     }
@@ -596,12 +596,12 @@ fn forward_lock_key(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
         return false;
     };
     if term.try_send(Command::Key(payload)) && !repeat {
-        let lock = Some((ev.key.clone(), target));
         s.forwarded.insert(
             identity,
             Forwarded {
                 composed: false,
-                lock,
+                pane: target,
+                lock: Some(ev.key.clone()),
             },
         );
     }
@@ -718,13 +718,40 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
         ..Input::from_tx(ev, tx)
     }
     .identity();
-    // A repeat reaches the PTY only when its press did: a key held across an automatic
-    // copy-mode exit (or popup/dialog close) must never leak repeats to the PTY.
+    let action = if repeat {
+        Action::Repeat
+    } else {
+        Action::Press
+    };
+    let bare_modifier = matches!(
+        code,
+        Some(
+            Code::ShiftLeft
+                | Code::ShiftRight
+                | Code::ControlLeft
+                | Code::ControlRight
+                | Code::AltLeft
+                | Code::AltRight
+                | Code::SuperLeft
+                | Code::SuperRight
+        )
+    );
+    if s.navigation.awaiting_pane() {
+        s.bindings.consumed.insert(identity, true);
+        if !bare_modifier && keys::payload(ev, code, base, action).is_some() {
+            s.input_waits_for_pane();
+        }
+        return true;
+    }
+    let Some(pane) = s.focused_key() else {
+        return true;
+    };
+    // A key held across a view change or a popup closing cannot start typing elsewhere.
     if repeat
         && !s
             .forwarded
             .get(&identity)
-            .is_some_and(|held| held.lock.is_none())
+            .is_some_and(|held| held.lock.is_none() && held.pane == pane)
     {
         return true;
     }
@@ -732,11 +759,6 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
         // Both unbound keys and explicit forward bindings return focus to the terminal.
         tx.blur();
     }
-    let action = if repeat {
-        Action::Repeat
-    } else {
-        Action::Press
-    };
     let composes = s.option_choice
         && tx.focused() == Some(TERMINAL_FOCUS)
         && code.is_some()
@@ -746,7 +768,7 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
     if payload.is_some() {
         s.clear_focus_history_walk();
     }
-    let Some(term) = s.active_terminal_mut() else {
+    let Some(term) = s.terminals.get_mut(&pane) else {
         return true;
     };
     if !term.status().live {
@@ -769,9 +791,10 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
         if accepted {
             s.typed_into_terminal();
         }
-        if !repeat {
+        if accepted && !repeat {
             let held = Forwarded {
                 composed: composes,
+                pane,
                 lock: None,
             };
             s.forwarded.insert(identity, held);
@@ -805,10 +828,10 @@ pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.forwarded.remove(&identity);
         return true;
     }
-    let Some(Forwarded { composed, .. }) = s.forwarded.remove(&identity) else {
+    let Some(Forwarded { composed, pane, .. }) = s.forwarded.remove(&identity) else {
         return consumed || s.in_copy_mode() || s.in_link_hints() || s.panel.is_none();
     };
-    if let Some(term) = s.active_terminal_mut()
+    if let Some(term) = s.terminals.get_mut(&pane)
         && term.status().live
         && let Some(mut payload) = keys::payload(ev, code, base, Action::Release)
     {
@@ -838,14 +861,14 @@ fn lock_key_up(
         return false;
     };
     // Pressed as another key before the layout switched: retired, never released as a lock.
-    let Some((key, pane)) = held.lock else {
+    let Some(key) = held.lock else {
         return true;
     };
     if s.is_prompt_open() || s.session_inspector_open() {
         return true;
     }
     let lock = KeyEvent { key, mods: ev.mods };
-    if let Some(term) = s.terminals.get_mut(&pane)
+    if let Some(term) = s.terminals.get_mut(&held.pane)
         && term.status().live
         && let Some(payload) = keys::payload(&lock, code, base, Action::Release)
     {
@@ -867,7 +890,21 @@ pub fn on_ime(s: &mut Workspace, ime: &Ime, _: &mut Tx) -> bool {
         }
         return true;
     }
-    let Some(term) = s.active_terminal_mut() else {
+    if s.navigation.awaiting_pane() {
+        match ime {
+            Ime::Disabled => {
+                if let Some(term) = s.active_terminal_mut() {
+                    term.preedit.clear();
+                }
+            }
+            Ime::Commit(text) if !text.is_empty() => {
+                s.input_waits_for_pane();
+            }
+            _ => {}
+        }
+        return true;
+    }
+    let Some(term) = s.input_terminal_mut() else {
         return false;
     };
     if matches!(ime, Ime::Preedit(..) | Ime::Commit(_) | Ime::Disabled) {
