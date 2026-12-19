@@ -418,7 +418,7 @@ impl Workspace {
     /// retried.
     pub(super) fn run_home_action(&mut self, action: String, args: Option<Value>, origin: &str) {
         // A host's remote request may run client actions, never this computer's.
-        if self.remote_dispatch.is_some() {
+        if self.remote_dispatch.is_some() || self.input_waits_for_pane() {
             return;
         }
         let index = self.active;
@@ -471,7 +471,7 @@ impl Workspace {
     /// The session and pane on screen a home action would act on. Both are needed: with
     /// `server` set, Rex does not fill in the focused pane.
     pub(super) fn home_action_target(&self) -> Option<(String, String)> {
-        Some((self.model().selected.clone()?, self.focused_block()?))
+        Some((self.model().selected.clone()?, self.input_block()?))
     }
 
     /// End a pending sequence and key modes where the keymap in effect for the host on

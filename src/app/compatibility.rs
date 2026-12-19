@@ -186,12 +186,12 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
         }
         "client.config.copy_path" => s.copy_rex_config_path(s.active, tx),
         "pane.rename" => {
-            if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
+            if let Some(target) = s.input_block().and_then(|b| s.target(&b)) {
                 s.perform(Intent::Pane(target, PaneAction::Rename), tx);
             }
         }
         "pane.close_others" => {
-            if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
+            if let Some(target) = s.input_block().and_then(|b| s.target(&b)) {
                 s.close_other_panes(target, tx);
             }
         }
@@ -223,7 +223,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) {
         "pane.move_to_tab" => {
             if let Some(id) = args["window_id"].as_str() {
                 s.move_pane_to_tab(id, tx);
-            } else if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
+            } else if let Some(target) = s.input_block().and_then(|b| s.target(&b)) {
                 s.open_panel(
                     PanelKind::MovePane,
                     "Move pane to tab",

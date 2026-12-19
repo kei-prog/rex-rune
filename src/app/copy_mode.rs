@@ -162,7 +162,7 @@ impl Workspace {
         if !model.connected {
             return false;
         }
-        let Some(block) = self.focused_block() else {
+        let Some(block) = self.input_block() else {
             return false;
         };
         let Some(window) = model.window() else {
@@ -197,7 +197,7 @@ impl Workspace {
             self.inform("Copy mode requires a focused terminal.");
             return;
         };
-        let Some(block) = self.focused_block() else {
+        let Some(block) = self.input_block() else {
             self.inform("Copy mode requires a focused terminal.");
             return;
         };

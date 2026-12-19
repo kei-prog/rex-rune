@@ -708,8 +708,12 @@ async fn dependent_operations_wait_behind_held_keys() {
             "session.view" => HostCommand::Select(SESSION.into()),
             "session.focus_window" => HostCommand::Navigate {
                 id: 1,
+                epoch: None,
                 session: SESSION.into(),
                 window: Some("w1".into()),
+                claim: false,
+                focus_generation: None,
+                size: None,
                 deadline,
             },
             name => HostCommand::Terminal {

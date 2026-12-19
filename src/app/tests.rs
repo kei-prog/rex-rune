@@ -8,6 +8,8 @@ mod activity_chip_capture_tests;
 mod activity_chip_tests;
 #[path = "activity_list_tests.rs"]
 mod activity_list_tests;
+#[path = "activity_sidebar_tests.rs"]
+mod activity_sidebar_tests;
 #[path = "alternate_scroll_tests.rs"]
 mod alternate_scroll_tests;
 #[path = "bindings_integration_tests.rs"]
@@ -289,6 +291,7 @@ fn offline_launch(
         |ws, index, explicit| {
             startup.push(ws.startup_session(index, explicit));
             ws.hosts.push(HostState {
+                pane_results: Default::default(),
                 id: HostId(index as u64),
                 worker_selected: None,
                 connection: HostConnection {
@@ -4181,7 +4184,12 @@ fn modified_terminal_keys_reach_the_pty_and_reserved_combinations_stay_local() {
 #[test]
 fn a_clipboard_paste_reaches_only_the_pane_that_asked_while_it_stays_focused() {
     use rex_rune::connection::Command;
-    for (move_focus, expected) in [(false, Some("pasted")), (true, None)] {
+    for (change, expected) in [
+        ("none", Some("pasted")),
+        ("focus", None),
+        ("replace", None),
+        ("reconnect", None),
+    ] {
         let (mut ws, _rx) = tabbed_workspace("split");
         let (sender, sent) = flume::unbounded();
         for block in ["block:b", "block:c"] {
@@ -4202,12 +4210,15 @@ fn a_clipboard_paste_reaches_only_the_pane_that_asked_while_it_stays_focused() {
         rt.update(move |s, tx| {
             super::input::on_key(s, &paste, tx);
         });
-        if move_focus {
-            rt.update(|s, _| {
+        rt.update(|s, _| match change {
+            "replace" => live_terminal(s, "block:b", &sender),
+            "reconnect" => s.hosts[0].model.connection_epoch += 1,
+            "focus" => {
                 let view = s.hosts[0].model.views.get_mut("s").unwrap();
                 view.windows[1].focused_block_id = Some("block:c".into());
-            });
-        }
+            }
+            _ => {}
+        });
         for _ in 0..3 {
             rt.frame(1. / 60.);
         }
@@ -4228,7 +4239,7 @@ fn a_clipboard_paste_reaches_only_the_pane_that_asked_while_it_stays_focused() {
                 .map(|text| ("block:b".to_owned(), text.to_owned()))
                 .into_iter()
                 .collect::<Vec<_>>(),
-            "focus moved: {move_focus}"
+            "change: {change}"
         );
         assert_eq!(rt.state.last_terminal_input.is_some(), expected.is_some());
         std::fs::remove_file(&rt.state.settings_path).ok();

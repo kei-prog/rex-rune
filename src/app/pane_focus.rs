@@ -150,6 +150,7 @@ impl Workspace {
         self.settings.interface.focus_follows_mouse
             && self.window_focused
             && self.panel.is_none()
+            && !self.navigation.awaiting_pane()
             && !self.pointer_busy(tx)
             && !self.in_copy_mode()
             && !tx.text_focused()

@@ -498,3 +498,24 @@ fn a_lone_title_tab_offers_the_same_menu_rename_and_confirmed_close() {
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
+
+#[test]
+fn keep_tabs_in_toolbar_restores_the_unified_title_tab_track_at_640() {
+    let (mut rt, _rx) = unified_at(&["single", "split"], (640., 480.));
+    let (sender, _sent) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut rt.state, "block:a", &sender, b"$ ok");
+    rt.update(|s, _| s.set_tab_position(rex_rune::settings::TabPosition::ByState));
+    settle(&mut rt);
+    assert!(has(&rt, "title-name") && !has(&rt, "tab-track"));
+    let pane = rect(&rt, "pane:block:a");
+    let grid = rect(&rt, "grid:block:a");
+
+    rt.update(|s, _| s.settings.interface.keep_tabs_in_toolbar = true);
+    settle(&mut rt);
+    assert!(has(&rt, "tab-track") && !has(&rt, "title-name"));
+    assert_eq!(rect(&rt, "pane:block:a"), pane);
+    assert_eq!(rect(&rt, "grid:block:a"), grid);
+    let close = rect(&rt, "pane-close:block:a");
+    assert!(close[0] + close[2] <= 632.5, "{close:?}");
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}

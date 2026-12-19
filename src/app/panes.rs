@@ -397,7 +397,8 @@ fn pane_word_el(
     }
 }
 
-/// The exception strip for a pane that is reconnecting, with its Retry action.
+/// The exception strip for a pane that is reconnecting, with its Retry action. A pane still
+/// opening its first stream is blank, not reconnecting, and has none.
 pub(super) fn strip(s: &Workspace, block: &str, width: f32, m: &Metrics) -> Option<El> {
     strip_in(s, s.slot_ctx(None)?, block, width, m)
 }
@@ -407,7 +408,7 @@ fn strip_in(s: &Workspace, cx: SlotCtx<'_>, block: &str, width: f32, m: &Metrics
     let slot = cx.id;
     let t = s.terminals.get(&key)?;
     let status = t.status();
-    if status.live {
+    if !status.shows_strip() {
         return None;
     }
     let hidden = t.hidden_rows(m.cell);
@@ -721,6 +722,7 @@ fn pane_card(
                 .motion(STILL)
                 .on_layout_tx(move |s: &mut Workspace, r, tx| {
                     let cell = s.metrics().cell;
+                    let visible_focused = s.pane_visible_in_focused_window(&k1);
                     let Some(t) = s.terminals.get_mut(&k1) else {
                         return;
                     };
@@ -730,7 +732,7 @@ fn pane_card(
                     let old_grid = ((t.rect[2] / cell.0).floor(), t.visible_rows(cell));
                     let old_corner = t.find.corner;
                     t.rect = r;
-                    t.resize_if_owner(cell);
+                    t.resize_if_owner(cell, visible_focused);
                     let same_grid = old_grid == ((r[2] / cell.0).floor(), t.visible_rows(cell));
                     s.place_find(&k1);
                     if same_grid && s.terminals[&k1].find.corner == old_corner {

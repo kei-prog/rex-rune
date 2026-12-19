@@ -481,7 +481,7 @@ pub fn chip_label(s: &Workspace) -> Option<ChipText> {
     let pane_title = s.unified_title && super::title_row::merged(s);
     let compact = (track
         || pane_title
-        || !s.sidebar_tabs()
+        || super::toolbar::ordinary_tabs(s)
         || s.has_mode_chip()
         || s.has_waiting_prompt()
         || squeezed)

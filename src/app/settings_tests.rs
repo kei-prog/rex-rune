@@ -1346,3 +1346,56 @@ fn app_icon_stays_on_default_if_saving_fails() {
         rex_rune::settings::interface::AppIcon::Shell
     );
 }
+
+#[test]
+fn keep_tabs_in_toolbar_is_searchable_from_top_and_saved_only_when_on() {
+    use rex_rune::settings::TabPosition;
+    for (scale, size) in [
+        (1., (640., 480.)),
+        (1., (1024., 700.)),
+        (1.3, (1280., 800.)),
+    ] {
+        let mut rt = settings_at(SettingsSection::Interface, scale, size);
+        let switch = "keep-tabs-in-toolbar";
+        assert_eq!(rt.state.settings.tab_position(), TabPosition::Top);
+        assert!(!rt.state.settings.interface.keep_tabs_in_toolbar);
+
+        // Searchable even while Tab position is Top.
+        rt.update(|s, _| {
+            s.settings_nav.search.text = "keep tabs in toolbar".into();
+            s.settings_search_changed();
+        });
+        let hit = rt
+            .state
+            .settings_nav
+            .hits()
+            .iter()
+            .position(|h| h.label == "Keep tabs in toolbar")
+            .unwrap();
+        rt.update(|s, tx| s.open_settings_hit(hit, tx));
+        settle(&mut rt);
+        let [x, y, w, h] = rect(&rt, switch);
+        assert!(x > 0. && x + w <= size.0 && y > 0. && y + h <= size.1);
+
+        click(&mut rt, switch);
+        settle(&mut rt);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap();
+        assert_eq!(saved["interface"]["keep_tabs_in_toolbar"], true);
+        assert!(relaunch(&rt.state).settings.interface.keep_tabs_in_toolbar);
+
+        for position in [TabPosition::Sidebar, TabPosition::ByState, TabPosition::Top] {
+            rt.update(|s, _| s.set_tab_position(position));
+            settle(&mut rt);
+            assert!(rt.state.settings.interface.keep_tabs_in_toolbar);
+        }
+
+        click(&mut rt, switch);
+        settle(&mut rt);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap();
+        assert!(saved["interface"].get("keep_tabs_in_toolbar").is_none());
+        assert!(!relaunch(&rt.state).settings.interface.keep_tabs_in_toolbar);
+        std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+}

@@ -2302,7 +2302,7 @@ fn crowded_toolbar_keeps_all_controls_and_a_drag_area_in_640() {
         "unified",
     ] {
         for hidden in [false, true] {
-            for kind in ["empty", "tabs", "sidebar", "pins"] {
+            for kind in ["empty", "tabs", "sidebar", "sidebar-both", "pins"] {
                 let (mut ws, _rxs) = connected_ws(1);
                 let unified = layout == "unified";
                 ws.unified_title = unified;
@@ -2340,10 +2340,16 @@ fn crowded_toolbar_keeps_all_controls_and_a_drag_area_in_640() {
                         ws.toggle_pin(&ws.current_tab(id).unwrap());
                     }
                 }
-                ws.set_vertical_tabs(matches!(kind, "sidebar" | "pins"));
+                if kind == "sidebar-both" {
+                    ws.set_tab_position(rex_rune::settings::TabPosition::ByState);
+                    ws.settings.interface.sidebar_activity = true;
+                    ws.settings.interface.keep_tabs_in_toolbar = true;
+                } else {
+                    ws.set_vertical_tabs(matches!(kind, "sidebar" | "pins"));
+                }
                 with_modes(&mut ws, false);
                 with_download(&mut ws);
-                let retry = unified && matches!(kind, "tabs" | "pins");
+                let retry = unified && matches!(kind, "tabs" | "sidebar-both" | "pins");
                 if retry {
                     let tx = ws.hosts[0].connection.commands.clone();
                     live_terminal(&mut ws, "block:a", &tx);
@@ -2367,7 +2373,7 @@ fn crowded_toolbar_keeps_all_controls_and_a_drag_area_in_640() {
                         rt.frame(1. / 60.);
                     }
                     let note = format!("{layout} {kind} hidden={hidden} sequence={sequence}");
-                    let track = matches!(kind, "tabs" | "pins");
+                    let track = matches!(kind, "tabs" | "sidebar-both" | "pins");
                     assert_eq!(has(&rt, "tab-track"), track, "{note}");
                     assert_eq!(has(&rt, "pending-sequence"), sequence, "{note}");
                     if sequence && unified && track {

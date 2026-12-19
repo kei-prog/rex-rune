@@ -1437,3 +1437,43 @@ fn a_long_mode_leaves_the_key_sequence_prefix_visible_at_minimum_and_zoom() {
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }
+
+#[test]
+fn keep_tabs_in_toolbar_fits_at_640_across_window_layouts_without_moving_the_grid() {
+    use rex_rune::settings::TabPosition;
+    for (layout, _) in WINDOW_LAYOUTS {
+        for mode in [TabPosition::Sidebar, TabPosition::ByState] {
+            let (mut ws, _rx) = tabbed_workspace("split");
+            lay_out(&mut ws, layout);
+            ws.set_tab_position(mode);
+            ws.settings.interface.sidebar_activity = mode == TabPosition::ByState;
+            with_modes(&mut ws, false);
+            with_download(&mut ws);
+            let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+            let template = view.windows[0].clone();
+            for n in 0..6 {
+                let mut tab = template.clone();
+                tab.window_id = Some(format!("extra-{n}"));
+                tab.label = Some(format!("long-tab-{n}"));
+                view.windows.push(tab);
+            }
+            let (sender, _sent) = flume::unbounded();
+            for block in ["block:b", "block:c"] {
+                framed_terminal(&mut ws, block, &sender, b"$ cargo test\r\nok");
+            }
+            let mut rt = runtime_at(ws, (640., 480.));
+            settle(&mut rt);
+            let grid = rect(&rt, "grid:block:b");
+            assert!(!has(&rt, "tab-track"));
+
+            rt.update(|s, _| s.settings.interface.keep_tabs_in_toolbar = true);
+            ctrl(&mut rt, Code::KeyL, 'l');
+            ctrl(&mut rt, Code::KeyB, 'b');
+            settle(&mut rt);
+            assert!(has(&rt, "tab-track"));
+            assert_eq!(rect(&rt, "grid:block:b"), grid, "{layout} {mode:?}");
+            bar_controls_fit(&rt, 640., &format!("keep_tabs_in_toolbar {mode:?}"));
+            std::fs::remove_file(&rt.state.settings_path).ok();
+        }
+    }
+}

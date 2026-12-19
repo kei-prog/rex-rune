@@ -10,8 +10,10 @@ the folder removed. No default Rex, socket, session or display is used.
 
 Checked: a held `--exec` with `--title` and a relative `--dir` runs its arguments word for
 word in that folder and keeps its terminal after it exits; without `--hold` the terminal and
-tab close and the empty session stays, and a title's control characters become spaces; a missing `--dir` falls back to home; each launch
-creates exactly one session, also across a reconnect.
+tab close and the empty session stays (the probe drives the host worker alone, which never
+closes that session; Rex Rune's UI does, see #454), and a title's control characters become
+spaces; a missing `--dir` falls back to home; each launch creates exactly one session, also
+across a reconnect.
 """
 import argparse
 import json
@@ -141,7 +143,7 @@ def run(probe, rex):
         qid = quick["session_id"]
         until("the unheld terminal to close", lambda: windows(server, qid) == [])
         assert qid in server.sessions()
-        print("title with control characters sent as 'a b c'; unheld: terminal and tab closed after exit; the session stays, empty")
+        print("title with control characters sent as 'a b c'; unheld: terminal and tab closed after exit; the session stays, empty (the worker alone never closes it; the UI does, see #454)")
 
         home = server.env["HOME"]
         missing = launch(probe, server, root, "--title", "Fallback", "--hold",

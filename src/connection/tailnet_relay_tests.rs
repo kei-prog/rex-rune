@@ -560,3 +560,40 @@ async fn a_relay_offered_while_an_attempt_fails_ends_the_wait_after_it() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn predial_dials_through_published_tailnet_relay() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let device = listener.local_addr().unwrap();
+    let local = LocalServer::start(Answer::Switch("rex.bytes.v1"), Some(device));
+    let server = tokio::spawn(async move {
+        let mut data = accept(&listener, wire::PROTOCOL).await;
+        data.send(Message::Binary(b"predialed".to_vec().into()))
+            .await
+            .unwrap();
+        let _ = data.next().await;
+    });
+    let board = RelayBoard::default();
+    board.publish(Some(local.relay(34)));
+    let dial = dial_through(&board);
+    dial.predial(ENDPOINT, "/api/data", wire::PROTOCOL);
+    let mut socket = tokio::time::timeout(Duration::from_secs(5), dial.take_spare(ENDPOINT))
+        .await
+        .unwrap()
+        .expect("pre-dialed socket through tailnet relay");
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame, Message::Binary(b"predialed".to_vec().into()));
+    drop(socket);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let seen = local.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].request, expected_request("rex.bytes.v1"));
+    assert_eq!(seen[0].sni.as_deref(), Some("studio.tail1234.ts.net"));
+}

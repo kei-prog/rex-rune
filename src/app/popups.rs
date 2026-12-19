@@ -810,14 +810,16 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                     keys: &entry.keys,
                     height,
                     // The Add host list marks an added machine with its chip instead. The host
-                    // filter's two choices keep the check column; its host rows use a
+                    // filter's options keep the check column; its host rows use a
                     // checkbox of their own, so their column would only shift them.
                     check: if entry.footer {
                         None
                     } else if host_filter {
                         matches!(
                             entry.action,
-                            Intent::HostFilterAll | Intent::HostFilterOnline
+                            Intent::HostFilterAll
+                                | Intent::HostFilterOnline
+                                | Intent::SidebarFilter(_)
                         )
                         .then_some(entry.current)
                     } else {
